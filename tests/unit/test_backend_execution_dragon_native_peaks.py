@@ -257,6 +257,33 @@ async def test_function_processes_and_group_members_write_their_records(observin
     # test_backend_execution_peak.py (a process record in a process of its own) and on Dragon.
 
 
+async def test_with_hosts_every_block_of_a_group_is_measured(dragon, tmp_path):  # noqa: F811
+    """With ``hosts``, a group's ranks go out in blocks, one template per node; each block runs
+    under the peak launcher (executables) or writes its record (functions), into the task's one
+    record directory."""
+    be = DragonNativeExecutionBackend(
+        workers_per_node=1, inline_stdio=False, hosts=["n0", "n1"], observe_peaks=True
+    )
+    be._work_dir = str(tmp_path)
+    await be
+    try:
+        group = {"process_templates": [(8, {})]}
+        rec = be.build_task(exe_task("/bin/true", task_backend_specific_kwargs=group))
+        blocks = [(n, t.kwargs["policy"].host_name) for n, t in rec.templates]
+        assert blocks == [(4, "n0"), (4, "n1")]
+        launcher = _peak.launcher_argv(rec.peak_dir)
+        for _, t in rec.templates:
+            assert t.target == launcher[0]
+            assert list(t.kwargs["args"]) == [*launcher[1:], "/bin/true"]
+        rec = be.build_task(fn_task(square, 3, task_backend_specific_kwargs=group))
+        assert [n for n, _ in rec.templates] == [4, 4] and rec.ranks == 8
+        for _, t in rec.templates:
+            assert t.target is worker_module.run_group_member
+            assert t.kwargs["args"][-1] == rec.peak_dir
+    finally:
+        await be.shutdown()
+
+
 # ============================================================================
 # The worker-side helpers against _peak
 # ============================================================================
