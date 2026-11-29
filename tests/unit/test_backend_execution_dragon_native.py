@@ -616,6 +616,36 @@ async def test_hosts_keep_the_pool_and_unplaced_tasks_on_those_nodes(dragon, tmp
         await be.shutdown()
 
 
+async def test_hosts_local_keep_the_pool_on_the_clients_node(dragon, tmp_path):
+    """A client on n0 with hosts="local" starts workers on n0 only: "local" is its node."""
+    be = DragonNativeExecutionBackend(workers_per_node=2, inline_stdio=False, hosts="local")
+    be._work_dir = str(tmp_path)
+    await be
+    try:
+        assert {w.policy.host_name for w in dragon.workers()} == {"n0"}
+        assert be.num_workers == 2
+        assert [t["id"] for t in be.topology()] == ["n0"]
+        assert be.build_task(exe_task("true")).proc.policy.host_name == "n0"
+    finally:
+        await be.shutdown()
+
+
+async def test_an_unknown_host_gets_dragons_name_for_it(dragon, monkeypatch):
+    """The client's own hostname, as the OS spells it, and a node's long name point to the names
+    Dragon uses, and to hosts="local"."""
+    monkeypatch.setattr(dragon_native.socket, "gethostname", lambda: "laptop.example.org")
+    be = DragonNativeExecutionBackend(inline_stdio=False, hosts=["laptop", "n1.cluster", "n9"])
+    with pytest.raises(ValueError) as error:
+        await be
+    message = str(error.value)
+    assert "hosts ['laptop', 'n1.cluster', 'n9'] are not Dragon nodes; nodes: ['n0', 'n1']" in (
+        message
+    )
+    assert "{'laptop': 'n0', 'n1.cluster': 'n1'}" in message
+    assert 'hosts="local"' in message
+    assert not dragon.workers()
+
+
 async def test_hosts_with_the_clients_node_put_it_first(dragon, tmp_path):
     be = DragonNativeExecutionBackend(workers_per_node=1, inline_stdio=False, hosts=["n1", "n0"])
     be._work_dir = str(tmp_path)
