@@ -58,7 +58,7 @@ Do not use it for:
 |---|---|---|
 | Events | Frozen dataclasses: `SessionStarted`/`SessionEnded`; `TaskCreated`, `TaskSubmitted`, `TaskQueued`, `TaskStarted`, then `TaskCompleted`, `TaskFailed` or `TaskCanceled`; `ResourceUpdate` per node (and per GPU) every poll | `subscribe()` callbacks, the JSONL file |
 | Spans | One `session` span; one `task` span per task, from `TaskCreated` to its end, with `status` and `error_type` | `task_spans()`, `read_traces()`, span exporters |
-| Metrics | `tasks_submitted` … `tasks_canceled`, `tasks_running`, `task_duration_seconds` (`TaskStarted` to end), `node_*_utilization` | `read_metrics()`, metric readers |
+| Metrics | `tasks_submitted` … `tasks_canceled`, `tasks_running`, `task_duration_seconds` (`TaskStarted` to end; see Limits), `node_*_utilization` | `read_metrics()`, metric readers |
 
 Every event has `event_time` (when it happened), `emit_time`, `session_id`, `backend`, `task_id`
 and `node_id`. Field tables: `$RHAPSODY_REPO/docs/telemetry/reference.md`.
@@ -117,8 +117,9 @@ Rules:
   (`drain_on_stop=True`). Pass `drain_on_stop=False` when a job is close to its walltime: queued
   events are then dropped with a warning.
 - **The file.** `checkpoint_path` is a directory. The file is
-  `<session uid>.<unix start time>.telemetry.jsonl`. `checkpoint_interval=<s>` also writes
-  periodic metric and span snapshots and flushes the file, so it can be read during the run.
+  `<session uid>.<unix start time>.telemetry.jsonl`. Events reach it about once a second, so it
+  can be followed during the run (`tail -f`). `checkpoint_interval=<s>` also writes periodic
+  metric and span snapshots; without it they are written only at close.
 - All parameters: "`start_telemetry` parameters" in `$RHAPSODY_REPO/docs/telemetry/quickstart.md`.
 
 ### 3. Watch a run live
@@ -170,7 +171,7 @@ for span in telemetry.task_spans():  # one plain dict per task
 for rm in telemetry.read_metrics().resource_metrics:
     for sm in rm.scope_metrics:
         for metric in sm.metrics:
-            if metric.name == "task_duration_seconds":  # execution time, TaskStarted to end
+            if metric.name == "task_duration_seconds":  # TaskStarted (accepted) to end
                 for dp in metric.data.data_points:
                     print(dp.attributes["executable"], dp.count, round(dp.sum / dp.count, 3))
 ```
@@ -180,7 +181,10 @@ Know what each number measures:
   life**, from `TaskCreated` to the end, including routing and waiting. They are not execution
   time.
 - **Execution time** is `task_duration_seconds`, or `duration_seconds` on `TaskCompleted` and
-  `TaskFailed`: from `TaskStarted` to the end.
+  `TaskFailed`: from `TaskStarted` to the end. `TaskStarted` marks when the backend accepted
+  the task, so this includes any time spent waiting for a free worker (see Limits).
+- `summary()["resources"]` holds each node's last node-level sample. On a GPU node its
+  `gpu_percent` is the busiest GPU; the values of each GPU are in the `per_gpu` events.
 - For exact times, use the events' `event_time`; span start and end are stamped when the
   dispatch loop processes the event (limitation L4).
 - `read_traces()` returns raw OTel spans. `TelemetryReader(telemetry).read_traces(task_id=...)`
@@ -199,7 +203,8 @@ python $RHAPSODY_REPO/examples/telemetry/plot_session_snapshot.py <file>.telemet
 ```
 
 Each writes a PNG next to the input file, with the same name. The panels are described in
-`$RHAPSODY_REPO/examples/telemetry/README.md`.
+`$RHAPSODY_REPO/examples/telemetry/README.md`. The concurrency and wait panels count from
+`TaskStarted`, so they have the same limit as the numbers above (see Limits).
 
 ### 5. Send the data to other tools
 
@@ -238,16 +243,18 @@ JSONL file, are in [references/diagnosis.md](references/diagnosis.md).
 
 | Symptom | Signal | Likely cause → action |
 |---|---|---|
-| Run slower than expected, nodes not busy | Peak and mean number of tasks running at once, against the worker count | Tasks submitted in small groups or awaited one by one, or too few workers → submit the whole workload at once; size the backend to the allocation |
-| Tasks wait long before they run | `TaskQueued` → `TaskStarted` per task; `TaskSubmitted` → `TaskQueued` | Backend saturated (waits grow through the run) → more workers or nodes, fewer and larger tasks; slow routing → many tiny tasks, so make them coarser |
+| Run slower than expected, nodes not busy | Peak and mean number of tasks running at once, against the worker count (today these count tasks the backend accepted; see Limits) | Tasks submitted in small groups or awaited one by one, or too few workers → submit the whole workload at once; size the backend to the allocation |
+| Tasks wait long before they run | `TaskSubmitted` → `TaskQueued` and `TaskQueued` → `TaskStarted` per task; execution time through the run (today the wait for a free worker is inside execution time; see Limits) | Backend saturated (execution time of same-size tasks grows through the run) → more workers or nodes, fewer and larger tasks; slow routing → many tiny tasks, so make them coarser |
 | Tasks fail | `TaskFailed` grouped by `error_type`, then the tasks' `exception`/`stderr` | One dominant type → fix that cause (missing file, bad argument, out of memory); retry and failure handling are in the `rhapsody-execution` skill |
 | GPUs idle | `per_gpu` `gpu_percent` while tasks run | Tasks not bound to GPUs, or CPU-bound → check placement with the `rhapsody-execution` skill |
 | Nodes run out of memory | `per_node` `memory_percent` near 100 | Too many tasks per node → fewer concurrent tasks per node |
 | Durations of 0 or missing | `incomplete_lifecycle` on end events and spans | The backend never reported `RUNNING` for those tasks, or they were cancelled before they started |
 
-Compare the run's length (`SessionStarted` to
-`SessionEnded`) with the summed execution time divided by the worker count: a large gap means
-waiting or overhead, not slow tasks.
+Compare the task window (first `TaskSubmitted` to the last end) with the summed execution
+time divided by the worker count, the number of tasks the backend can run at once (per backend
+in `references/diagnosis.md`). Below half the window means the workers sat idle, in waiting or
+overhead, not in slow tasks. Today a value close to the window proves nothing: the summed time
+includes waiting for a free worker (see Limits).
 
 ### 7. Add your own events
 
@@ -310,6 +317,15 @@ telemetry.emit(
 
 ## Limits
 
+- **Start times.** `TaskStarted` (the backend's `RUNNING`) marks when the backend accepted a
+  task, not when a worker started it. On every backend, time spent waiting for a free worker
+  therefore counts as execution time, and the number of tasks "running" can exceed the worker
+  count. The exceptions:
+  - executables on the Concurrent backend start at once, so their start is real;
+  - `DragonExecutionBackend` also reports end times late and several at once.
+
+  Waits for a free worker and real concurrency can't be read directly from telemetry yet; the
+  diagnosis snippets print a warning and say which readings are still safe.
 - **Resource data differs by backend** ("Adapter coverage matrix" in `reference.md`):
   - **Concurrent:** host-wide CPU, memory, disk and network from `psutil`, which includes
     processes outside the workload. GPU data only for NVIDIA, through `nvidia-ml-py`.
@@ -344,7 +360,7 @@ telemetry.emit(
 | `RuntimeError: Telemetry not started` from `session.get_telemetry()` | Called after `close()` or before `start_telemetry()` → keep the manager `start_telemetry()` returned |
 | `ModuleNotFoundError: opentelemetry` | → `pip install 'rhapsody-py[telemetry]'` |
 | No JSONL file | `checkpoint_path` not set → pass a directory; look for `<session uid>.*.telemetry.jsonl` |
-| JSONL file lags behind the run | → set `checkpoint_interval` (the file is flushed every interval), or watch with `subscribe()` |
+| JSONL file lags behind the run | About a second of lag is normal: events are flushed about once a second. Metric and span lines appear only at close unless `checkpoint_interval` is set. For no lag, watch with `subscribe()` |
 | No GPU data | See "GPU utilization is not showing up" in `$RHAPSODY_REPO/docs/telemetry/faq.md`; Dask reports none |
 | Some tasks missing or without a start | Submitted before `start_telemetry()`, or dropped at close with `drain_on_stop=False` (a warning is logged) |
 | `pynvml initialization failed ... GPU metrics disabled` | Normal on a node without NVIDIA GPUs or driver; no action |

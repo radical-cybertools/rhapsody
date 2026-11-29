@@ -9,7 +9,7 @@ The skills guide the agent and point it to RHAPSODY's own documentation, example
 | Skill | Use it for | Status |
 |---|---|---|
 | [`rhapsody-execution`](rhapsody-execution/SKILL.md) | Choose and configure a backend (Concurrent, Dask, Dragon, Orbit), define and submit workloads of `ComputeTask`s, set per-task resources and CPU/GPU affinity, monitor and collect results, handle failures and retries | Released (RHAPSODY 0.7.0) |
-| [`rhapsody-telemetry`](rhapsody-telemetry/SKILL.md) | Turn on, watch, read, plot and export telemetry (OpenTelemetry, JSONL); add custom events; diagnose slow or failing runs (concurrency, waits, failures by error type, idle GPUs, memory) | Experimental; ships after its bug fixes (see Validation) |
+| [`rhapsody-telemetry`](rhapsody-telemetry/SKILL.md) | Turn on, watch, read, plot and export telemetry (OpenTelemetry, JSONL); add custom events; diagnose slow or failing runs (concurrency, waits, failures by error type, idle GPUs, memory) | Experimental (see Validation; one stated limit: task start times) |
 | `rhapsody-performance` | Throughput and overhead experiments, strong/weak scaling, comparing configurations | Planned |
 | `rhapsody-ai-hpc` | `AITask` and inference backends, coupling simulation with inference | Planned |
 
@@ -130,11 +130,11 @@ pre-commit run --files $(find skills -type f)
 
 ## Validation: `rhapsody-telemetry` (RHAPSODY `main` at `a8117d1`, reporting 0.7.0)
 
-**Environment:** a Slurm cluster without Cray PE, Linux. Python 3.12.15 with `rhapsody-py` installed editable from this checkout, plus `[dask,telemetry,dev,dragon]` (dragonhpc 0.15.0, opentelemetry-sdk 1.45.2), `opentelemetry-exporter-otlp-proto-http` 1.45.2, matplotlib and numpy. Three batch jobs: one CPU node; two CPU nodes; one GPU node with 2 NVIDIA GPUs. The harness extracts every Python block from `SKILL.md` and `references/diagnosis.md` and runs it unchanged inside a workload that includes a failing executable and a failing function. It is not part of the skill.
+**Environment:** a Slurm cluster without Cray PE, Linux. Python 3.12.15 with `rhapsody-py` installed editable from this checkout, plus `[dask,telemetry,dev,dragon]` (dragonhpc 0.15.0, opentelemetry-sdk 1.45.2), `opentelemetry-exporter-otlp-proto-http` 1.45.2, matplotlib and numpy. Three batch jobs: one CPU node; two CPU nodes; one GPU node with 2 NVIDIA GPUs. The re-run below used two more: one CPU node and one GPU node with 2 NVIDIA GPUs. The harness extracts every Python block from `SKILL.md` and `references/diagnosis.md` and runs it unchanged inside a workload that includes a failing executable and a failing function. It is not part of the skill.
 
 **Executed and passing**
 
-- **Snippets** (166 checks, 161 passed, on Concurrent, Dask, `dragon` and `dragon_native`; the 5 failures are listed under "Open dependencies"):
+- **Snippets** (166 checks, 161 passed, on Concurrent, Dask, `dragon` and `dragon_native`; the 5 failures are explained under "Known limit and short runs"):
   - **Step 2 program:** run as its own script on all four backends; only the backend lines were swapped.
   - **Step 3 subscriber:** progress, failure alerts for both failing tasks, a raising subscriber that does not stop the session, an async subscriber.
   - **Step 4 reads:** `summary()`, `task_spans()` and the `task_duration_seconds` metric; a span covering the whole task life; `TelemetryReader.read_traces(task_id=...)`; the JSONL name and its `event`/`metric`/`span` sections.
@@ -147,18 +147,20 @@ pre-commit run --files $(find skills -type f)
 - **GPU node:** per-GPU events for both GPUs on Concurrent (nvidia-ml-py) and `dragon`, with utilization up to 100 % under a CUDA stress task. The "idle GPUs" snippet read them correctly: busy under stress, 0 % for tasks that do not use the GPU. `examples/telemetry/00-telemetry.py` ran.
 - **Composition with `rhapsody-execution`:** its template, run with `--telemetry` on two nodes and on the GPU node, gave files that the diagnosis blocks read.
 - **Clean exits:** no Dragon processes or shared-memory segments were left after any Dragon run.
-- **Checks:** `tools/check_skills.py` passes. The repository pre-commit hooks pass on `skills/`.
+- **Checks:** `skills/tools/check_skills.py` passes. The repository pre-commit hooks pass on `skills/`.
 
 **Static only** (checked against the code and docs, not run)
 - **Experimental parts:** inference telemetry (`DragonVllmInferenceBackend`) and backend emitters and instrumentations.
 - **Exporters:** the Prometheus reader and the gRPC exporter. The OTLP HTTP export went to a local test receiver, not to Jaeger or another real collector.
 - **Not exercised:** `span_scope()` and `resource=`/`OTEL_SERVICE_NAME`; Concurrent with a process pool; Dask on a multi-node cluster; GPUs from vendors other than NVIDIA.
-- **Never triggered:** the memory-pressure and growing-wait readings in `references/diagnosis.md` were computed, but no run produced those conditions.
+- **Never triggered:** the memory-pressure reading and the growing execution-time reading in `references/diagnosis.md` were computed, but no run produced those conditions.
 
-**Open dependencies** (the skill describes the fixed behaviour; details in the maintainers' bug log):
-- **B-05:** `TaskStarted` marks hand-off to the backend, not the real start. Wait times, execution times and the concurrency peak are wrong until it is fixed, and 3 of the failed checks are this bug.
-- **B-08 f/g:** the quickstart example and its plot path.
-- **B-09:** the CPU-only example is not listed.
-- **B-12:** the checkpoint file is not line-buffered.
-- **B-18:** `summary()["resources"]` on GPU nodes.
+**Re-run after the B-05 changes and the B-12 and B-18 fixes** (2026-11-29, the skill files of this commit)
+- **Snippets:** the host section on Concurrent and Dask, on `a8117d1` code, with the changed diagnosis blocks: 64 checks, 64 passed. Both diagnosis blocks print the start-time warning. The "running at once" peak was 116 with 2 workers, recorded as the stated limit.
+- **Checkpoint file** (B-12, merged in #176): during a 10 s run with default settings, the file grew 10 times, at most 1.01 s apart. On `a8117d1` it grew once, at 0.03 s, then not again for the rest of the run. `tests/performance/session_floor.py` with a file, medians of 3: 67.7 → 66.0 µs per task, 103.5 → 103.3 µs per chained step.
+- **GPU node** (B-18, merged in #177), 2 GPUs, one loaded: `summary()["resources"]` had the node's CPU and memory and the busiest GPU (100 %), and so did `node_gpu_utilization`. On `a8117d1`, CPU and memory were `None`, and both showed the idle GPU's 0 %.
+- **Checks:** `skills/tools/check_skills.py` and the pre-commit hooks pass.
+
+**Known limit and short runs** (details in the maintainers' bug log)
+- **B-05, not fixed:** `TaskStarted` marks when the backend accepted a task, not when a worker started it. The skill states this in Limits, and its wait and concurrency readings print a warning. 3 of the 5 failed checks above were this limit: a "running at once" peak above the worker count.
 - **Short runs:** the other 2 failed checks came from one `dragon_native` run of 2.9 s on two nodes, which ended before the first resource sample (stated in the skill's Limits).

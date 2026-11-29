@@ -41,7 +41,9 @@
 - **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
   export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
   GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
-  `references/diagnosis.md`. `rhapsody-execution` now names it.
+  `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
+  it started, so the skill states that limit and its wait and concurrency readings print a
+  warning. `rhapsody-execution` now names it.
 
 ### Changed
 

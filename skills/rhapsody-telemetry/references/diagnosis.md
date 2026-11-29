@@ -57,9 +57,13 @@ print(f"run: {run_end - run_start:.1f} s, {len(times)} tasks, {len(EVENTS)} even
 ## Too few tasks running at once
 
 **Signal:** how many tasks were between `TaskStarted` and their end at each moment, compared
-with the number of workers (or cores, or GPUs) the backend had.
+with the number of tasks the backend can run at once. `TaskStarted` marks when the backend
+accepted a task, not when a worker started it (Limits in `SKILL.md`), so this counts accepted
+tasks, and tasks waiting for a free worker are counted as running.
 
 ```python
+print("note: TaskStarted marks when the backend accepted a task, so tasks waiting for a free")
+print("      worker count as running here (see Limits in SKILL.md)")
 steps = []
 for t in times.values():
     if "TaskStarted" in t and ended_at(t) is not None:
@@ -75,19 +79,37 @@ for when, step in steps:
 busy_span = (steps[-1][0] - steps[0][0]) if steps else 0.0
 mean = area / busy_span if busy_span else 0.0
 work = sum(ended_at(t) - t["TaskStarted"] for t in times.values() if "TaskStarted" in t and ended_at(t))
+first_submit = min((t["TaskSubmitted"] for t in times.values() if "TaskSubmitted" in t), default=run_start)
+last_end = max((ended_at(t) for t in times.values() if ended_at(t)), default=run_end)
+no_start = sum(1 for t in times.values() if ended_at(t) and "TaskStarted" not in t)
+no_end = sum(1 for t in times.values() if ended_at(t) is None)
 print(f"running at once: peak {peak}, mean {mean:.1f} over {busy_span:.1f} s")
-print(f"execution time summed over tasks: {work:.1f} s")
+print(f"execution time summed over tasks: {work:.1f} s, task window {last_end - first_submit:.1f} s (first submit to last end)")
+print(f"left out of the sum: {no_start} tasks without a start, {no_end} without an end")
 ```
 
 **Reading it:**
+- **The worker count** is the number of tasks the backend can run at once, not what
+  `topology()` reports:
+  - Concurrent: the executor's `max_workers`, for function tasks. Executables don't use the
+    executor's workers, so they have no limit;
+  - `DragonExecutionBackend`: the pool's workers on all nodes;
+  - `DragonNativeExecutionBackend`: `workers_per_node` times the nodes (default: one worker per
+    physical core). `topology()` reports CPUs, which can be many more;
+  - Dask: the worker threads in total, or the number of GPUs for tasks that request GPUs.
+
+  If unsure, use the smallest plausible count.
 - **Peak below the worker count:** the backend never got enough tasks at once. Tasks were
   submitted in small groups, awaited one by one, or there were fewer tasks than workers.
-- **Peak above the worker count:** on the Concurrent backend this is normal for executables.
-  Only function tasks use the executor's workers; executables start at once as subprocesses.
+- **Peak above the worker count:** expected today, because tasks waiting for a free worker are
+  counted as running. On the Concurrent backend executables also start at once, as subprocesses.
 - **Mean well below the peak:** concurrency rose and fell, usually because of a long tail of a
   few slow tasks or gaps between submissions.
-- **Summed execution time divided by the worker count, far below the run length:** the run
-  spent its time waiting or in overhead, not in tasks.
+- **Summed execution time divided by the worker count, below half the task window:** the
+  workers sat idle for much of the run, in waiting or overhead, not in tasks. The sum can only
+  be too high today, so this conclusion is safe, but only when both "left out" counts are 0 and
+  the file was read after the run. A value close to the window proves nothing yet: the sum
+  includes time spent waiting for a free worker.
 
 **Action:** submit the whole workload in one `submit_tasks()` call. Size the backend to the
 allocation. Split long tail tasks or start them first.
@@ -95,9 +117,16 @@ allocation. Split long tail tasks or start them first.
 ## Tasks wait a long time before they run
 
 **Signal:** per task, `TaskSubmitted` → `TaskQueued` (routing inside the session) and
-`TaskQueued` → `TaskStarted` (waiting inside the backend for a free worker).
+`TaskQueued` → `TaskStarted` (hand-off to the backend). `TaskStarted` marks when the backend
+accepted a task (Limits in `SKILL.md`), so time spent waiting for a free worker is inside
+"executing". With many tasks of the same size, that wait shows as execution time that grows
+through the run.
 
 ```python
+print("note: TaskStarted marks when the backend accepted a task, so 'waiting' is only the hand-off")
+print("      to the backend; time spent waiting for a free worker is inside 'executing'")
+
+
 def spread(values):
     values = sorted(values)
     if not values:
@@ -115,19 +144,20 @@ print("routing  (submitted -> queued): ", spread(gap("TaskSubmitted", "TaskQueue
 print("waiting  (queued -> started):   ", spread(gap("TaskQueued", "TaskStarted")))
 print("executing (started -> end):     ", spread(execution))
 
-by_queue_time = sorted((t["TaskQueued"], t["TaskStarted"] - t["TaskQueued"]) for t in times.values() if "TaskQueued" in t and "TaskStarted" in t)
+by_queue_time = sorted((t["TaskQueued"], ended_at(t) - t["TaskStarted"]) for t in times.values() if "TaskQueued" in t and "TaskStarted" in t and ended_at(t))
 quarter = len(by_queue_time) // 4
 if quarter:
-    print("waiting, first quarter of tasks:", spread([w for _, w in by_queue_time[:quarter]]))
-    print("waiting, last quarter of tasks: ", spread([w for _, w in by_queue_time[-quarter:]]))
+    print("executing, first quarter of tasks:", spread([d for _, d in by_queue_time[:quarter]]))
+    print("executing, last quarter of tasks: ", spread([d for _, d in by_queue_time[-quarter:]]))
 ```
 
 **Reading it:**
-- **Waiting grows from the first quarter to the last:** the backend is saturated, which is
-  expected when there are more tasks than workers. Waiting is a problem only when workers are
-  idle meanwhile; check "Too few tasks running at once" and the CPU and GPU sections.
-- **Waiting is long while concurrency is low:** the backend holds tasks back. Check per-task
-  resource requests that only a few workers can satisfy.
+- **Executing grows from the first quarter to the last, for tasks of the same size:** tasks
+  wait inside the backend for a free worker, so the backend is saturated. That is expected when
+  there are more tasks than workers. It is a problem only when workers are idle meanwhile;
+  check "Too few tasks running at once" and the CPU and GPU sections.
+- **Waiting (the hand-off) is long:** the backend is slow to accept tasks, usually because very
+  many small tasks were submitted at once.
 - **Routing is large next to execution:** the tasks are very short, so RHAPSODY's per-task
   overhead dominates.
 
