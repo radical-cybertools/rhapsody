@@ -394,7 +394,7 @@ The task instrumentation (`rhapsody.telemetry.instrumentation.task`) records the
 | `task_duration_seconds` | Histogram | seconds | Per-task execution duration (RUNNING → DONE/FAILED) |
 | `node_cpu_utilization` | UpDownCounter | % | Current CPU % per node (last-seen delta tracking) |
 | `node_memory_utilization` | UpDownCounter | % | Current memory % per node |
-| `node_gpu_utilization` | UpDownCounter | % | Current GPU % per node |
+| `node_gpu_utilization` | UpDownCounter | % | Current GPU % per node: the busiest GPU, from the node-level sample |
 
 The *Unit* column describes the quantity; these instruments do not set an OpenTelemetry `unit` (a known limitation, kept for compatibility).
 

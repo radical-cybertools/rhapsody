@@ -156,6 +156,10 @@ class TaskInstrumentation(Instrumentation):
             self._running[running_key] -= 1
 
     def _on_resource(self, event: BaseEvent) -> None:
+        # The node gauges have no GPU attribute: a per_gpu sample would set node_gpu_utilization
+        # to that one GPU's value. The per_node sample carries the busiest GPU as gpu_percent.
+        if event.resource_scope != "per_node":
+            return
         attrs = {
             "session_id": event.session_id,
             "backend": event.backend or "",

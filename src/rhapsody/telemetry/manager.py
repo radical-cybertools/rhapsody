@@ -903,7 +903,9 @@ class TelemetryManager:
         """Return a plain-dict summary — no OTel knowledge required.
 
         Includes task counts, duration statistics, session duration, and latest resource utilization
-        per node/backend.
+        per node/backend. Each node entry is the node's last ``per_node`` sample: its
+        ``gpu_percent`` is the busiest GPU of the node. Per-GPU samples are in the event log
+        (``subscribe()``, the JSONL file), not here.
         """
         self.read_metrics()
         spans = self.task_spans()
@@ -924,8 +926,14 @@ class TelemetryManager:
                 "max_seconds": round(max(durations), 6),
             }
 
-        # Latest resource reading per (backend, node_id)
-        resource_events = [e for e in self._event_log if e.event_type == "ResourceUpdate"]
+        # Latest node-level reading per (backend, node_id). A poll sends the per_node sample before
+        # its per_gpu ones, which carry only one GPU's gpu_percent: letting them replace the entry
+        # would wipe the node's CPU, memory, disk and network values.
+        resource_events = [
+            e
+            for e in self._event_log
+            if e.event_type == "ResourceUpdate" and e.resource_scope == "per_node"
+        ]
         nodes: dict = {}
         for ev in resource_events:
             key = f"{ev.backend}/{ev.node_id}"

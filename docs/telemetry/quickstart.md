@@ -83,6 +83,8 @@ asyncio.run(main())
 }
 ```
 
+Each `resources` entry is the node's last node-level sample. On a GPU node its `gpu_percent` is the busiest GPU; the per-GPU values are in the `per_gpu` `ResourceUpdate` events (`subscribe()` and the JSONL file).
+
 ---
 
 ## Reading metrics and spans
