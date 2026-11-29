@@ -750,7 +750,7 @@ Each line in the `.telemetry.jsonl` file is a JSON object with a `"section"` dis
 {"section": "span",   "name": "task", "span_id": "0x…", "trace_id": "0x…", "parent_span_id": "0x…", "duration_ms": 1234.5, …}
 ```
 
-The file is written line-buffered, so it is readable during a live run.
+The file is written in blocks and flushed about once a second while events arrive, so it is readable during a live run, about a second behind.
 
 ## Known limitations
 
