@@ -58,6 +58,13 @@
 - **`DragonNativeExecutionBackend(worker_oom_score_adj=500)`**: pool workers raise their own
   `oom_score_adj`, so the kernel kills a worker before Dragon's services under memory pressure.
   The client keeps each worker's pid from its ready message, and numbers each worker's tasks.
+- **`DragonNativeExecutionBackend(hosts=...)`** limits a backend to some of the runtime's
+  nodes: its pool, its unplaced tasks (process tasks and group templates whose policy names no
+  node included, a template's ranks in blocks over the nodes), its process slots and the
+  placements it accepts. `hosts="local"` is the client's node, so several clients of one
+  multi-node runtime can each keep their pool on their own node without importing Dragon. A list
+  names nodes as Dragon does (the ids in `topology()`); a name that is not a Dragon node fails the
+  start, with Dragon's name for it where the backend can tell. Telemetry still samples every node.
 - **Telemetry: `TaskCompleted` and `TaskFailed` carry what the task used** — with
   `observe_peaks`, `task["observed"]` is flattened into the event's attributes and onto the task
   span, memory in bytes (`memory_peak_bytes`, `cpu_seconds`, `exec_start`, `exec_end`,
