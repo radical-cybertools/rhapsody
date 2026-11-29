@@ -48,6 +48,13 @@
   OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
   the telemetry reference.
 
+- **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
+  export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
+  GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
+  `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
+  it started, so the skill states that limit and its wait and concurrency readings print a
+  warning. `rhapsody-execution` now names it.
+
 ### Changed
 
 - **The `telemetry` extra needs `opentelemetry-sdk>=1.30.0`** (was 1.20), only for the histogram
@@ -150,6 +157,19 @@
   concurrent calls now build their tasks in turns, 20 ms at a time. A call cancelled midway leaves
   the tasks it already built running and reports the rest CANCELED; after any other error the
   caller fails the batch, as before.
+- **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
+  is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
+  empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
+  manager now flushes it about a second after events are written (one timer at a time, so at
+  most one write per second and nothing while no events arrive). The buffer stays, and
+  `checkpoint_interval` still sets the metric and span snapshots.
+- **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
+  sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
+  `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
+  memory, disk and network as `null`, and the `node_gpu_utilization` metric ended at the last
+  GPU's value instead of the busiest one. Both now use only the node-level sample, whose
+  `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
+  only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
   exception queue in a thread that spins a whole core for as long as the group runs: every process

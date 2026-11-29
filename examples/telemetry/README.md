@@ -6,14 +6,27 @@ Scripts for collecting, visualising, and understanding RHAPSODY telemetry output
 
 ## Files
 
-### `00-telemetry.py`
-Basic example of enabling telemetry on a session.
-Starts a `Session` with `start_telemetry()`, submits a batch of `ComputeTask`s,
-waits for completion, then prints the session summary via `telemetry.summary()`.
-**Use it to:** verify your telemetry setup works end-to-end and see what the summary output looks like.
+### `viz/run_real_session.py` — CPU only, no GPU needed
+A real session on the Concurrent backend (a process pool) that runs `/bin/sleep` tasks of three
+lengths with telemetry on, writes the JSONL checkpoint file, and prints its path and the session
+summary. It needs nothing beyond `rhapsody-py[telemetry]`.
 
+```
+python examples/telemetry/viz/run_real_session.py ./telemetry-output 12   # output directory, number of tasks
+```
 
-You must compile the `gpu-cuda-stress.cu` as follows to be usable by the `00-telemetry.py` example:
+**Use it to:** check your telemetry setup end-to-end on any machine, and get a JSONL file for the
+plot scripts below.
+
+---
+
+### `00-telemetry.py` — with a GPU stress task
+Starts a `Session` with `start_telemetry()`, runs 10 copies of a CUDA stress program as
+executable tasks, and prints the session summary via `telemetry.summary()`.
+**Use it to:** see per-GPU utilization in the telemetry. It needs an NVIDIA GPU and `nvcc`;
+on a machine without GPUs use `viz/run_real_session.py` instead.
+
+Compile the stress program first, in the directory you run the example from:
 
 ```
 nvcc gpu-cuda-stress.cu -o gpu-cuda-stress
