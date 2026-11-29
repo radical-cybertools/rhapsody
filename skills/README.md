@@ -8,7 +8,7 @@ The skills guide the agent and point it to RHAPSODY's own documentation, example
 
 | Skill | Use it for | Status |
 |---|---|---|
-| [`rhapsody-execution`](rhapsody-execution/SKILL.md) | Choose and configure a backend (Concurrent, Dask, Dragon, RADICAL-Pilot, Orbit), define and submit workloads of `ComputeTask`s, set per-task resources and CPU/GPU affinity, monitor and collect results, handle failures and retries | Released (RHAPSODY 0.7.0) |
+| [`rhapsody-execution`](rhapsody-execution/SKILL.md) | Choose and configure a backend (Concurrent, Dask, Dragon, Orbit), define and submit workloads of `ComputeTask`s, set per-task resources and CPU/GPU affinity, monitor and collect results, handle failures and retries | Released (RHAPSODY 0.7.0) |
 | `rhapsody-telemetry` | Enable, monitor and export telemetry; diagnose runs | Planned |
 | `rhapsody-performance` | Throughput and overhead experiments, strong/weak scaling, comparing configurations | Planned |
 | `rhapsody-ai-hpc` | `AITask` and inference backends, coupling simulation with inference | Planned |
@@ -114,9 +114,20 @@ pre-commit run --files $(find skills -type f)
 - **`tools/check_skills.py`** passes. A negative test confirmed it catches a bad name, a broken link and missing `$RHAPSODY_REPO` paths.
 - **Repository pre-commit hooks** pass on `skills/`: ruff, ruff-format, docformatter, typos, detect-secrets.
 
+**Executed later on RHAPSODY `main` at `a8117d1`** (reporting 0.7.0; a non-Cray Slurm cluster, dragonhpc 0.15.0, Python 3.12.15, batch jobs)
+- **Two nodes, `assets/workload_template.py --backend dragon --pin-cpus`:**
+  - Executables, functions and the 4-rank job ran on both nodes, alternating between them.
+  - Every pinned function process and both rank groups reported exactly their assigned core (`[placement ok]`).
+  - The same run with `--telemetry` also passed.
+  - The launch followed the machine's guide in `docs/hpc-machines/` (step 2 of "Launching on a specific machine"), with the TCP transport.
+- **One node with 2 NVIDIA GPUs, `--backend dragon --gpus-per-task 1`:**
+  - Executables received GPU 0 and 1 round-robin, and every function and the job was bound to its GPU (`[placement ok]`).
+  - The job could use 16 cores of the node, so Dragon sized its pool to 16 workers and logged the partial-node warning.
+- **Clean exits:** after every run, no Dragon processes or shared-memory segments were left.
+
 **Static only** (checked against code and installed signatures, not run)
-- **Multi-node Dragon** (`references/multi-node.md`). The steps are distilled from the machine guides in `docs/hpc-machines/` and from field notes on a non-Cray Slurm cluster. Every `dragon`, `dragon-network-config` and `dragon-config` flag was checked against the dragonhpc 0.15.0 `--help`, and the interface-check command was run locally. It was not run on multiple nodes.
+- **The generic multi-node steps** (`references/multi-node.md`). They are distilled from the machine guides in `docs/hpc-machines/` and from field notes on a non-Cray Slurm cluster. Every `dragon`, `dragon-network-config` and `dragon-config` flag was checked against the dragonhpc 0.15.0 `--help`, and the interface-check command was run locally. The two-node run above followed a machine guide instead.
 - MPI jobs with `pmi="pmix"`/`"cray"`.
-- GPU affinity with `Policy(gpu_affinity=...)` and Dask GPU scheduling: there were no GPUs, so placement was never observed.
+- Dask GPU scheduling (`resources={"GPU": n}`), and the "CPU and GPU affinity" snippet of `SKILL.md` on a GPU node (the template's GPU placement above uses the same `Policy(gpu_affinity=...)`).
 - Dask on a batch-scheduler cluster.
-- RADICAL-Pilot and Orbit, which were not installed.
+- Orbit, which was not installed.
