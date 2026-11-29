@@ -32,17 +32,20 @@ import queue
 import resource
 import shutil
 import signal
+import socket
 import threading
 import time
 import uuid
 from collections import Counter
 from collections import defaultdict
 from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Literal
 
 from rhapsody.api.errors import TaskExecutionError
 
@@ -449,16 +452,19 @@ class DragonNativeExecutionBackend(BaseBackend):
         pmi: The PMI of every ``process_templates`` group whose task sets none: ``"pmix"``,
             ``"cray"``, ``"none"`` or a Dragon ``PMIBackend``. An unknown name raises
             ``ValueError`` before anything starts.
-        hosts: The Dragon nodes this backend uses, by hostname. Defaults to all of the runtime's
-            nodes. With a list, the backend acts as if the runtime had only those nodes: its pool,
-            its unplaced tasks, its process slots and the placements it accepts. Several clients
-            of one multi-node runtime, one per node, can each pass their own node, so that each
-            pool stays on its client's node instead of every client starting workers everywhere.
+        hosts: The Dragon nodes this backend uses: ``"local"`` for the client's node, or a list
+            of hostnames as Dragon names them (the ids in ``topology()``). Defaults to all of the
+            runtime's nodes. With ``hosts``, the backend acts as if the runtime had only those
+            nodes: its pool, its unplaced tasks, its process slots and the placements it accepts.
+            Several clients of one multi-node runtime, one per node, can each pass ``"local"``, so
+            that each pool stays on its client's node instead of every client starting workers
+            everywhere.
             A process task whose policy names no node goes to those nodes in turn, the client's
             first (one with its GPUs, if its policy has GPU affinity), and so does each template
             of a ``process_templates`` group, its ranks in blocks over them; without ``hosts``
             Dragon places them anywhere in the runtime. A host that is not a Dragon node raises
-            ``ValueError`` when the backend starts.
+            ``ValueError`` when the backend starts, with Dragon's name for it where it can tell
+            (Dragon may not spell a node as ``socket.gethostname()`` does).
         name: Backend name.
     """
 
@@ -477,17 +483,17 @@ class DragonNativeExecutionBackend(BaseBackend):
         worker_start_timeout: float = 300.0,
         pmi: str | PMIBackend | None = None,
         name: str | None = "dragon_native",
-        hosts: list[str] | None = None,
+        hosts: Sequence[str] | Literal["local"] | None = None,
     ):
         if Process is None:
             raise RuntimeError(DRAGON_NATIVE_INIT_ERROR)
         if workers_per_node is not None and workers_per_node < 0:
             raise ValueError("workers_per_node must be >= 0")
-        if hosts is not None:
+        if hosts is not None and hosts != "local":  # "local" is resolved in _start()
             hosts = [] if isinstance(hosts, str) else list(dict.fromkeys(hosts))
             if not hosts or not all(isinstance(h, str) and h for h in hosts):
                 raise ValueError(
-                    "hosts must be a non-empty list of hostnames, or None for all nodes"
+                    'hosts must be "local", a non-empty list of hostnames, or None for all nodes'
                 )
         if gpu_workers_per_set < 1:
             raise ValueError("gpu_workers_per_set must be >= 1")
@@ -645,6 +651,8 @@ class DragonNativeExecutionBackend(BaseBackend):
         Runs off the loop.
         """
         self._client_host = current_node().hostname
+        if self._hosts == "local":
+            self._hosts = [self._client_host]
         for h_uid in System().nodes:
             node = Node(h_uid)
             self._nodes[node.hostname] = {
@@ -658,9 +666,7 @@ class DragonNativeExecutionBackend(BaseBackend):
         if self._hosts is not None:
             unknown = [h for h in self._hosts if h not in self._nodes]
             if unknown:
-                raise ValueError(
-                    f"hosts {unknown} are not Dragon nodes; nodes: {sorted(self._nodes)}"
-                )
+                raise self._unknown_hosts(unknown)
             self._nodes = {h: self._nodes[h] for h in self._hosts}
             self._hosts_by_huid = {info["h_uid"]: h for h, info in self._nodes.items()}
         first = [self._client_host] if self._client_host in self._nodes else []
@@ -2026,6 +2032,34 @@ class DragonNativeExecutionBackend(BaseBackend):
             where = f"Dragon node {host!r}" if host else "any Dragon node"
             listed = {h: self._nodes[h]["gpus"] for h in hosts}
             raise ValueError(f"task {uid}: GPUs {sorted(gpus)} are not on {where}; GPUs: {listed}")
+
+    def _unknown_hosts(self, unknown: list[str]) -> ValueError:
+        """The error for ``hosts`` that are not Dragon nodes, with Dragon's names for them.
+
+        Dragon may not name a node as its OS does: a runtime of one node calls it ``localhost``,
+        and a node's name may be its short name. A name that is the client's own hostname, long or
+        short, is the client's node; one whose short name is that of one node is that node.
+        """
+
+        def short(name: str) -> str:
+            return name.split(".", 1)[0]
+
+        mine = socket.gethostname()
+        by_short: dict[str, list[str]] = defaultdict(list)
+        for node in self._nodes:
+            by_short[short(node)].append(node)
+        meant = {}
+        for h in unknown:
+            if h == mine or short(h) == short(mine):
+                meant[h] = self._client_host
+            elif len(by_short.get(short(h), [])) == 1:
+                meant[h] = by_short[short(h)][0]
+        hint = f"; Dragon's names for them: {meant}" if meant else ""
+        return ValueError(
+            f"hosts {unknown} are not Dragon nodes; nodes: {sorted(self._nodes)}{hint}. Give"
+            ' hosts as Dragon names them (the ids in topology()), or hosts="local" for the'
+            " client's node"
+        )
 
     def _not_ours(self, uid: str, what: str, host: str | None) -> ValueError:
         """The error for a placement on a node the backend does not use."""
