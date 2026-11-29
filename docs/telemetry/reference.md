@@ -543,7 +543,7 @@ RHAPSODY emits three span types. The session and task spans are in the `"rhapsod
 ```
 session span
 ├── attributes:
-│     session_id = "session.0001"
+│     session_id = "rhapsody.session.3f9c1a2b"
 │     backend    = "rhapsody"
 └── parent: none  (this is the trace root)
 ```
@@ -556,9 +556,9 @@ All task spans and resource events are linked to this trace via the same `trace_
 task span
 ├── parent:  session span
 ├── attributes:
-│     session_id = "session.0001"
+│     session_id = "rhapsody.session.3f9c1a2b"
 │     backend    = "dragon"
-│     task_id    = "task.0042"
+│     task_id    = "task.000042"
 │     executable = "/usr/bin/python"
 │     task_type  = "compute"
 │     status     = "completed" | "failed"
