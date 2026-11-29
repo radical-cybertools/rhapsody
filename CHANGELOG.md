@@ -18,6 +18,13 @@
   `tests/integration/test-hpc/benchmarks/dragon_throughput.py` measures it with
   `--with-rhapsody-dragon-native`, and `--workers_per_node` sets its pool size;
   `tests/performance/dragon_native_busy_client.py` measures it next to a busy thread.
+- **`DragonNativeExecutionBackend(hosts=...)`** limits a backend to some of the runtime's
+  nodes: its pool, its unplaced tasks (process tasks and group templates whose policy names no
+  node included, a template's ranks in blocks over the nodes), its process slots and the
+  placements it accepts. `hosts="local"` is the client's node, so several clients of one
+  multi-node runtime can each keep their pool on their own node without importing Dragon. A list
+  names nodes as Dragon does (the ids in `topology()`); a name that is not a Dragon node fails the
+  start, with Dragon's name for it where the backend can tell. Telemetry still samples every node.
 - **Telemetry (experimental): every backend has an emitter.** `backend.telemetry` is a no-op
   emitter (`enabled` is `False`) until the telemetry manager attaches the backend and hands it a
   real one through the new `BaseBackend.register_emitter` / `DataBackend.register_emitter` hook
@@ -100,6 +107,12 @@
 
 ### Fixed
 
+- **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
+  is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
+  empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
+  manager now flushes it about a second after events are written (one timer at a time, so at
+  most one write per second and nothing while no events arrive). The buffer stays, and
+  `checkpoint_interval` still sets the metric and span snapshots.
 - **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
   sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
   `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
