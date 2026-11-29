@@ -9,7 +9,7 @@ The skills guide the agent and point it to RHAPSODY's own documentation, example
 | Skill | Use it for | Status |
 |---|---|---|
 | [`rhapsody-execution`](rhapsody-execution/SKILL.md) | Choose and configure a backend (Concurrent, Dask, Dragon, Orbit), define and submit workloads of `ComputeTask`s, set per-task resources and CPU/GPU affinity, monitor and collect results, handle failures and retries | Released (RHAPSODY 0.7.0) |
-| `rhapsody-telemetry` | Enable, monitor and export telemetry; diagnose runs | Planned |
+| [`rhapsody-telemetry`](rhapsody-telemetry/SKILL.md) | Turn on, watch, read, plot and export telemetry (OpenTelemetry, JSONL); add custom events; diagnose slow or failing runs (concurrency, waits, failures by error type, idle GPUs, memory) | Experimental; ships after its bug fixes (see Validation) |
 | `rhapsody-performance` | Throughput and overhead experiments, strong/weak scaling, comparing configurations | Planned |
 | `rhapsody-ai-hpc` | `AITask` and inference backends, coupling simulation with inference | Planned |
 
@@ -23,6 +23,10 @@ rhapsody-execution/
 ├── references/multi-node.md      # machine-agnostic multi-node Dragon setup and launch
 ├── scripts/rhapsody_env.py       # environment report + live API signatures
 └── assets/workload_template.py   # runnable heterogeneous workload (executables, functions, Dragon job)
+
+rhapsody-telemetry/
+├── SKILL.md                      # enable, watch, read, export, diagnose, custom events
+└── references/diagnosis.md       # symptom → signal → action, with stdlib snippets over the JSONL file
 ```
 
 ## Install
@@ -59,8 +63,11 @@ Ask in plain language. The agent selects the skill from its description:
 - "Run these 200 independent parameter cases on 8 workers and report which ones failed."
 - "Pin each of my simulation processes to its own core on the Dragon allocation."
 - "My RHAPSODY tasks fail with exit code 127. Find out why."
+- "Turn on telemetry for my RHAPSODY run and alert me when a task fails."
+- "My run on 4 nodes took twice as long as expected. Use its telemetry file to find out why."
+- "Are my GPUs actually busy during this RHAPSODY run?"
 
-In Claude Code you can also invoke the skill directly with `/rhapsody-execution`.
+In Claude Code you can also invoke a skill directly, for example `/rhapsody-execution` or `/rhapsody-telemetry`.
 
 ## Versioning and maintenance
 
@@ -120,3 +127,38 @@ pre-commit run --files $(find skills -type f)
 - GPU affinity with `Policy(gpu_affinity=...)` and Dask GPU scheduling: there were no GPUs, so placement was never observed.
 - Dask on a batch-scheduler cluster.
 - Orbit, which was not installed.
+
+## Validation: `rhapsody-telemetry` (RHAPSODY `main` at `a8117d1`, reporting 0.7.0)
+
+**Environment:** a Slurm cluster without Cray PE, Linux. Python 3.12.15 with `rhapsody-py` installed editable from this checkout, plus `[dask,telemetry,dev,dragon]` (dragonhpc 0.15.0, opentelemetry-sdk 1.45.2), `opentelemetry-exporter-otlp-proto-http` 1.45.2, matplotlib and numpy. Three batch jobs: one CPU node; two CPU nodes; one GPU node with 2 NVIDIA GPUs. The harness extracts every Python block from `SKILL.md` and `references/diagnosis.md` and runs it unchanged inside a workload that includes a failing executable and a failing function. It is not part of the skill.
+
+**Executed and passing**
+
+- **Snippets** (166 checks, 161 passed, on Concurrent, Dask, `dragon` and `dragon_native`; the 5 failures are listed under "Open dependencies"):
+  - **Step 2 program:** run as its own script on all four backends; only the backend lines were swapped.
+  - **Step 3 subscriber:** progress, failure alerts for both failing tasks, a raising subscriber that does not stop the session, an async subscriber.
+  - **Step 4 reads:** `summary()`, `task_spans()` and the `task_duration_seconds` metric; a span covering the whole task life; `TelemetryReader.read_traces(task_id=...)`; the JSONL name and its `event`/`metric`/`span` sections.
+  - **Plot scripts:** both wrote their PNG.
+  - **Step 5 export:** OTLP HTTP export of spans and metrics to a local receiver; `export_as_otlp()`.
+  - **Step 7:** a custom event in the file; an event emitted after close is dropped.
+  - **Rules and troubleshooting:** `get_telemetry()` after close; no `checkpoint_path`, no file; `drain_on_stop=False` logs a warning and drops queued events; both `define_event` errors; the step 1 command; the logging block.
+  - **Diagnosis blocks:** run as one script on every run's file, and on the files of the two runs below.
+- **Two nodes:** both Dragon backends reported per-node resource events from both nodes, and tasks ran on both.
+- **GPU node:** per-GPU events for both GPUs on Concurrent (nvidia-ml-py) and `dragon`, with utilization up to 100 % under a CUDA stress task. The "idle GPUs" snippet read them correctly: busy under stress, 0 % for tasks that do not use the GPU. `examples/telemetry/00-telemetry.py` ran.
+- **Composition with `rhapsody-execution`:** its template, run with `--telemetry` on two nodes and on the GPU node, gave files that the diagnosis blocks read.
+- **Clean exits:** no Dragon processes or shared-memory segments were left after any Dragon run.
+- **Checks:** `tools/check_skills.py` passes. The repository pre-commit hooks pass on `skills/`.
+
+**Static only** (checked against the code and docs, not run)
+- **Experimental parts:** inference telemetry (`DragonVllmInferenceBackend`) and backend emitters and instrumentations.
+- **Exporters:** the Prometheus reader and the gRPC exporter. The OTLP HTTP export went to a local test receiver, not to Jaeger or another real collector.
+- **Not exercised:** `span_scope()` and `resource=`/`OTEL_SERVICE_NAME`; Concurrent with a process pool; Dask on a multi-node cluster; GPUs from vendors other than NVIDIA.
+- **Never triggered:** the memory-pressure and growing-wait readings in `references/diagnosis.md` were computed, but no run produced those conditions.
+
+**Open dependencies** (the skill describes the fixed behaviour; details in the maintainers' bug log):
+- **B-05:** `TaskStarted` marks hand-off to the backend, not the real start. Wait times, execution times and the concurrency peak are wrong until it is fixed, and 3 of the failed checks are this bug.
+- **B-08 f/g:** the quickstart example and its plot path.
+- **B-09:** the CPU-only example is not listed.
+- **B-12:** the checkpoint file is not line-buffered.
+- **B-18:** `summary()["resources"]` on GPU nodes.
+- **Short runs:** the other 2 failed checks came from one `dragon_native` run of 2.9 s on two nodes, which ended before the first resource sample (stated in the skill's Limits).

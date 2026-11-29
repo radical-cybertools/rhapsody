@@ -38,6 +38,11 @@
   OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
   the telemetry reference.
 
+- **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
+  export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
+  GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
+  `references/diagnosis.md`. `rhapsody-execution` now names it.
+
 ### Changed
 
 - **The `telemetry` extra needs `opentelemetry-sdk>=1.30.0`** (was 1.20), only for the histogram
