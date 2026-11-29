@@ -20,11 +20,13 @@ This pulls in `opentelemetry-sdk`. All other telemetry dependencies (`psutil`, `
 
 ```python
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
 from rhapsody import Session, ComputeTask
 from rhapsody.backends import ConcurrentExecutionBackend
 
 async def main():
-    backend = ConcurrentExecutionBackend(num_workers=4)
+    backend = await ConcurrentExecutionBackend(ThreadPoolExecutor(max_workers=4))
     session = Session(backends=[backend])
 
     # 1. Start telemetry — single await, returns TelemetryManager
@@ -50,7 +52,7 @@ asyncio.run(main())
 
 ```python
 {
-    "session_id": "session.0000",
+    "session_id": "rhapsody.session.3f9c1a2b",
     "duration_seconds": 3.42,
     "tasks": {
         "submitted": 20,
@@ -178,7 +180,7 @@ reader = TelemetryReader(telemetry)
 sub.subscribe(lambda e: print(e.event_type))
 
 # Pull API — filter by session or task
-task_spans = reader.read_traces(task_id="task.0042")
+task_spans = reader.read_traces(task_id="task.000042")
 ```
 
 ---
@@ -189,7 +191,7 @@ When `checkpoint_path` is set, RHAPSODY writes a JSONL file:
 
 ```
 telemetry/
-└── rhapsody.session.session.0000.1775068460.telemetry.jsonl
+└── rhapsody.session.3f9c1a2b.1775068460.telemetry.jsonl
 ```
 
 The file is written **line-buffered** during the session — you can `tail -f` it in another terminal to watch events stream in real time.
@@ -197,10 +199,11 @@ The file is written **line-buffered** during the session — you can `tail -f` i
 ### Plotting the checkpoint
 
 ```bash
-python examples/plot.py telemetry/rhapsody.session.session.0000.1775068460.telemetry.jsonl
+python examples/telemetry/plot_dashboard.py telemetry/rhapsody.session.3f9c1a2b.1775068460.telemetry.jsonl
+python examples/telemetry/plot_session_snapshot.py telemetry/rhapsody.session.3f9c1a2b.1775068460.telemetry.jsonl
 ```
 
-This produces a multi-panel PNG (shown in [Integrations — Real Run Visualization](integrations.md#real-run-visualization)) with CPU, memory, GPU (per-device), disk I/O, network I/O, task throughput, and task lifetime timeline.
+Each script writes a multi-panel PNG next to the JSONL file. `plot_dashboard.py` gives an overview: task durations, concurrency, throughput, and CPU, memory and per-GPU utilization. `plot_session_snapshot.py` adds diagnostics: queue wait, routing and end-to-end latency, duration percentiles, and a cross-check of the OTel counters. Both need `matplotlib` and `numpy`; [`examples/telemetry/README.md`](https://github.com/radical-cybertools/rhapsody/blob/main/examples/telemetry/README.md) describes every panel.
 
 ---
 
