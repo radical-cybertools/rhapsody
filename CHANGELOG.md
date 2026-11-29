@@ -100,6 +100,13 @@
 
 ### Fixed
 
+- **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
+  sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
+  `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
+  memory, disk and network as `null`, and the `node_gpu_utilization` metric ended at the last
+  GPU's value instead of the busiest one. Both now use only the node-level sample, whose
+  `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
+  only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
   exception queue in a thread that spins a whole core for as long as the group runs: every process

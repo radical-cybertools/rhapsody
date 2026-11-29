@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("opentelemetry", reason="opentelemetry-sdk not installed")
 
+from rhapsody.telemetry.events import ResourceUpdate
 from rhapsody.telemetry.events import TaskCanceled
 from rhapsody.telemetry.events import TaskCompleted
 from rhapsody.telemetry.events import TaskCreated
@@ -696,6 +697,24 @@ class TestConvenienceMethods:
         assert s["tasks"]["submitted"] == 1
         assert s["tasks"]["completed"] == 1
         assert s["duration"]["mean_seconds"] is not None
+
+    async def test_summary_resources_keep_the_node_sample_on_gpu_nodes(self, manager):
+        # A poll on a GPU node: the per_node sample (gpu_percent = busiest GPU), then one per GPU.
+        for kw in (
+            {"cpu_percent": 40.0, "memory_percent": 25.0, "gpu_percent": 90.0},
+            {"gpu_percent": 90.0, "gpu_id": 0},
+            {"gpu_percent": 5.0, "gpu_id": 1},
+        ):
+            manager.emit(
+                make_event(
+                    ResourceUpdate, session_id="test-session", backend="dragon", node_id="n1", **kw
+                )
+            )
+        await asyncio.sleep(0.1)
+        entry = manager.summary()["resources"]["dragon/n1"]
+        assert entry["cpu_percent"] == 40.0
+        assert entry["memory_percent"] == 25.0
+        assert entry["gpu_percent"] == 90.0
 
 
 class TestCheckpointFile:
