@@ -36,11 +36,6 @@ except ImportError as exc:
     EndpointRuntime = None
     _radical_orbit_import_error = exc
 
-try:
-    import radical.prof as rprof
-except ImportError:
-    rprof = None
-
 _TASK_TOPICS = ("task_status", "task_status_batch")
 
 
@@ -175,6 +170,9 @@ class OrbitExecutionBackend(BaseBackend):
         # notification and local-cancel paths don't double-fire the same
         # terminal state
         self._terminal_fired: set[str] = set()
+        # uid -> in-flight fetch of an executable's stdout/stderr (see
+        # _apply_task_update), so a duplicate DONE does not fetch twice
+        self._output_fetches: dict[str, asyncio.Task] = {}
 
         self._callback_func: Callable = lambda t, s: None
         self._initialized = False
@@ -202,9 +200,6 @@ class OrbitExecutionBackend(BaseBackend):
         # Background (timer-triggered) flush tasks, awaited on shutdown so a
         # batch that is mid-send is never dropped.
         self._inflight_flushes: set[asyncio.Task] = set()
-
-        # -- profiling --
-        self._prof = rprof.Profiler("client.task", ns="radical.orbit") if rprof else None
 
     # ------------------------------------------------------------------
     # Async init
@@ -401,13 +396,62 @@ class OrbitExecutionBackend(BaseBackend):
             if key in body:
                 task[key] = body[key]
 
-        # Profile task completion on client side
-        if self._prof:
-            self._prof.prof("task_complete", uid=uid, state=state)
+        # A DONE notification carries no stdout/stderr: the ORBIT rhapsody
+        # plugin keeps notifications small and leaves them to
+        # ``GET /task/{sid}/{uid}``.  An executable's result *is* its stdout
+        # (asyncflow resolves it from ``task["stdout"]``), so fetch the full
+        # task before reporting it done; the callback fires from the fetch.
+        if (
+            str(state).upper() == "DONE"
+            and "stdout" not in body
+            and task.get("executable") is not None
+            and task.get("function") is None
+        ):
+            if uid not in self._output_fetches:
+                fetch = asyncio.ensure_future(self._fetch_output_then_fire(task, state))
+                self._output_fetches[uid] = fetch
+                fetch.add_done_callback(lambda _f, u=uid: self._output_fetches.pop(u, None))
+            return
 
         # Already on the event-loop thread (dispatched from
         # _on_task_notification via call_soon_threadsafe), so fire directly.
         self._fire_callback(task, state)
+
+    async def _fetch_output_then_fire(self, task: dict, state: str) -> None:
+        """Fetch a DONE executable task's stdout/stderr, then fire its callback.
+
+        Runs on the event loop; the blocking HTTP call goes to a thread.  If the fetch fails, the
+        task is reported FAILED with the reason rather than DONE without its result.
+        """
+        uid = task.get("uid")
+        try:
+            full = await asyncio.to_thread(self._rh.get_task, uid)
+            if not isinstance(full, dict):
+                raise TypeError(f"get_task returned {type(full).__name__}, not a dict")
+        except Exception as e:
+            if uid in self._tasks:  # else a terminal state fired meanwhile
+                self._fail_fetch(task, uid, e)
+            return
+
+        if uid not in self._tasks:
+            return  # a terminal state fired meanwhile
+        # A pool dispatcher's TaskRecord has no stdout: fail rather than resolve with "".
+        if "stdout" not in full:
+            self._fail_fetch(task, uid, "the fetched task carries no stdout")
+            return
+        for key in ("stdout", "stderr", "exit_code"):
+            if key in full:
+                task[key] = full[key]
+        self._fire_callback(task, state)
+
+    def _fail_fetch(self, task: dict, uid: str, reason: Any) -> None:
+        """Report a DONE executable whose output could not be fetched as FAILED."""
+        self.logger.warning("Task %s is DONE but its output could not be fetched: %s", uid, reason)
+        task["state"] = "FAILED"
+        task["exception"] = RuntimeError(
+            f"task {uid} finished, but its stdout could not be fetched: {reason}"
+        )
+        self._fire_callback(task, "FAILED")
 
     def _fire_callback(self, task: dict, state: str) -> None:
         """Invoke the Rhapsody state callback, at most once per terminal state.
@@ -482,8 +526,8 @@ class OrbitExecutionBackend(BaseBackend):
             self._broker_url = rt.broker_url
 
             # pool mode: the dispatcher lives on the broker participant, so
-            # there is no endpoint to select -- the pool's pilots pick the
-            # executing endpoints, not this backend
+            # there is no endpoint to select -- the pool picks the executing
+            # endpoints, not this backend
             if self._pool and not self._endpoint_name:
                 self._endpoint_name = "broker"
 
@@ -640,10 +684,9 @@ class OrbitExecutionBackend(BaseBackend):
         # orphaned ``ensure_future`` task and never reach the awaiter.
         await self._check_python_compat(tasks)
 
-        # Assign UIDs, register locally, emit submit prof events — single pass
+        # Assign UIDs and register locally — single pass
         import uuid
 
-        prof = self._prof
         for task in tasks:
             task.setdefault("uid", f"task.{uuid.uuid4().hex[:8]}")
             # pool mode: route every task into this backend's pool; a task
@@ -651,8 +694,6 @@ class OrbitExecutionBackend(BaseBackend):
             if self._pool:
                 task.setdefault("pool", self._pool)
             self._tasks[task["uid"]] = task
-            if prof:
-                prof.prof("task_submit", uid=task["uid"])
 
         # No batching — submit immediately
         if self._batch_window <= 0:
@@ -736,11 +777,6 @@ class OrbitExecutionBackend(BaseBackend):
         # NOTE: compat is validated up front in submit_tasks(); buffered tasks
         # are already known-good by the time they reach the flush.
 
-        prof = self._prof
-        if prof:
-            for t in batch:
-                prof.prof("task_batch_flush", uid=t.get("uid", "?"))
-
         self.logger.debug("Flushing batch of %d tasks", len(batch))
         async with self._send_lock:
             try:
@@ -764,7 +800,8 @@ class OrbitExecutionBackend(BaseBackend):
         if not self._initialized:
             await self._async_init()
 
-        if uid not in self._tasks:
+        # Unknown, or already DONE with its output being fetched.
+        if uid not in self._tasks or uid in self._output_fetches:
             return False
 
         # If the task is still buffered locally (not yet flushed), the endpoint
@@ -830,6 +867,11 @@ class OrbitExecutionBackend(BaseBackend):
         if self._inflight_flushes:
             await asyncio.gather(*list(self._inflight_flushes), return_exceptions=True)
 
+        # Let output fetches for already-DONE executables finish while the
+        # client is still open, so their futures resolve.
+        if self._output_fetches:
+            await asyncio.gather(*list(self._output_fetches.values()), return_exceptions=True)
+
         self._backend_state = BackendMainStates.SHUTDOWN
 
         # close() calls perform blocking network I/O — run them off the loop.
@@ -864,9 +906,6 @@ class OrbitExecutionBackend(BaseBackend):
             except Exception as e:
                 self.logger.warning("Failed to stop endpoint runtime: %s", e)
             self._runtime = None
-
-        if self._prof:
-            self._prof.close()
 
         self.logger.info("Orbit execution backend shutdown complete")
 
