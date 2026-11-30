@@ -259,6 +259,10 @@ class DragonExecutionBackend(BaseBackend):
 
     # Hygiene backstop: max wall-clock seconds a tuid can stay pending before it's dropped.
     PENDING_TUID_TIMEOUT = 30.0
+    # Seconds shutdown() lets tracked tasks finish before it reports the rest CANCELED.
+    SHUTDOWN_GRACE_S = 5.0
+    # Seconds shutdown() waits for the monitor thread to exit once it is told to stop.
+    MONITOR_STOP_TIMEOUT_S = 5.0
 
     @classmethod
     def is_available(cls) -> bool:
@@ -317,6 +321,11 @@ class DragonExecutionBackend(BaseBackend):
         self._warned_job_timeout = False
 
         self._shutdown_event = threading.Event()
+        # Set by shutdown() once the grace period is over: the monitor thread then exits even
+        # if tasks are still tracked (shutdown reports those CANCELED).
+        self._monitor_stop = threading.Event()
+        # Backends that use this backend's Batch; shutdown() stops them first (add_dependent).
+        self._dependents: list[BaseBackend] = []
 
         self.logger.info(
             f"DragonExecutionBackend: {self.batch.num_workers} workers, "
@@ -383,7 +392,11 @@ class DragonExecutionBackend(BaseBackend):
         """
         self.logger.debug("Starting Dragon batch monitor loop (event-driven)")
 
-        while not self._shutdown_event.is_set() or self._monitored_batches or self._pending_tuids:
+        # Runs until shutdown, and after it while tracked tasks may still finish; shutdown()
+        # sets _monitor_stop when its grace period ends, so the loop cannot outlive the backend.
+        while not self._monitor_stop.is_set() and (
+            not self._shutdown_event.is_set() or self._monitored_batches or self._pending_tuids
+        ):
             try:
                 tuid = self.batch.poll(timeout=0.05)
 
@@ -794,56 +807,127 @@ class DragonExecutionBackend(BaseBackend):
 
         return cancelled
 
+    def add_dependent(self, backend: BaseBackend) -> None:
+        """Register a backend that uses this backend's Batch, for example through a cloned handle.
+
+        :meth:`shutdown` shuts every dependent down, newest first, before it closes the Batch,
+        so no dependent loses its Batch while it still has work. A dependent's own shutdown is
+        expected to be idempotent: a Session that holds it calls it again, later.
+
+        Args:
+            backend: The dependent backend; anything with an ``async shutdown()``.
+
+        Raises:
+            ValueError: If ``backend`` is this backend.
+        """
+        if backend is self:
+            raise ValueError("a backend cannot depend on itself")
+        if backend not in self._dependents:
+            self._dependents.append(backend)
+
     async def shutdown(self) -> None:
-        """Shutdown the backend and clean up resources."""
+        """Shut the backend down; every task it still tracks ends DONE, FAILED or CANCELED.
+
+        In order:
+
+        1. Shut down the dependents (:meth:`add_dependent`), newest first. Their errors are
+           logged and do not stop this shutdown.
+        2. Let tracked tasks finish for up to ``SHUTDOWN_GRACE_S``; the monitor thread keeps
+           delivering their results meanwhile.
+        3. Stop the monitor thread, then report every task still tracked as CANCELED. Such a
+           task may still be running in Dragon; its late result is ignored.
+        4. Close the Batch, off the event loop: join it, then destroy it only if it was created
+           with ``managed_lifecycle=True``. Only a Batch that fails to join is terminated.
+
+        Calling it again is a no-op.
+        """
         if self._backend_state == BackendMainStates.SHUTDOWN:
             return
 
-        # Set backend state to SHUTDOWN
         self._backend_state = BackendMainStates.SHUTDOWN
         self.logger.debug(f"Backend state set to: {self._backend_state.value}")
         self.logger.info("Shutting down Dragon backend")
+
+        for dependent in reversed(self._dependents):
+            try:
+                await dependent.shutdown()
+            except Exception:
+                self.logger.exception(
+                    f"Dependent backend {getattr(dependent, 'name', dependent)!r} failed to shut "
+                    "down; closing the Batch anyway"
+                )
+
+        # The monitor loop keeps running while tasks are tracked; deliveries reach this loop.
         self._shutdown_event.set()
+        thread = self._batch_monitor_thread
+        deadline = time.monotonic() + self.SHUTDOWN_GRACE_S
+        while (
+            self._task_registry
+            and thread is not None
+            and thread.is_alive()
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.05)
 
-        # Wait for monitor thread to finish if it exists
-        if self._batch_monitor_thread and self._batch_monitor_thread.is_alive():
-            try:
-                self.logger.debug("Waiting for batch monitor thread to stop...")
-                self._batch_monitor_thread.join(timeout=5.0)
-                if self._batch_monitor_thread.is_alive():
-                    self.logger.warning("Batch monitor thread did not stop within timeout")
-            except Exception as e:
-                self.logger.exception(f"Error stopping monitor thread: {e}")
+        self._monitor_stop.set()
+        if thread is not None and thread.is_alive():
+            await asyncio.to_thread(thread.join, self.MONITOR_STOP_TIMEOUT_S)
+            if thread.is_alive():
+                self.logger.warning(
+                    f"Batch monitor thread did not stop within {self.MONITOR_STOP_TIMEOUT_S} s"
+                )
+        # Run any delivery the monitor handed to this loop before it stopped.
+        await asyncio.sleep(0)
 
-        # Close Batch
-        if self.batch:
-            try:
-                self.logger.debug("Joining batch...")
-                self.batch.join(timeout=10.0)
-                self.logger.debug("Destroying batch...")
-                self.batch.destroy(timeout=15.0)
-                self.logger.debug("Batch destroyed successfully")
-            except Exception as e:
-                self.logger.warning(f"Error closing batch gracefully: {e}")
-                try:
-                    self.logger.debug("Attempting to terminate batch...")
-                    self.batch.terminate()
-                except Exception as te:
-                    self.logger.warning(f"Error terminating batch: {te}")
-
-            # Remove Dragon's task_logs directory
-            try:
-                shutil.rmtree(self.batch.log_dir(), ignore_errors=True)
-            except RuntimeError:
-                pass  # task_logs was explicitly disabled; nothing to remove
-            except Exception as e:
-                self.logger.warning(f"Failed to remove Dragon task_logs directory: {e}")
-
-        self._task_registry.clear()
+        unfinished = list(self._task_registry)
+        if unfinished:
+            self.logger.warning(
+                f"Shutdown: {len(unfinished)} task(s) had not finished after "
+                f"{self.SHUTDOWN_GRACE_S} s; reporting them CANCELED (first: {unfinished[:5]})"
+            )
+            self._deliver_cancelled(unfinished)
+        self._monitored_batches.clear()
         self._pending_tuids.clear()
         self._cancelled_tuids.clear()
+
+        if self.batch:
+            await asyncio.to_thread(self._close_batch)
+
         self._state = "idle"
         self.logger.info("Dragon backend shutdown complete")
+
+    def _close_batch(self) -> None:
+        """Join the Batch; destroy it only if managed; terminate it only if it fails to join.
+
+        Runs in a worker thread: every call here may block for seconds. A default (unmanaged)
+        Batch shuts down by itself once its last client has joined, and its ``destroy()``
+        raises, so calling it would only lead to a forced ``terminate()``, which would also kill
+        any other client still attached.
+        """
+        try:
+            self.logger.debug("Joining batch...")
+            self.batch.join(timeout=10.0)
+        except Exception as e:
+            self.logger.warning(f"Batch did not join cleanly ({e}); terminating it")
+            try:
+                self.batch.terminate()
+            except Exception as te:
+                self.logger.warning(f"Error terminating batch: {te}")
+        else:
+            if getattr(self.batch, "managed_lifecycle", False):
+                try:
+                    self.logger.debug("Destroying managed batch...")
+                    self.batch.destroy(timeout=15.0)
+                except Exception as e:
+                    self.logger.warning(f"Error destroying managed batch: {e}")
+
+        # Remove Dragon's task_logs directory
+        try:
+            shutil.rmtree(self.batch.log_dir(), ignore_errors=True)
+        except RuntimeError:
+            pass  # task_logs was explicitly disabled; nothing to remove
+        except Exception as e:
+            self.logger.warning(f"Failed to remove Dragon task_logs directory: {e}")
 
     def wait(self, timeout: Optional[float] = None) -> None:
         """Wait for all submitted tasks to complete.

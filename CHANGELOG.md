@@ -4,6 +4,10 @@
 
 ### Added
 
+- **`DragonExecutionBackend.add_dependent(backend)`.** Registers a backend that uses this
+  backend's Batch, for example through a cloned handle. `shutdown()` shuts the dependents down,
+  newest first, before it closes the Batch, whatever order the `Session` holds the backends in;
+  a dependent that fails to shut down is logged and does not stop the shutdown.
 - **`DragonNativeExecutionBackend`** (backend name `dragon_native`) — a second
   Dragon backend beside `DragonExecutionBackend`, on Dragon's `Process`,
   `ProcessGroup`, `Policy` and `Queue`, without `dragon.workflows.batch`. It takes
@@ -99,6 +103,22 @@
   Orbit task execution is unchanged.
 
 ### Fixed
+
+- **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` ends every task it still tracks.**
+  It used to clear its task registry after closing the Batch, so a task still running, or one
+  whose result arrived while the Batch was closing, never reached a final state and the caller's
+  future waited forever. Shutdown now lets tracked tasks finish for up to `SHUTDOWN_GRACE_S`
+  (5 s), delivering their results as usual, then reports the rest CANCELED (a task may still be
+  running in Dragon; its late result is ignored). The monitor thread now stops at the end of
+  the grace period; before, with tasks still tracked, it kept polling the closed Batch in a
+  tight error loop. The Batch is joined and closed in a worker thread, so the event loop keeps
+  running meanwhile.
+- **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` no longer force-terminates a Batch
+  that joined.** It called `destroy()` after `join()`, which raises for a default (unmanaged)
+  Batch, and then fell back to `terminate()`, which also kills every other client of the same
+  Batch runtime. A Batch is now only joined (it shuts down once its last client has joined),
+  destroyed only if it was created with `managed_lifecycle=True`, and terminated only if it fails
+  to join, with a warning.
 
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
