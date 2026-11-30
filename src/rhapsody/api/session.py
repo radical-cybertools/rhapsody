@@ -320,6 +320,7 @@ class Session:
         metric_readers: list | None = None,
         resource: object | None = None,
         drain_on_stop: bool = True,
+        retained: int | None = 10_000,
     ) -> TelemetryManager:
         """Enable and start telemetry collection for this session in one call.
 
@@ -334,9 +335,9 @@ class Session:
 
         Args:
             resource_poll_interval: Seconds between resource metric polls (default: 5.0).
-            checkpoint_interval:    Seconds between metric and span snapshots in the file.
-                                    None = snapshots only at stop. Events reach the
-                                    file about once a second either way.
+            checkpoint_interval:    Seconds between metric snapshots in the file.
+                                    None = snapshots only at stop. Events and spans
+                                    reach the file about once a second either way.
             checkpoint_path:        Directory for the JSONL checkpoint file.
                                     None = no file output.
             span_processors:        Optional list of
@@ -360,6 +361,11 @@ class Session:
                                     however long that takes. When False, events still
                                     queued at close are discarded with a warning, so
                                     shutdown is fast (e.g. close to a job walltime).
+            retained:               Keep the spans and events of about the last ``retained``
+                                    tasks in memory; ``task_spans()``, ``read_traces()`` and
+                                    ``export_as_otlp()`` cover only those. ``summary()``,
+                                    metrics, the checkpoint file and span processors cover
+                                    every task. None keeps all.
 
         Returns:
             The active :class:`~rhapsody.telemetry.manager.TelemetryManager`.
@@ -378,6 +384,7 @@ class Session:
             metric_readers=metric_readers,
             resource=resource,
             drain_on_stop=drain_on_stop,
+            retained=retained,
         )
         self._state_manager._telemetry_observer = self._telemetry._on_task_state_change
 
