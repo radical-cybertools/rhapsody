@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 import time
@@ -10,6 +11,7 @@ import pytest
 
 pytest.importorskip("opentelemetry", reason="opentelemetry-sdk not installed")
 
+from rhapsody.telemetry.events import ResourceUpdate
 from rhapsody.telemetry.events import TaskCanceled
 from rhapsody.telemetry.events import TaskCompleted
 from rhapsody.telemetry.events import TaskCreated
@@ -697,6 +699,24 @@ class TestConvenienceMethods:
         assert s["tasks"]["completed"] == 1
         assert s["duration"]["mean_seconds"] is not None
 
+    async def test_summary_resources_keep_the_node_sample_on_gpu_nodes(self, manager):
+        # A poll on a GPU node: the per_node sample (gpu_percent = busiest GPU), then one per GPU.
+        for kw in (
+            {"cpu_percent": 40.0, "memory_percent": 25.0, "gpu_percent": 90.0},
+            {"gpu_percent": 90.0, "gpu_id": 0},
+            {"gpu_percent": 5.0, "gpu_id": 1},
+        ):
+            manager.emit(
+                make_event(
+                    ResourceUpdate, session_id="test-session", backend="dragon", node_id="n1", **kw
+                )
+            )
+        await asyncio.sleep(0.1)
+        entry = manager.summary()["resources"]["dragon/n1"]
+        assert entry["cpu_percent"] == 40.0
+        assert entry["memory_percent"] == 25.0
+        assert entry["gpu_percent"] == 90.0
+
 
 class TestCheckpointFile:
     async def test_file_created_with_correct_name(self):
@@ -885,6 +905,90 @@ class TestCheckpointFile:
             assert spans["t1"]["status_code"] == "OK"
             assert spans["t2"]["status_code"] == "ERROR"
             assert spans["t2"]["status_description"] == "RuntimeError"
+
+
+class TestCheckpointFlush:
+    """The checkpoint file follows the run: events reach it about _FLUSH_INTERVAL after a write."""
+
+    @staticmethod
+    def _event_task_ids(tmpdir):
+        files = os.listdir(tmpdir)
+        if not files:
+            return set()
+        with open(os.path.join(tmpdir, files[0])) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        return {r.get("task_id") for r in rows if r.get("section") == "event"}
+
+    async def test_events_reach_the_file_before_stop(self, monkeypatch):
+        monkeypatch.setattr(TelemetryManager, "_FLUSH_INTERVAL", 0.05)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-test", checkpoint_path=tmpdir)
+            await m.start()
+            try:
+                m.emit(
+                    make_event(
+                        TaskSubmitted, session_id="flush-test", backend="concurrent", task_id="t1"
+                    )
+                )
+                deadline = time.monotonic() + 5.0
+                while "t1" not in self._event_task_ids(tmpdir) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert "t1" in self._event_task_ids(tmpdir)
+            finally:
+                await m.stop()
+
+    async def test_one_timer_at_a_time_and_none_after_stop(self, monkeypatch):
+        monkeypatch.setattr(TelemetryManager, "_FLUSH_INTERVAL", 60.0)  # never fires here
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-stop", checkpoint_path=tmpdir)
+            await m.start()
+            handles = []
+            for i in range(3):
+                m.emit(
+                    make_event(
+                        TaskSubmitted,
+                        session_id="flush-stop",
+                        backend="concurrent",
+                        task_id=f"t{i}",
+                    )
+                )
+                await asyncio.sleep(0.02)  # one batch per event
+                handles.append(m._flush_handle)
+            await m.stop()
+
+            assert handles[0] is not None
+            assert handles[1] is handles[0] and handles[2] is handles[0]
+            assert handles[0].cancelled()
+            assert m._flush_handle is None
+            assert {"t0", "t1", "t2"} <= self._event_task_ids(tmpdir)
+
+    async def test_failed_flush_warns_once(self, caplog):
+        class FailingFile:
+            def write(self, s):
+                pass
+
+            def flush(self):
+                raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-err", checkpoint_path=tmpdir)
+            await m.start()
+            real = m._checkpoint_file
+            m._checkpoint_file = fake = FailingFile()
+            try:
+                with caplog.at_level(logging.DEBUG, logger="rhapsody.telemetry.manager"):
+                    m._timed_flush(fake)
+                    m._timed_flush(fake)
+            finally:
+                m._checkpoint_file = real
+                await m.stop()
+
+            warned = [
+                r
+                for r in caplog.records
+                if r.levelno == logging.WARNING and "flush failed" in r.getMessage()
+            ]
+            assert len(warned) == 1
 
 
 class TestTaskStateTransitions:
@@ -1286,3 +1390,79 @@ def test_task_executable_label_is_stable_per_callable():
     assert _task_executable({"function": functools.partial(work, 1)}) == "work"
     assert _task_executable({"function": functools.partial(functools.partial(work), 2)}) == "work"
     assert _task_executable({"function": Job()}) == "Job"
+
+
+# ------------------------------------------------------------------
+# Session span context: explicit parent, never attached
+# ------------------------------------------------------------------
+
+
+class TestSessionContext:
+    """The session span parents task spans explicitly; start() attaches nothing."""
+
+    @staticmethod
+    def _manager(sid):
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+        exporter = InMemorySpanExporter()
+        return TelemetryManager(
+            session_id=sid, span_processors=[SimpleSpanProcessor(exporter)]
+        ), exporter
+
+    @staticmethod
+    def _run_task(m, sid, tid):
+        base = {"session_id": sid, "backend": "concurrent"}
+        m.emit(make_event(TaskCreated, task_id=tid, **base))
+        m.emit(make_event(TaskCompleted, task_id=tid, duration_seconds=0.1, **base))
+
+    @staticmethod
+    def _parent_of(exporter, name):
+        spans = {s.name: s for s in exporter.get_finished_spans()}
+        return spans[name].parent.span_id if spans[name].parent else None, spans
+
+    async def test_start_and_stop_in_different_tasks_log_no_error(self, caplog):
+        """Start() and stop() may run in different asyncio tasks (#77)."""
+        import logging
+
+        m, _ = self._manager("ctx-tasks")
+        with caplog.at_level(logging.ERROR):
+            await asyncio.create_task(m.start())
+            await m.stop()
+        assert not [r for r in caplog.records if "detach" in r.getMessage()]
+
+    async def test_start_leaves_the_callers_context_alone(self):
+        from opentelemetry import trace
+
+        m, _ = self._manager("ctx-leak")
+        await m.start()
+        try:
+            assert not trace.get_current_span().get_span_context().is_valid
+        finally:
+            await m.stop()
+
+    async def test_task_without_caller_span_is_a_child_of_the_session(self):
+        """Also when emitted from a context the session never touched (e.g. a callback thread, as
+        under ORBIT)."""
+        import contextvars
+
+        m, exporter = self._manager("ctx-parent")
+        await m.start()
+        contextvars.Context().run(self._run_task, m, "ctx-parent", "t1")
+        await asyncio.sleep(0.1)
+        await m.stop()
+
+        parent, spans = self._parent_of(exporter, "task")
+        assert parent == spans["session"].context.span_id
+
+    async def test_task_in_span_scope_is_a_child_of_the_scope(self):
+        m, exporter = self._manager("ctx-scope")
+        await m.start()
+        with m.span_scope("workflow"):
+            self._run_task(m, "ctx-scope", "t1")
+        await asyncio.sleep(0.1)
+        await m.stop()
+
+        parent, spans = self._parent_of(exporter, "task")
+        assert parent == spans["workflow"].context.span_id
+        assert spans["workflow"].parent.span_id == spans["session"].context.span_id

@@ -163,6 +163,9 @@ class Session:
             # empty, unused one. Registered only for inclusion in
             # Session.close()/telemetry.
             logger.debug(f"Registered data backend '{backend.name}' with Session '{self.uid}'")
+            # Data backends get an emitter too (no resource adapter, no layout).
+            if self._telemetry is not None:
+                self._attach_telemetry(backend)
             return
 
         backend._work_dir = os.path.join(self.work_dir, self.uid)
@@ -331,8 +334,9 @@ class Session:
 
         Args:
             resource_poll_interval: Seconds between resource metric polls (default: 5.0).
-            checkpoint_interval:    Seconds between metric+span flushes to disk.
-                                    None = no periodic flush (file still written at stop).
+            checkpoint_interval:    Seconds between metric and span snapshots in the file.
+                                    None = snapshots only at stop. Events reach the
+                                    file about once a second either way.
             checkpoint_path:        Directory for the JSONL checkpoint file.
                                     None = no file output.
             span_processors:        Optional list of
@@ -377,7 +381,7 @@ class Session:
         )
         self._state_manager._telemetry_observer = self._telemetry._on_task_state_change
 
-        for backend in self._exec_backends.values():
+        for backend in self.backends.values():
             self._attach_telemetry(backend)
 
         await self._telemetry.start()
@@ -389,8 +393,8 @@ class Session:
 
         return self._telemetry
 
-    def _attach_telemetry(self, backend: BaseBackend) -> None:
-        """Attach the backend's resource telemetry adapter (a no-op if it already has one)."""
+    def _attach_telemetry(self, backend: BaseBackend | DataBackend) -> None:
+        """Hand the backend its emitter and attach its resource telemetry adapter, if any."""
         self._telemetry.attach_backend(
             backend,
             session_id=self.uid,
