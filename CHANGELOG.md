@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **BEHAVIOUR CHANGE: telemetry keeps the spans and events of about the last 10,000 tasks in
+  memory** (`Session.start_telemetry(retained=10_000)`, `TelemetryManager(retained=...)`), so a
+  long-lived session no longer grows with every task. `task_spans()`, `read_traces()` and
+  `export_as_otlp()` cover only those; `retained=None` keeps all, as before. `summary()`, metrics,
+  span processors and the checkpoint file still cover every task. The checkpoint file now has
+  each span once, as it ends, instead of every span again at each interval.
+
+
+## [0.8.0] 2026-11-29
+
 ### Added
 
 - **`DragonNativeExecutionBackend`** (backend name `dragon_native`) — a second
@@ -18,6 +30,13 @@
   `tests/integration/test-hpc/benchmarks/dragon_throughput.py` measures it with
   `--with-rhapsody-dragon-native`, and `--workers_per_node` sets its pool size;
   `tests/performance/dragon_native_busy_client.py` measures it next to a busy thread.
+- **`DragonNativeExecutionBackend(hosts=...)`** limits a backend to some of the runtime's
+  nodes: its pool, its unplaced tasks (process tasks and group templates whose policy names no
+  node included, a template's ranks in blocks over the nodes), its process slots and the
+  placements it accepts. `hosts="local"` is the client's node, so several clients of one
+  multi-node runtime can each keep their pool on their own node without importing Dragon. A list
+  names nodes as Dragon does (the ids in `topology()`); a name that is not a Dragon node fails the
+  start, with Dragon's name for it where the backend can tell. Telemetry still samples every node.
 - **Telemetry (experimental): every backend has an emitter.** `backend.telemetry` is a no-op
   emitter (`enabled` is `False`) until the telemetry manager attaches the backend and hands it a
   real one through the new `BaseBackend.register_emitter` / `DataBackend.register_emitter` hook
@@ -38,14 +57,15 @@
   OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
   the telemetry reference.
 
+- **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
+  export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
+  GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
+  `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
+  it started, so the skill states that limit and its wait and concurrency readings print a
+  warning. `rhapsody-execution` now names it.
+
 ### Changed
 
-- **BEHAVIOUR CHANGE: telemetry keeps the spans and events of about the last 10,000 tasks in
-  memory** (`Session.start_telemetry(retained=10_000)`, `TelemetryManager(retained=...)`), so a
-  long-lived session no longer grows with every task. `task_spans()`, `read_traces()` and
-  `export_as_otlp()` cover only those; `retained=None` keeps all, as before. `summary()`, metrics,
-  span processors and the checkpoint file still cover every task. The checkpoint file now has
-  each span once, as it ends, instead of every span again at each interval.
 - **The `telemetry` extra needs `opentelemetry-sdk>=1.30.0`** (was 1.20), only for the histogram
   bucket advice of the inference durations.
 
@@ -81,8 +101,84 @@
   it from the JSONL file must handle both names. The batch span of a failed batch is closed with
   status ERROR and the `error.type` attribute; the metrics are recorded as for a good batch.
 
+### Removed
+
+- **BEHAVIOUR CHANGE: RADICAL-Pilot backend** — `RadicalExecutionBackend`
+  (`rhapsody.backends.execution.radical_pilot`) and its tests are removed, with no
+  deprecation period, along with the `radical_pilot` extra, its `rhapsody.backends` entry
+  point, the `radical_pilot` pytest marker, the `make test-rp` target and the RADICAL-Pilot
+  sections of the docs and skills. `discover_backends()` and `BackendRegistry` no longer
+  report a `radical_pilot` backend: `from rhapsody.backends import RadicalExecutionBackend`
+  now raises `ImportError`, `get_backend("radical_pilot")` raises
+  `ValueError("Backend 'radical_pilot' not found ...")`, and
+  `pip install "rhapsody-py[radical_pilot]"` no longer installs RADICAL-Pilot.
+  For HPC execution, use `DragonExecutionBackend`; "Coming from RADICAL-Pilot" in
+  `docs/getting-started/resource-specification.md` maps the old task keys. The
+  data-linking hooks on `BaseBackend` (`supports_implicit_data_linking`,
+  `supports_explicit_data_linking`, `link_implicit_data_deps`, `link_explicit_data_deps`)
+  stay as a backend-neutral extension point; no built-in backend declares them now.
+
+- **`radical.prof` profiling in `OrbitExecutionBackend`** — the optional, undeclared
+  `radical.prof` import (a standalone profiling package, not on PyPI) and its
+  `task_submit`, `task_batch_flush` and `task_complete` events are removed. radical.orbit's
+  `examples/analyze_rhapsody.py` reads these events and will be updated on the Orbit side.
+  Orbit task execution is unchanged.
+
 ### Fixed
 
+- **A cancelled command stops its process** — `cancel_task()` on
+  `ConcurrentExecutionBackend` reported `CANCELED` while the task's command ran on to
+  the end, with whatever it was using. The backend now sends SIGTERM to the command and
+  the processes it started, and SIGKILL to what is left after `term_grace` seconds (5
+  by default), and reports `CANCELED` once they have stopped, so `cancel_task()` can
+  take up to that long to return. Each command runs in its own session, because killing
+  a shell alone leaves its children running: a signal sent to the process group of the
+  caller, such as Ctrl-C in a terminal, no longer reaches commands directly.
+  `shutdown()` and `asyncio.run()` stop them instead. `shutdown()` now waits for the
+  commands, and a repeated `cancel_task()` no longer reports the task twice.
+- **A task's function is pickled once, not once per task.** `DragonNativeExecutionBackend` (pool
+  tasks) and `ConcurrentExecutionBackend` on a process pool cloudpickled each task's function
+  again. For a function cloudpickle cannot import by name (a closure, a lambda, a function of
+  `__main__`), each pickle scans every loaded module, so in a process that has loaded a few
+  thousand modules a task wrapped in two closures cost about a millisecond of the event loop's
+  time. A function's pickle is now kept, once a second pickle of it comes out the same, and given
+  again while nothing it holds has changed: the function and its code, closure, defaults,
+  attributes and the globals its code reads, and the functions, containers, cells and type hints
+  among them, are the same objects with the same contents. A function holding an object whose
+  changes cannot be seen this way (an instance, a class or module pickled by value) is pickled for
+  every task, as before, at about the cost of `cloudpickle.dumps`, and so is a function that
+  changes before every task or whose pickle has been over 1 MB. A closure made for a single task is
+  never kept. The native backend still loads a task's function and arguments on the
+  worker as from one pickle, so an object both hold stays one object.
+- **BEHAVIOUR CHANGE: the native backend's worker message is `(uid, fn_data, rest)`.** It was
+  `(uid, body)`: a worker and a client of different versions cannot run each other's tasks.
+- **`DragonNativeExecutionBackend` no longer holds the event loop for a whole batch.**
+  `submit_tasks` built every task of a batch in one go, and the result thread's batches of task
+  states were handed to the callback in one loop callback: a batch of a few thousand tasks held
+  the loop for seconds, and every other coroutine of the process with it. Both now let the loop
+  run every 20 ms. A task that a submit has not reached yet can be cancelled, and is cancelled at
+  shutdown.
+- **BEHAVIOUR CHANGE: `DragonNativeExecutionBackend.cancel_task` returns `True` for a task of a
+  batch still being submitted**, and reports it CANCELED; it returned `False` for a task the
+  backend had not built yet. A CANCELED callback that raises an `Exception` is now logged, and the
+  other CANCELED states and the cancel itself go on; `cancel_task` used to raise it to its caller.
+- **BEHAVIOUR CHANGE: `DragonNativeExecutionBackend.submit_tasks` calls can interleave.** Two
+  concurrent calls now build their tasks in turns, 20 ms at a time. A call cancelled midway leaves
+  the tasks it already built running and reports the rest CANCELED; after any other error the
+  caller fails the batch, as before.
+- **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
+  is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
+  empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
+  manager now flushes it about a second after events are written (one timer at a time, so at
+  most one write per second and nothing while no events arrive). The buffer stays, and
+  `checkpoint_interval` still sets the metric and span snapshots.
+- **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
+  sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
+  `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
+  memory, disk and network as `null`, and the `node_gpu_utilization` metric ended at the last
+  GPU's value instead of the busiest one. Both now use only the node-level sample, whose
+  `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
+  only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
   exception queue in a thread that spins a whole core for as long as the group runs: every process
@@ -209,16 +305,6 @@
 
 ### Fixed
 
-- **A cancelled command stops its process** — `cancel_task()` on
-  `ConcurrentExecutionBackend` reported `CANCELED` while the task's command ran on to
-  the end, with whatever it was using. The backend now sends SIGTERM to the command and
-  the processes it started, and SIGKILL to what is left after `term_grace` seconds (5
-  by default), and reports `CANCELED` once they have stopped, so `cancel_task()` can
-  take up to that long to return. Each command runs in its own session, because killing
-  a shell alone leaves its children running: a signal sent to the process group of the
-  caller, such as Ctrl-C in a terminal, no longer reaches commands directly.
-  `shutdown()` and `asyncio.run()` stop them instead. `shutdown()` now waits for the
-  commands, and a repeated `cancel_task()` no longer reports the task twice.
 - **Telemetry dropped events on `stop()`** — `stop()` gave the event backlog a
   fixed 5 s to drain and then dropped the rest, logging only that the drain had
   not finished: a 100k-task session lost 59% of its task events. It now queues

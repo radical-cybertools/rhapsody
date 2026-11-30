@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 import time
@@ -10,6 +11,7 @@ import pytest
 
 pytest.importorskip("opentelemetry", reason="opentelemetry-sdk not installed")
 
+from rhapsody.telemetry.events import ResourceUpdate
 from rhapsody.telemetry.events import TaskCanceled
 from rhapsody.telemetry.events import TaskCompleted
 from rhapsody.telemetry.events import TaskCreated
@@ -697,6 +699,24 @@ class TestConvenienceMethods:
         assert s["tasks"]["completed"] == 1
         assert s["duration"]["mean_seconds"] is not None
 
+    async def test_summary_resources_keep_the_node_sample_on_gpu_nodes(self, manager):
+        # A poll on a GPU node: the per_node sample (gpu_percent = busiest GPU), then one per GPU.
+        for kw in (
+            {"cpu_percent": 40.0, "memory_percent": 25.0, "gpu_percent": 90.0},
+            {"gpu_percent": 90.0, "gpu_id": 0},
+            {"gpu_percent": 5.0, "gpu_id": 1},
+        ):
+            manager.emit(
+                make_event(
+                    ResourceUpdate, session_id="test-session", backend="dragon", node_id="n1", **kw
+                )
+            )
+        await asyncio.sleep(0.1)
+        entry = manager.summary()["resources"]["dragon/n1"]
+        assert entry["cpu_percent"] == 40.0
+        assert entry["memory_percent"] == 25.0
+        assert entry["gpu_percent"] == 90.0
+
 
 class TestCheckpointFile:
     async def test_file_created_with_correct_name(self):
@@ -885,6 +905,90 @@ class TestCheckpointFile:
             assert spans["t1"]["status_code"] == "OK"
             assert spans["t2"]["status_code"] == "ERROR"
             assert spans["t2"]["status_description"] == "RuntimeError"
+
+
+class TestCheckpointFlush:
+    """The checkpoint file follows the run: events reach it about _FLUSH_INTERVAL after a write."""
+
+    @staticmethod
+    def _event_task_ids(tmpdir):
+        files = os.listdir(tmpdir)
+        if not files:
+            return set()
+        with open(os.path.join(tmpdir, files[0])) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        return {r.get("task_id") for r in rows if r.get("section") == "event"}
+
+    async def test_events_reach_the_file_before_stop(self, monkeypatch):
+        monkeypatch.setattr(TelemetryManager, "_FLUSH_INTERVAL", 0.05)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-test", checkpoint_path=tmpdir)
+            await m.start()
+            try:
+                m.emit(
+                    make_event(
+                        TaskSubmitted, session_id="flush-test", backend="concurrent", task_id="t1"
+                    )
+                )
+                deadline = time.monotonic() + 5.0
+                while "t1" not in self._event_task_ids(tmpdir) and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+                assert "t1" in self._event_task_ids(tmpdir)
+            finally:
+                await m.stop()
+
+    async def test_one_timer_at_a_time_and_none_after_stop(self, monkeypatch):
+        monkeypatch.setattr(TelemetryManager, "_FLUSH_INTERVAL", 60.0)  # never fires here
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-stop", checkpoint_path=tmpdir)
+            await m.start()
+            handles = []
+            for i in range(3):
+                m.emit(
+                    make_event(
+                        TaskSubmitted,
+                        session_id="flush-stop",
+                        backend="concurrent",
+                        task_id=f"t{i}",
+                    )
+                )
+                await asyncio.sleep(0.02)  # one batch per event
+                handles.append(m._flush_handle)
+            await m.stop()
+
+            assert handles[0] is not None
+            assert handles[1] is handles[0] and handles[2] is handles[0]
+            assert handles[0].cancelled()
+            assert m._flush_handle is None
+            assert {"t0", "t1", "t2"} <= self._event_task_ids(tmpdir)
+
+    async def test_failed_flush_warns_once(self, caplog):
+        class FailingFile:
+            def write(self, s):
+                pass
+
+            def flush(self):
+                raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            m = TelemetryManager(session_id="flush-err", checkpoint_path=tmpdir)
+            await m.start()
+            real = m._checkpoint_file
+            m._checkpoint_file = fake = FailingFile()
+            try:
+                with caplog.at_level(logging.DEBUG, logger="rhapsody.telemetry.manager"):
+                    m._timed_flush(fake)
+                    m._timed_flush(fake)
+            finally:
+                m._checkpoint_file = real
+                await m.stop()
+
+            warned = [
+                r
+                for r in caplog.records
+                if r.levelno == logging.WARNING and "flush failed" in r.getMessage()
+            ]
+            assert len(warned) == 1
 
 
 class TestTaskStateTransitions:

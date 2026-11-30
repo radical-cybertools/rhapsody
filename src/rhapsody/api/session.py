@@ -335,8 +335,9 @@ class Session:
 
         Args:
             resource_poll_interval: Seconds between resource metric polls (default: 5.0).
-            checkpoint_interval:    Seconds between metric+span flushes to disk.
-                                    None = no periodic flush (file still written at stop).
+            checkpoint_interval:    Seconds between metric snapshots in the file.
+                                    None = snapshots only at stop. Events and spans
+                                    reach the file about once a second either way.
             checkpoint_path:        Directory for the JSONL checkpoint file.
                                     None = no file output.
             span_processors:        Optional list of
