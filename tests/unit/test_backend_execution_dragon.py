@@ -1090,7 +1090,12 @@ async def test_cancel_task_dragon_raises_falls_back_to_soft_cancel(backend_drago
 
 @pytest.mark.asyncio
 async def test_shutdown_calls_join_and_destroy_not_close(backend_dragon):
-    """Shutdown() calls batch.join() then batch.destroy(); batch.close() must NOT be called."""
+    """For a managed Batch, shutdown() calls join() then destroy(); close() must NOT be called.
+
+    A default (unmanaged) Batch is only joined: see test_backend_execution_dragon_shutdown.py.
+    """
+    backend_dragon.batch.managed_lifecycle = True
+
     await backend_dragon.shutdown()
 
     backend_dragon.batch.join.assert_called_once()
@@ -1114,6 +1119,7 @@ async def test_shutdown_removes_task_logs_directory(backend_dragon, tmp_path):
 @pytest.mark.asyncio
 async def test_shutdown_skips_cleanup_when_task_logs_disabled(backend_dragon):
     """Shutdown() tolerates batch.log_dir() raising RuntimeError (task_logs disabled)."""
+    backend_dragon.batch.managed_lifecycle = True
     backend_dragon.batch.log_dir.side_effect = RuntimeError("task logging is disabled")
 
     await backend_dragon.shutdown()
