@@ -40,6 +40,7 @@ from test_backend_execution_dragon_native import until  # noqa: E402
 from rhapsody.backends.execution import _dragon_native_worker as worker_module  # noqa: E402
 from rhapsody.backends.execution import _measure  # noqa: E402
 from rhapsody.backends.execution import _peak  # noqa: E402
+from rhapsody.backends.execution._function_pickles import FunctionPickles  # noqa: E402
 from rhapsody.backends.execution.dragon import PEAK_LAUNCHER  # noqa: E402
 from rhapsody.backends.execution.dragon_native import DragonNativeExecutionBackend  # noqa: E402
 
@@ -807,10 +808,12 @@ def test_the_worker_numbers_its_tasks_and_reports_ready_with_its_pid():
             self.append(cloudpickle.loads(raw))
 
     inbox, results = queue.Queue(), Results()
-    body = cloudpickle.dumps(("tok", square, (3,), {}, None, None, False, False))
+    fn_data, rest = FunctionPickles().dumps_call(
+        square, ("tok", (3,), {}, None, None, False, False)
+    )
     for uid in ("a", "b"):
-        inbox.put(cloudpickle.dumps((uid, body)))
-    inbox.put(cloudpickle.dumps(("c", b"not a pickle")))
+        inbox.put(cloudpickle.dumps((uid, fn_data, rest)))
+    inbox.put(cloudpickle.dumps(("c", b"not a pickle", b"")))
     inbox.put(None)
     worker_module.worker_main(7, inbox, results)
     ready, *done = results

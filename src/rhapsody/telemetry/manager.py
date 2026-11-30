@@ -130,6 +130,8 @@ class TelemetryManager:
 
     # stop() keeps waiting while the event backlog shrinks within this many seconds.
     _DRAIN_STALL_TIMEOUT = 5.0
+    # Events written to the checkpoint file reach the disk at most this many seconds later.
+    _FLUSH_INTERVAL = 1.0
 
     def __init__(
         self,
@@ -180,6 +182,9 @@ class TelemetryManager:
         self._checkpoint_interval = checkpoint_interval
         self._checkpoint_path = checkpoint_path
         self._checkpoint_file: Any | None = None  # open file handle
+        # The one pending timed flush of the checkpoint file (see _timed_flush), if any.
+        self._flush_handle: asyncio.TimerHandle | None = None
+        self._flush_failed_warned = False
 
         # Raw event log (in-memory, for convenience methods)
         self._event_log: list[BaseEvent] = []
@@ -422,7 +427,8 @@ class TelemetryManager:
             except asyncio.CancelledError:
                 pass
 
-        # Final flush of metrics + spans to file
+        # Final flush of metrics + spans to file; no timed flush may run on the closed file.
+        self._cancel_timed_flush()
         if self._checkpoint_file is not None:
             self._write_metric_snapshot()
             self._write_span_snapshot()
@@ -898,7 +904,9 @@ class TelemetryManager:
         """Return a plain-dict summary — no OTel knowledge required.
 
         Includes task counts, duration statistics, session duration, and latest resource utilization
-        per node/backend.
+        per node/backend. Each node entry is the node's last ``per_node`` sample: its
+        ``gpu_percent`` is the busiest GPU of the node. Per-GPU samples are in the event log
+        (``subscribe()``, the JSONL file), not here.
         """
         self.read_metrics()
         spans = self.task_spans()
@@ -919,8 +927,14 @@ class TelemetryManager:
                 "max_seconds": round(max(durations), 6),
             }
 
-        # Latest resource reading per (backend, node_id)
-        resource_events = [e for e in self._event_log if e.event_type == "ResourceUpdate"]
+        # Latest node-level reading per (backend, node_id). A poll sends the per_node sample before
+        # its per_gpu ones, which carry only one GPU's gpu_percent: letting them replace the entry
+        # would wipe the node's CPU, memory, disk and network values.
+        resource_events = [
+            e
+            for e in self._event_log
+            if e.event_type == "ResourceUpdate" and e.resource_scope == "per_node"
+        ]
         nodes: dict = {}
         for ev in resource_events:
             key = f"{ev.backend}/{ev.node_id}"
@@ -1343,6 +1357,38 @@ class TelemetryManager:
                     "Telemetry checkpoint write failed; events lost for this batch",
                     exc_info=True,
                 )
+                return
+            if self._flush_handle is None:
+                self._flush_handle = asyncio.get_running_loop().call_later(
+                    self._FLUSH_INTERVAL, self._timed_flush, self._checkpoint_file
+                )
+
+    def _timed_flush(self, f: Any) -> None:
+        """Flush the checkpoint file, ``_FLUSH_INTERVAL`` after an event batch was written to it.
+
+        _write_batch arms one timer at a time, so the file follows the run (``tail -f`` works) at
+        a cost of at most one disk write per interval, and nothing runs while no events arrive.
+        The 128 KB buffer stays: without the timer the file was written only when it filled.
+        """
+        self._flush_handle = None
+        if f is not self._checkpoint_file:
+            return  # closed by stop(), or replaced by a later start()
+        try:
+            f.flush()
+        except ValueError:
+            return  # the file was closed
+        except OSError:
+            # The data stays buffered; the next batch arms another flush.
+            if not self._flush_failed_warned:
+                self._flush_failed_warned = True
+                logger.warning("Telemetry checkpoint flush failed; retrying", exc_info=True)
+            else:
+                logger.debug("Telemetry checkpoint flush failed", exc_info=True)
+
+    def _cancel_timed_flush(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
 
     def _process_event(self, event: BaseEvent, trace_mod: Any, otel_context: Any) -> None:
         """Update the task and session spans for an event (metrics: the task instrumentation)."""
@@ -1486,6 +1532,7 @@ class TelemetryManager:
     # ------------------------------------------------------------------
 
     def _open_checkpoint_file(self) -> None:
+        self._cancel_timed_flush()  # a timer armed for an earlier file must not fire
         path = Path(self._checkpoint_path)
         path.mkdir(parents=True, exist_ok=True)
         ts = int(self._session_start_time or time.time())

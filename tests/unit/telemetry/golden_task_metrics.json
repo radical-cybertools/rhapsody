@@ -1,7 +1,7 @@
 {
   "jsonl_metric": {
     "node_cpu_utilization": 62.5,
-    "node_gpu_utilization": 80.0,
+    "node_gpu_utilization": 5.0,
     "node_memory_utilization": 20.0,
     "task_duration_seconds_count": 9,
     "task_duration_seconds_sum": 11.75,
@@ -96,24 +96,6 @@
             ]
           ],
           "value": 5.0,
-          "value_type": "float"
-        },
-        {
-          "attributes": [
-            [
-              "backend",
-              "alpha"
-            ],
-            [
-              "node_id",
-              "n2"
-            ],
-            [
-              "session_id",
-              "golden"
-            ]
-          ],
-          "value": 75.0,
           "value_type": "float"
         }
       ],

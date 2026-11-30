@@ -15,8 +15,10 @@ import contextlib
 import ctypes
 import heapq
 import inspect
+import io
 import itertools
 import os
+import pickle
 import queue
 import signal
 import socket
@@ -301,13 +303,16 @@ def worker_main(wid, inbox, results, oom_score_adj=None):
     """A pool worker: report ready, then run tasks from ``inbox`` until it receives ``None``.
 
     It first raises its ``oom_score_adj`` (see :func:`raise_oom_score`), and reports ready as
-    ``(READY, wid, hostname, pid, oom_score_adj)``. Each inbox item is a pickled ``(uid, body)``,
-    where ``body`` is a pickled ``(token, fn, args, kwargs, out_path, err_path, inline, measure)``:
-    a body that cannot be unpickled here (say, its function's module is missing on this node) still
-    fails only its own task. Each item bumps the worker's sequence number, which starts at 1, so
-    ``(wid, seq)`` names a task where the uid is not known, as in a per-node memory sample. Each
-    result is a pickled ``(DONE, wid, uid, ok, value, traceback, stdout, stderr, seq)``; with
-    ``measure``, ``value`` is ``(value or error, observed)`` (see :func:`outcome`).
+    ``(READY, wid, hostname, pid, oom_score_adj)``. Each inbox item is a pickled
+    ``(uid, fn_data, rest)``: ``fn_data`` pickles the task's function, and ``rest`` its
+    ``(token, args, kwargs, out_path, err_path, inline, measure)``, continuing that pickle, so one
+    unpickler loads the two as from one pickle. The client keeps a function's pickle while the
+    function stays the same, so many tasks can carry the same ``fn_data``. A call that cannot be
+    unpickled here (say, its function's module is missing on this node) still fails only its own
+    task. Each item bumps the worker's sequence number, which starts at 1, so ``(wid, seq)`` names
+    a task where the uid is not known, as in a per-node memory sample. Each result is a pickled
+    ``(DONE, wid, uid, ok, value, traceback, stdout, stderr, seq)``; with ``measure``, ``value`` is
+    ``(value or error, observed)`` (see :func:`outcome`).
     """
     adj = raise_oom_score(oom_score_adj)
     results.put(cloudpickle.dumps((READY, wid, socket.gethostname(), os.getpid(), adj)))
@@ -317,15 +322,19 @@ def worker_main(wid, inbox, results, oom_score_adj=None):
         if raw is None:
             return
         seq += 1
-        uid, body = cloudpickle.loads(raw)
+        uid, fn_data, rest = cloudpickle.loads(raw)
         del raw
+        loader = pickle.Unpickler(io.BytesIO(fn_data + rest))  # noqa: S301 - the client's message
+        del fn_data, rest
+        fn = None
         try:
-            token, fn, args, kwargs, out_path, err_path, inline, measure = cloudpickle.loads(body)
+            fn = loader.load()
+            token, args, kwargs, out_path, err_path, inline, measure = loader.load()
         except BaseException as exc:  # noqa: BLE001 - the error goes back to the client
-            del body
+            del loader, fn  # waiting for the next task, the worker keeps nothing of this one
             send(results, (DONE, wid, uid, False, exc, traceback.format_exc(), "", "", seq), 4)
             continue
-        del body
+        del loader  # its memo holds everything it loaded
         ok, value, tb, out, err = run_task(
             token, fn, args, kwargs, out_path, err_path, inline, measure
         )
