@@ -30,6 +30,13 @@
   `tests/integration/test-hpc/benchmarks/dragon_throughput.py` measures it with
   `--with-rhapsody-dragon-native`, and `--workers_per_node` sets its pool size;
   `tests/performance/dragon_native_busy_client.py` measures it next to a busy thread.
+- **`DragonNativeExecutionBackend(hosts=...)`** limits a backend to some of the runtime's
+  nodes: its pool, its unplaced tasks (process tasks and group templates whose policy names no
+  node included, a template's ranks in blocks over the nodes), its process slots and the
+  placements it accepts. `hosts="local"` is the client's node, so several clients of one
+  multi-node runtime can each keep their pool on their own node without importing Dragon. A list
+  names nodes as Dragon does (the ids in `topology()`); a name that is not a Dragon node fails the
+  start, with Dragon's name for it where the backend can tell. Telemetry still samples every node.
 - **Telemetry (experimental): every backend has an emitter.** `backend.telemetry` is a no-op
   emitter (`enabled` is `False`) until the telemetry manager attaches the backend and hands it a
   real one through the new `BaseBackend.register_emitter` / `DataBackend.register_emitter` hook
@@ -49,6 +56,13 @@
   timed-out prompts and batches. Prompt and response text is never carried. Names follow the
   OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
   the telemetry reference.
+
+- **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
+  export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
+  GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
+  `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
+  it started, so the skill states that limit and its wait and concurrency readings print a
+  warning. `rhapsody-execution` now names it.
 
 ### Changed
 
@@ -112,6 +126,19 @@
 
 ### Fixed
 
+- **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
+  is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
+  empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
+  manager now flushes it about a second after events are written (one timer at a time, so at
+  most one write per second and nothing while no events arrive). The buffer stays, and
+  `checkpoint_interval` still sets the metric and span snapshots.
+- **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
+  sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
+  `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
+  memory, disk and network as `null`, and the `node_gpu_utilization` metric ended at the last
+  GPU's value instead of the busiest one. Both now use only the node-level sample, whose
+  `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
+  only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
   exception queue in a thread that spins a whole core for as long as the group runs: every process
