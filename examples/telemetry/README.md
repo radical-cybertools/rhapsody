@@ -6,18 +6,60 @@ Scripts for collecting, visualising, and understanding RHAPSODY telemetry output
 
 ## Files
 
-### `00-telemetry.py`
-Basic example of enabling telemetry on a session.
-Starts a `Session` with `start_telemetry()`, submits a batch of `ComputeTask`s,
-waits for completion, then prints the session summary via `telemetry.summary()`.
-**Use it to:** verify your telemetry setup works end-to-end and see what the summary output looks like.
+### `viz/run_real_session.py` — CPU only, no GPU needed
+A real session on the Concurrent backend (a process pool) that runs `/bin/sleep` tasks of three
+lengths with telemetry on, writes the JSONL checkpoint file, and prints its path and the session
+summary. It needs nothing beyond `rhapsody-py[telemetry]`.
 
+```
+python examples/telemetry/viz/run_real_session.py ./telemetry-output 12   # output directory, number of tasks
+```
 
-You must compile the `gpu-cuda-stress.cu` as follows to be usable by the `00-telemetry.py` example:
+**Use it to:** check your telemetry setup end-to-end on any machine, and get a JSONL file for the
+plot scripts below.
+
+---
+
+### `00-telemetry.py` — with a GPU stress task
+Starts a `Session` with `start_telemetry()`, runs 10 copies of a CUDA stress program as
+executable tasks, and prints the session summary via `telemetry.summary()`.
+**Use it to:** see per-GPU utilization in the telemetry. It needs an NVIDIA GPU and `nvcc`;
+on a machine without GPUs use `viz/run_real_session.py` instead.
+
+Compile the stress program first, in the directory you run the example from:
 
 ```
 nvcc gpu-cuda-stress.cu -o gpu-cuda-stress
 ```
+---
+
+### `01-inference-telemetry.py` — Inference telemetry (AI)
+
+Runs a set of scientific prompts as `AITask`s on the vLLM backend (`DragonVllmInferenceBackend`) with telemetry enabled, then prints what telemetry recorded about the inference backend: the batches it sent to the model (one `chat` span each: requests, prompts, trigger, duration, Dragon model time, worker host), the per-task attributes (batch id, prompt count, queue wait) and the inference metrics. The telemetry is also saved as JSONL in `--out`.
+**Use it to:** see inference telemetry on a real GPU allocation. The fields are described in the [telemetry reference](../../docs/telemetry/reference.md) ("Inference telemetry"). The feature is experimental.
+
+It needs a GPU allocation and the Dragon launcher. Get the allocation and choose the launcher options (workload manager, network transport) the way your machine requires; the launch below is the same for any machine apart from those options (see [AI inference on Perlmutter](../../docs/hpc-machines/perlmutter-ai-hpc.md) for one machine's environment). For 2 nodes with one GPU each, inside the allocation:
+
+```
+dragon <launcher options for your machine> examples/telemetry/01-inference-telemetry.py \
+    --model /path/to/Qwen2.5-0.5B-Instruct \
+    --nodes 2 --gpus-per-node 1 \
+    --tasks 64 --out ./inference-telemetry
+```
+
+`--model` can also come from the `MODEL_PATH` environment variable; `HF_TOKEN` is read from the environment if the model must be downloaded. The backend here sends batches of at most 16 requests, so `--tasks 64` gives about four batches plus a last partial one (more `--tasks`, more batches).
+
+### `01-inference-telemetry-plot.py` — Inference telemetry plots
+
+Draws the saved JSONL of an inference run, from simple to sophisticated: batch size and trigger, queue wait, batch and model time, a timeline with the reconstructed queue depth, throughput and idle gaps, the latency of each task split into queue wait and batch time, worker hosts, CPU/memory/GPU against batch activity, and the data volume of the telemetry files. Needs only `matplotlib` and `numpy`.
+
+```
+python examples/telemetry/01-inference-telemetry-plot.py ./inference-telemetry            # plots go to ./inference-telemetry/plots
+python examples/telemetry/01-inference-telemetry-plot.py ./inference-telemetry --out ./plots
+```
+
+Plots whose data is missing are skipped with a note (for example the timeouts plot when nothing timed out).
+
 ---
 
 ### `plot_dashboard.py` — Telemetry Dashboard
