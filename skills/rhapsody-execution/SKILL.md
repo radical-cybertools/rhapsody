@@ -11,7 +11,7 @@ description: >-
   ComputeTask, Session.submit_tasks or a RHAPSODY backend. For tasks that depend on other
   tasks (workflows, DAGs) use AsyncFlow instead.
 metadata:
-  rhapsody-version: "0.7.0"
+  rhapsody-version: "0.8.0"
 ---
 
 # RHAPSODY Execution
@@ -311,7 +311,8 @@ tasks, submit once, wait, report, retry.
 - **AsyncFlow skills:** workflow graphs on top of these backends.
 - **Other RHAPSODY skills,** when installed:
   - AI-HPC: `AITask` and inference backends;
-  - telemetry: `session.start_telemetry(...)` before the first submit;
+  - `rhapsody-telemetry`: monitoring, telemetry analysis and diagnosis of runs
+    (`session.start_telemetry(...)` before the first submit);
   - performance: sweeps and scaling.
 
 ## Troubleshooting

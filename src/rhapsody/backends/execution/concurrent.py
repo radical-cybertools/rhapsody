@@ -26,8 +26,11 @@ PEAK_LAUNCHER = os.path.abspath(_peak.__file__)
 
 try:
     import cloudpickle
+
+    from ._function_pickles import FunctionPickles
 except ImportError:
     cloudpickle = None
+    FunctionPickles = None
 
 
 def _get_logger() -> logging.Logger:
@@ -101,6 +104,8 @@ class ConcurrentExecutionBackend(BaseBackend):
         # roots with what cancelled tasks left there.
         self._peak_tag = uuid.uuid4().hex[:8]
         self._peak_roots: set[str] = set()
+        # A process pool's tasks' functions, each pickled once while it stays the same.
+        self._functions = FunctionPickles() if isinstance(executor, ProcessPoolExecutor) else None
         self.tasks: dict[str, asyncio.Task] = {}
         self._callback_func: Callable = lambda t, s: None
         self._initialized = False
@@ -202,9 +207,9 @@ class ConcurrentExecutionBackend(BaseBackend):
         args = task.get("args", [])
         kwargs = task.get("kwargs", {})
 
-        # Serialize the async function
+        # Serialize the function: the kept pickle while it stays the same
         if isinstance(self.executor, ProcessPoolExecutor):
-            func = cloudpickle.dumps(func)
+            func = self._functions.dumps(func)
             exec_wrapper = self._run_in_process
         else:
             exec_wrapper = self._run_in_thread
@@ -517,6 +522,8 @@ class ConcurrentExecutionBackend(BaseBackend):
         for peak_root in self._peak_roots:
             shutil.rmtree(peak_root, ignore_errors=True)
         self._peak_roots.clear()
+        if self._functions is not None:
+            self._functions.clear()
         self.logger.info("Concurrent execution backend shutdown complete")
 
     def build_task(self, uid, task_desc, task_specific_kwargs):
