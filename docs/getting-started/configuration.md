@@ -86,7 +86,9 @@ backend = await DragonExecutionBackend(
     thread. There is no compile or start step; tasks begin executing as soon as they are submitted.
 
 !!! note "Dragon Versions"
-    `DragonExecutionBackend` is the only supported Dragon backend as of RHAPSODY 0.5.0.
+    `DragonExecutionBackend`, on Dragon's Batch, is the default Dragon backend as of RHAPSODY
+    0.5.0. `DragonNativeExecutionBackend` takes the same tasks on Dragon's native API: see
+    [Dragon Native Backend](../execution/dragon-native.md).
 
 ### Orbit Backend
 Remote execution on an HPC system through the ORBIT broker/endpoint infrastructure.
@@ -159,19 +161,6 @@ The broker bearer token is resolved the same way as the URL, from
     run the same `major.minor` Python (the backend checks this and fails
     fast on a mismatch). Executable and import-path tasks are unaffected.
     The `orbit` extra itself requires Python >= 3.10.
-
-### RADICAL-Pilot Backend
-Large-scale HPC execution using RADICAL-Pilot.
-
-```python
-RadicalExecutionBackend(
-    resources={
-        "resource": "local.localhost",
-        "runtime": 30, # minutes
-        "cores": 128
-    }
-)
-```
 
 ## Logging and Working Directory
 
