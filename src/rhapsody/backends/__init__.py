@@ -42,16 +42,16 @@ except ImportError:
     pass
 
 try:
-    from .execution import RadicalExecutionBackend  # noqa: F401
+    from .execution import DragonExecutionBackend  # noqa: F401
 
-    __all__.append("RadicalExecutionBackend")
+    __all__.append("DragonExecutionBackend")
 except ImportError:
     pass
 
 try:
-    from .execution import DragonExecutionBackend  # noqa: F401
+    from .execution import DragonNativeExecutionBackend  # noqa: F401
 
-    __all__.append("DragonExecutionBackend")
+    __all__.append("DragonNativeExecutionBackend")
 except ImportError:
     pass
 

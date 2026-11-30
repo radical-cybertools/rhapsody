@@ -152,13 +152,17 @@ backend = await DaskExecutionBackend()
 from rhapsody.backends import DragonExecutionBackend
 backend = await DragonExecutionBackend()
 
+# Dragon HPC, on Dragon's native API
+from rhapsody.backends import DragonNativeExecutionBackend
+backend = await DragonNativeExecutionBackend()
+
 # Create workflow with chosen backend
 flow = await WorkflowEngine.create(backend=backend)
 ```
 
 ### Data-Linking Capabilities
 
-Each backend declares whether it moves data between tasks through two independent class attributes on `BaseBackend`, both `False` by default: `supports_implicit_data_linking` (the backend implements `link_implicit_data_deps`) and `supports_explicit_data_linking` (the backend implements `link_explicit_data_deps` and returns a data-dependency descriptor containing at least `"target"`, the file's name or path at the destination). Callers invoke a hook only on backends that declare the matching capability. `RadicalExecutionBackend` declares both because its tasks run in separate sandboxes; the other backends share a filesystem between tasks and declare neither, so custom backends should set a capability to `True` only when they implement the matching hook.
+Each backend declares whether it moves data between tasks through two independent class attributes on `BaseBackend`, both `False` by default: `supports_implicit_data_linking` (the backend implements `link_implicit_data_deps`) and `supports_explicit_data_linking` (the backend implements `link_explicit_data_deps` and returns a data-dependency descriptor containing at least `"target"`, the file's name or path at the destination). Callers invoke a hook only on backends that declare the matching capability. No built-in backend currently declares either capability: they all share a filesystem between tasks. Custom backends whose tasks run in separate sandboxes should set a capability to `True` only when they implement the matching hook.
 
 ### Performance Considerations
 
@@ -166,6 +170,10 @@ Each backend declares whether it moves data between tasks through two independen
     - Use Dragon backend for HPC-scale workflows (1000+ concurrent tasks)
     - Use Dask backend for distributed cluster computing
     - Use Concurrent backend for local development and testing
+
+!!! tip "Two Dragon backends"
+    `DragonNativeExecutionBackend` takes the same tasks as `DragonExecutionBackend` and drives
+    Dragon's processes directly, without Batch. See [Dragon Native Backend](dragon-native.md).
 
 !!! note "Task Granularity"
     - AsyncFlow excels at dynamic, fine-grained task graphs
