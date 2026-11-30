@@ -51,9 +51,9 @@ class BaseBackend(ABC):
     supports_implicit_data_linking: bool = False
     supports_explicit_data_linking: bool = False
 
-    # Telemetry handle. The session or workflow engine replaces it with a real emitter when it
-    # attaches the backend to a TelemetryManager; until then (and whenever telemetry is off) it is
-    # a no-op emitter, so backends never check for None. A backend only calls
+    # Telemetry handle. The TelemetryManager hands the backend a real emitter through
+    # ``register_emitter`` when it attaches the backend; until then (and whenever telemetry is
+    # off) it is a no-op emitter, so backends never check for None. A backend only calls
     # ``self.telemetry.emit(...)``: it never sees the manager and never imports OpenTelemetry.
     # See rhapsody.telemetry.emitter.
     telemetry: Emitter = NoopEmitter()
@@ -131,6 +131,20 @@ class BaseBackend(ABC):
         """
         self._callback_func = func
 
+    def register_emitter(self, emitter: Emitter) -> None:
+        """Receive the telemetry emitter, like :meth:`register_callback` receives the callback.
+
+        The :class:`~rhapsody.telemetry.manager.TelemetryManager` calls this when the backend is
+        attached to a session or workflow engine that has telemetry (it is called again, with a
+        new emitter, if the backend is attached to another manager). The default stores the
+        emitter in ``self.telemetry``, which the backend then uses to report plain data. Override
+        it to react to the handoff and call ``super().register_emitter(emitter)``.
+
+        Args:
+            emitter: The handle with ``enabled`` and ``emit(...)``.
+        """
+        self.telemetry = emitter
+
     @abstractmethod
     def get_task_states_map(self) -> Any:
         """Retrieve a mapping of task IDs to their current states.
@@ -190,7 +204,7 @@ class BaseBackend(ABC):
             data-dependency descriptor containing at least ``"target"``: the
             file's name or path at the destination. Callers such as AsyncFlow
             use it to avoid staging the same file twice. Backends may add their
-            own keys (e.g. RADICAL-Pilot's ``"source"`` and ``"action"``).
+            own keys (e.g. a staging ``"source"`` or ``"action"``).
         """
         pass
 
@@ -211,7 +225,7 @@ class BaseBackend(ABC):
         """Return True if this backend's runtime dependencies are importable.
 
         Used by :func:`rhapsody.backends.discover_backends`. A backend module imports even when
-        its optional runtime (Dragon, Dask, RADICAL-Pilot, ...) is missing, so backends with
+        its optional runtime (Dragon, Dask, Orbit, ...) is missing, so backends with
         optional dependencies override this to report whether they can actually be created.
         """
         return True

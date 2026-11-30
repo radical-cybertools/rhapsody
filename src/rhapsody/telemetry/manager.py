@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import time
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -48,6 +49,21 @@ logger = logging.getLogger(__name__)
 
 # Queued by stop() behind the backlog: the dispatch loop exits when it reaches it.
 _STOP_SENTINEL = object()
+
+# The checkpoint's JSON lines: one encoder for all of them (json.dumps with default= makes one per
+# call), and each event class's field names, found once. Weak keys: AsyncFlow defines an event class
+# per engine, and a long-lived process may make many engines.
+_JSON = json.JSONEncoder(default=str)
+_FIELD_NAMES: weakref.WeakKeyDictionary[type, tuple[str, ...]] = weakref.WeakKeyDictionary()
+
+
+def _field_names(cls: type) -> tuple[str, ...]:
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        # fields() includes the init=False class-level fields (e.g. event_type), which
+        # vars()/__dict__ misses on frozen subclasses.
+        names = _FIELD_NAMES[cls] = tuple(f.name for f in dataclasses.fields(cls))
+    return names
 
 
 class SpanBuffer:
@@ -113,6 +129,8 @@ class TelemetryManager:
 
     # stop() keeps waiting while the event backlog shrinks within this many seconds.
     _DRAIN_STALL_TIMEOUT = 5.0
+    # Events written to the checkpoint file reach the disk at most this many seconds later.
+    _FLUSH_INTERVAL = 1.0
 
     def __init__(
         self,
@@ -131,6 +149,11 @@ class TelemetryManager:
         # Events of the batch the dispatch loop is flushing: lost if the loop dies mid-batch.
         self._inflight = 0
         self._subscribers: list[Callable[[BaseEvent], Any]] = []
+        # Each subscriber with whether it is a coroutine function, found once when it subscribes.
+        self._subscriber_calls: list[tuple[Callable[[BaseEvent], Any], bool]] = []
+        # OpenTelemetry's context and trace modules, looked up in start() with the tracer.
+        self._otel_context: Any = None
+        self._otel_trace: Any = None
         self._adapters: list[TelemetryAdapter] = []
         # Backends that already have an adapter (by id), and whether the one
         # runtime-wide Dragon node poller exists — see attach_backend().
@@ -158,6 +181,9 @@ class TelemetryManager:
         self._checkpoint_interval = checkpoint_interval
         self._checkpoint_path = checkpoint_path
         self._checkpoint_file: Any | None = None  # open file handle
+        # The one pending timed flush of the checkpoint file (see _timed_flush), if any.
+        self._flush_handle: asyncio.TimerHandle | None = None
+        self._flush_failed_warned = False
 
         # Raw event log (in-memory, for convenience methods)
         self._event_log: list[BaseEvent] = []
@@ -247,6 +273,11 @@ class TelemetryManager:
             self._tracer_provider.add_span_processor(proc)
 
         self._tracer = self._tracer_provider.get_tracer("rhapsody")
+        from opentelemetry import context as otel_context_mod
+        from opentelemetry import trace as otel_trace_mod
+
+        # emit() reads the caller's context for every TaskCreated: the modules, looked up once.
+        self._otel_context, self._otel_trace = otel_context_mod, otel_trace_mod
 
         # Open checkpoint file
         if self._checkpoint_path is not None:
@@ -395,7 +426,8 @@ class TelemetryManager:
             except asyncio.CancelledError:
                 pass
 
-        # Final flush of metrics + spans to file
+        # Final flush of metrics + spans to file; no timed flush may run on the closed file.
+        self._cancel_timed_flush()
         if self._checkpoint_file is not None:
             self._write_metric_snapshot()
             self._write_span_snapshot()
@@ -438,9 +470,7 @@ class TelemetryManager:
             return
         self._queue.put_nowait(event)
         if self._tracer is not None and event.event_type == "TaskCreated":
-            from opentelemetry import context as _ctx
-            from opentelemetry import trace as _trace
-
+            _ctx, _trace = self._otel_context, self._otel_trace
             ctx = _ctx.get_current()
             if not _trace.get_current_span(ctx).get_span_context().is_valid:
                 ctx = self._session_ctx  # no caller span: the session is the parent
@@ -459,6 +489,7 @@ class TelemetryManager:
         MetricReader). See docs/telemetry/reference.md#known-limitations.
         """
         self._subscribers.append(callback)
+        self._subscriber_calls.append((callback, asyncio.iscoroutinefunction(callback)))
 
     def annotate_current_span(self, event: BaseEvent) -> None:
         """Add this event as a timestamped annotation on the currently active OTel span.
@@ -532,22 +563,31 @@ class TelemetryManager:
     ) -> None:
         """Hand the backend its emitter, then register its resource telemetry adapter.
 
-        Every backend, including data backends, gets an emitter (``backend.telemetry``); it is
-        replaced on each call, so a backend reused by a new manager emits into that one. Then the
-        appropriate telemetry adapter is registered. Silently skips backends with no adapter
-        (LocalExecutionBackend, NoopExecutionBackend, unknown types) and data backends (no
-        ``submit_tasks``). Safe to call before or after start(); if already running the adapter is
-        started immediately. Attaching the same backend again adds no second adapter, and all
-        Dragon backends of a session share one node poller.
+        Every backend, including data backends, gets an emitter through its ``register_emitter``
+        hook (an object without the hook, such as a duck-typed stand-in, gets the ``telemetry``
+        attribute set directly); it is replaced on each call, so a backend reused by a new
+        manager emits into that one. A failing hook is logged as a warning and never breaks
+        attach. Then the appropriate telemetry adapter is registered. Silently skips backends
+        with no adapter (LocalExecutionBackend, NoopExecutionBackend, unknown types) and data
+        backends (no ``submit_tasks``). Safe to call before or after start(); if already running
+        the adapter is started immediately. Attaching the same backend again adds no second
+        adapter, and all Dragon backends of a session share one node poller.
 
         If the backend names a ``telemetry_domain``, the instrumentation registered for it is
         hosted too (see :meth:`_attach_instrumentation`).
         """
+        emitter = BackendEmitter(self, backend_name)
         try:
-            backend.telemetry = BackendEmitter(self, backend_name)
+            register = getattr(backend, "register_emitter", None)
+            if register is not None:
+                register(emitter)
+            else:
+                # Legacy: an object that is not a BaseBackend or DataBackend (a duck-typed
+                # stand-in, an engine's own simple backend) has no hook.
+                backend.telemetry = emitter
         except Exception:
-            # A stand-in object or one with a read-only attribute must not break attach.
-            logger.debug("Could not hand an emitter to %s", backend_name, exc_info=True)
+            # A failing override, or an object with a read-only attribute, must not break attach.
+            logger.warning("Could not hand an emitter to %s", backend_name, exc_info=True)
 
         # Before the early returns below: data backends and Dragon backends need it too.
         self._attach_instrumentation(backend, backend_name)
@@ -863,7 +903,9 @@ class TelemetryManager:
         """Return a plain-dict summary — no OTel knowledge required.
 
         Includes task counts, duration statistics, session duration, and latest resource utilization
-        per node/backend.
+        per node/backend. Each node entry is the node's last ``per_node`` sample: its
+        ``gpu_percent`` is the busiest GPU of the node. Per-GPU samples are in the event log
+        (``subscribe()``, the JSONL file), not here.
         """
         self.read_metrics()
         spans = self.task_spans()
@@ -884,8 +926,14 @@ class TelemetryManager:
                 "max_seconds": round(max(durations), 6),
             }
 
-        # Latest resource reading per (backend, node_id)
-        resource_events = [e for e in self._event_log if e.event_type == "ResourceUpdate"]
+        # Latest node-level reading per (backend, node_id). A poll sends the per_node sample before
+        # its per_gpu ones, which carry only one GPU's gpu_percent: letting them replace the entry
+        # would wipe the node's CPU, memory, disk and network values.
+        resource_events = [
+            e
+            for e in self._event_log
+            if e.event_type == "ResourceUpdate" and e.resource_scope == "per_node"
+        ]
         nodes: dict = {}
         for ev in resource_events:
             key = f"{ev.backend}/{ev.node_id}"
@@ -1271,11 +1319,12 @@ class TelemetryManager:
         if self._checkpoint_file is not None:
             self._write_batch(batch)
 
-        if self._subscribers:
+        subscribers = self._subscriber_calls
+        if subscribers:
             for event in batch:
-                for sub in self._subscribers:
+                for sub, is_coroutine in subscribers:
                     try:
-                        if asyncio.iscoroutinefunction(sub):
+                        if is_coroutine:
                             asyncio.create_task(sub(event))
                         else:
                             sub(event)
@@ -1288,15 +1337,13 @@ class TelemetryManager:
         lines = []
         for event in events:
             try:
-                # fields() + getattr: shallow copy that captures init=False class-level
-                # fields (e.g. event_type) which vars()/.__dict__ misses on frozen subclasses.
-                d = {f.name: getattr(event, f.name) for f in dataclasses.fields(event)}
+                d = {name: getattr(event, name) for name in _field_names(type(event))}
                 trace_id, span_id = self._span_ids_for_event(event)
                 d["trace_id"] = trace_id
                 d["span_id"] = span_id
                 d["name"] = event.event_type
                 d["section"] = "event"
-                lines.append(json.dumps(d, default=str))
+                lines.append(_JSON.encode(d))
             except Exception:
                 logger.debug("Failed to serialize event for checkpoint", exc_info=True)
         if lines:
@@ -1307,6 +1354,38 @@ class TelemetryManager:
                     "Telemetry checkpoint write failed; events lost for this batch",
                     exc_info=True,
                 )
+                return
+            if self._flush_handle is None:
+                self._flush_handle = asyncio.get_running_loop().call_later(
+                    self._FLUSH_INTERVAL, self._timed_flush, self._checkpoint_file
+                )
+
+    def _timed_flush(self, f: Any) -> None:
+        """Flush the checkpoint file, ``_FLUSH_INTERVAL`` after an event batch was written to it.
+
+        _write_batch arms one timer at a time, so the file follows the run (``tail -f`` works) at
+        a cost of at most one disk write per interval, and nothing runs while no events arrive.
+        The 128 KB buffer stays: without the timer the file was written only when it filled.
+        """
+        self._flush_handle = None
+        if f is not self._checkpoint_file:
+            return  # closed by stop(), or replaced by a later start()
+        try:
+            f.flush()
+        except ValueError:
+            return  # the file was closed
+        except OSError:
+            # The data stays buffered; the next batch arms another flush.
+            if not self._flush_failed_warned:
+                self._flush_failed_warned = True
+                logger.warning("Telemetry checkpoint flush failed; retrying", exc_info=True)
+            else:
+                logger.debug("Telemetry checkpoint flush failed", exc_info=True)
+
+    def _cancel_timed_flush(self) -> None:
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
 
     def _process_event(self, event: BaseEvent, trace_mod: Any, otel_context: Any) -> None:
         """Update the task and session spans for an event (metrics: the task instrumentation)."""
@@ -1368,11 +1447,10 @@ class TelemetryManager:
                     context=self._session_ctx,
                     attributes=self._fallback_span_attributes(event, executable, task_type),
                 )
-            span.set_attribute("status", "completed")
-            span.set_attribute("executable", executable)
-            span.set_attribute("task_type", task_type)
+            attrs = {"status": "completed", "executable": executable, "task_type": task_type}
             if event.attributes.get("incomplete_lifecycle"):
-                span.set_attribute("incomplete_lifecycle", True)
+                attrs["incomplete_lifecycle"] = True
+            span.set_attributes(attrs)  # one call: one lock and one validation pass
             span.set_status(trace_mod.StatusCode.OK)
             span.end()
             self._completed_span_ctx[event.task_id] = span.get_span_context()
@@ -1388,12 +1466,15 @@ class TelemetryManager:
                     context=self._session_ctx,
                     attributes=self._fallback_span_attributes(event, executable, task_type),
                 )
-            span.set_attribute("status", "failed")
-            span.set_attribute("error_type", error_type)
-            span.set_attribute("executable", executable)
-            span.set_attribute("task_type", task_type)
+            attrs = {
+                "status": "failed",
+                "error_type": error_type,
+                "executable": executable,
+                "task_type": task_type,
+            }
             if event.attributes.get("incomplete_lifecycle"):
-                span.set_attribute("incomplete_lifecycle", True)
+                attrs["incomplete_lifecycle"] = True
+            span.set_attributes(attrs)
             span.set_status(trace_mod.StatusCode.ERROR, error_type)
             span.end()
             self._completed_span_ctx[event.task_id] = span.get_span_context()
@@ -1408,11 +1489,10 @@ class TelemetryManager:
                     context=self._session_ctx,
                     attributes=self._fallback_span_attributes(event, executable, task_type),
                 )
-            span.set_attribute("status", "canceled")
-            span.set_attribute("executable", executable)
-            span.set_attribute("task_type", task_type)
+            attrs = {"status": "canceled", "executable": executable, "task_type": task_type}
             if event.attributes.get("incomplete_lifecycle"):
-                span.set_attribute("incomplete_lifecycle", True)
+                attrs["incomplete_lifecycle"] = True
+            span.set_attributes(attrs)
             span.set_status(trace_mod.StatusCode.ERROR)
             span.end()
             self._completed_span_ctx[event.task_id] = span.get_span_context()
@@ -1447,6 +1527,7 @@ class TelemetryManager:
     # ------------------------------------------------------------------
 
     def _open_checkpoint_file(self) -> None:
+        self._cancel_timed_flush()  # a timer armed for an earlier file must not fire
         path = Path(self._checkpoint_path)
         path.mkdir(parents=True, exist_ok=True)
         ts = int(self._session_start_time or time.time())

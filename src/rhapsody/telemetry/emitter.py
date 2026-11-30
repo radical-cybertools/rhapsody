@@ -1,8 +1,9 @@
 """The telemetry handle a backend uses to report plain data.
 
-Every backend (execution, AI, data) gets an :class:`Emitter` as ``backend.telemetry``. The session
-or workflow engine hands a :class:`BackendEmitter` over when it attaches the backend to a
-:class:`~rhapsody.telemetry.manager.TelemetryManager`. Until then, and whenever telemetry is off,
+Every backend (execution, AI, data) gets an :class:`Emitter` as ``backend.telemetry``. When the
+backend is attached to a session or workflow engine with telemetry, the
+:class:`~rhapsody.telemetry.manager.TelemetryManager` hands it a :class:`BackendEmitter` through
+the backend's ``register_emitter`` hook. Until then, and whenever telemetry is off,
 ``backend.telemetry`` is a :class:`NoopEmitter`, so a backend never checks for ``None``::
 
     if self.telemetry.enabled:
@@ -10,7 +11,7 @@ or workflow engine hands a :class:`BackendEmitter` over when it attaches the bac
 
 A backend uses only this handle. It never sees the ``TelemetryManager`` and never imports
 OpenTelemetry. RHAPSODY does not own the execution events of the runtimes behind its backends
-(Dragon, Dask, RADICAL-Pilot, ...), so a backend translates what the runtime reports into plain
+(Dragon, Dask, Orbit, ...), so a backend translates what the runtime reports into plain
 data; the instrumentation for that backend's domain turns it into spans and metrics. See
 docs/telemetry/reference.md ("Why backends do not call OTel").
 
@@ -46,7 +47,7 @@ class Emitter(Protocol):
         """Report one event.
 
         Args:
-            name: Namespaced event name (contains a ``.``), e.g. ``rhapsody.inference.BatchEnded``.
+            name: Namespaced event name (contains a ``.``), e.g. ``rhapsody.inference.BatchDone``.
             attributes: Plain numbers, strings and lists/dicts of them. Never prompt or response
                 text. The caller hands the dict over and must not mutate it afterwards.
             event_time: When the event really happened (``time.time()``); defaults to now.
@@ -78,7 +79,7 @@ class BackendEmitter:
 
     TELEMETRY-LIMITATION(L17): ``emit()`` must be called on the event-loop thread, because the
     manager's queue (``asyncio.Queue.put_nowait``) is not thread-safe. Backends whose callbacks run
-    in worker threads (Dask, RADICAL-Pilot) would need to marshal onto the loop first.
+    in worker threads (Dask) would need to marshal onto the loop first.
     Why not now: the only emitting backend, the vLLM batcher, runs on the loop.
     Planned: Tier 1 of the telemetry refactor (the OTel API is thread-safe) or a
     ``call_soon_threadsafe`` hop in the emitter. See docs/telemetry/reference.md#known-limitations.

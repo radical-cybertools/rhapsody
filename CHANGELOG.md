@@ -2,7 +2,63 @@
 
 ## [Unreleased]
 
+
+## [0.8.0] 2026-11-29
+
+### Added
+
+- **`DragonNativeExecutionBackend`** (backend name `dragon_native`) — a second
+  Dragon backend beside `DragonExecutionBackend`, on Dragon's `Process`,
+  `ProcessGroup`, `Policy` and `Queue`, without `dragon.workflows.batch`. It takes
+  the same task descriptions. Functions run in a persistent pool of workers, by
+  default one per physical core, pinned to their hosts and CPUs (placed functions
+  on a worker of that host, GPU tasks on a worker started for that GPU set),
+  executables as one native process each, and
+  `process_templates` as one process group, with the PMI chosen by `pmi`. Unlike a
+  Batch job, a group has no PMI by default. A relay process on the client's node
+  trades tasks and results with the client in batches, so a client process that
+  keeps its GIL busy still starts tasks quickly. See `docs/execution/dragon-native.md`.
+  `tests/integration/test-hpc/benchmarks/dragon_throughput.py` measures it with
+  `--with-rhapsody-dragon-native`, and `--workers_per_node` sets its pool size;
+  `tests/performance/dragon_native_busy_client.py` measures it next to a busy thread.
+- **`DragonNativeExecutionBackend(hosts=...)`** limits a backend to some of the runtime's
+  nodes: its pool, its unplaced tasks (process tasks and group templates whose policy names no
+  node included, a template's ranks in blocks over the nodes), its process slots and the
+  placements it accepts. `hosts="local"` is the client's node, so several clients of one
+  multi-node runtime can each keep their pool on their own node without importing Dragon. A list
+  names nodes as Dragon does (the ids in `topology()`); a name that is not a Dragon node fails the
+  start, with Dragon's name for it where the backend can tell. Telemetry still samples every node.
+- **Telemetry (experimental): every backend has an emitter.** `backend.telemetry` is a no-op
+  emitter (`enabled` is `False`) until the telemetry manager attaches the backend and hands it a
+  real one through the new `BaseBackend.register_emitter` / `DataBackend.register_emitter` hook
+  (the counterpart of `register_callback`; override it to react). A backend reports plain data
+  with `self.telemetry.emit(name, attributes)` and never imports OpenTelemetry. `Session` now
+  also attaches data backends to telemetry (emitter only: no resource adapter). A failing
+  emitter handoff is now logged as a warning with its traceback instead of at debug level.
+- **Telemetry (experimental): instrumentations.** A backend names its domain with the class
+  attribute `telemetry_domain` (on `BaseBackend` and `DataBackend`); the manager hosts the
+  instrumentation registered for it (`rhapsody.telemetry.instrumentation`:
+  `Instrumentation`, `register_instrumentation`) and routes the backend's events to it. See
+  "Backends, emitters and instrumentations" in the telemetry reference.
+- **Telemetry (experimental): inference telemetry for `DragonVllmInferenceBackend`.** Per batch:
+  one `chat {model}` span (real start and end, linked to the task spans of the batch),
+  per-task attributes (batch id, prompt count, queue wait, timeouts), histograms of the request
+  queue wait, batch duration and Dragon's model time, and counters of requests, prompts,
+  timed-out prompts and batches. Prompt and response text is never carried. Names follow the
+  OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
+  the telemetry reference.
+
+- **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
+  export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle
+  GPUs, memory pressure), with stdlib snippets that read the JSONL checkpoint in
+  `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
+  it started, so the skill states that limit and its wait and concurrency readings print a
+  warning. `rhapsody-execution` now names it.
+
 ### Changed
+
+- **The `telemetry` extra needs `opentelemetry-sdk>=1.30.0`** (was 1.20), only for the histogram
+  bucket advice of the inference durations.
 
 - **Telemetry (experimental): task and resource metrics are recorded by a task instrumentation**
   instead of the `TelemetryManager`. Instrument names, descriptions, attributes, values, the
@@ -13,7 +69,174 @@
   instead of one error per event; and a restarted manager no longer carries running-task and
   node-resource state over from the previous run.
 
+- **BEHAVIOUR CHANGE: `DragonVllmInferenceBackend` keeps the exception object of a failed batch.**
+  When the batch processor fails a batch, `task["exception"]` is now the exception itself (it was
+  its text). Telemetry `error_type` of such a task is the exception class instead of `"str"`,
+  `await task` of such an AITask now raises that exception (before, it returned normally),
+  AsyncFlow reports the original exception class instead of a wrapped `RuntimeError`, and
+  `Session.wait_tasks()` is unchanged.
+
+- **BEHAVIOUR CHANGE: a failing batch no longer fails the requests that wait in the queue.**
+  `DragonVllmInferenceBackend` used to fail the batch it was processing and every pending request,
+  including requests that were never sent. It now fails only the batch it was processing; the
+  pending requests go into the next batch. If the pipeline stays down, each following batch fails
+  in turn (one batch window and one error log each), so the requests still fail, one batch at a
+  time instead of all at once.
+
+- **Telemetry (experimental, BEHAVIOUR CHANGE): the batch end event `rhapsody.inference.BatchEnded`
+  is split into `BatchDone` and `BatchFailed`.** `BatchDone` is emitted when every prompt of the
+  batch was answered. `BatchFailed` carries the same fields plus `error_type` (the exception class
+  name) and is emitted when prompts timed out (before, such a batch ended with `BatchEnded`),
+  when Dragon answered a prompt with an exception, and when the batch processor fails a batch
+  (before, that path emitted no end event at all). Code that subscribes to `BatchEnded` or reads
+  it from the JSONL file must handle both names. The batch span of a failed batch is closed with
+  status ERROR and the `error.type` attribute; the metrics are recorded as for a good batch.
+
+### Removed
+
+- **BEHAVIOUR CHANGE: RADICAL-Pilot backend** — `RadicalExecutionBackend`
+  (`rhapsody.backends.execution.radical_pilot`) and its tests are removed, with no
+  deprecation period, along with the `radical_pilot` extra, its `rhapsody.backends` entry
+  point, the `radical_pilot` pytest marker, the `make test-rp` target and the RADICAL-Pilot
+  sections of the docs and skills. `discover_backends()` and `BackendRegistry` no longer
+  report a `radical_pilot` backend: `from rhapsody.backends import RadicalExecutionBackend`
+  now raises `ImportError`, `get_backend("radical_pilot")` raises
+  `ValueError("Backend 'radical_pilot' not found ...")`, and
+  `pip install "rhapsody-py[radical_pilot]"` no longer installs RADICAL-Pilot.
+  For HPC execution, use `DragonExecutionBackend`; "Coming from RADICAL-Pilot" in
+  `docs/getting-started/resource-specification.md` maps the old task keys. The
+  data-linking hooks on `BaseBackend` (`supports_implicit_data_linking`,
+  `supports_explicit_data_linking`, `link_implicit_data_deps`, `link_explicit_data_deps`)
+  stay as a backend-neutral extension point; no built-in backend declares them now.
+
+- **`radical.prof` profiling in `OrbitExecutionBackend`** — the optional, undeclared
+  `radical.prof` import (a standalone profiling package, not on PyPI) and its
+  `task_submit`, `task_batch_flush` and `task_complete` events are removed. radical.orbit's
+  `examples/analyze_rhapsody.py` reads these events and will be updated on the Orbit side.
+  Orbit task execution is unchanged.
+
 ### Fixed
+
+- **A cancelled command stops its process** — `cancel_task()` on
+  `ConcurrentExecutionBackend` reported `CANCELED` while the task's command ran on to
+  the end, with whatever it was using. The backend now sends SIGTERM to the command and
+  the processes it started, and SIGKILL to what is left after `term_grace` seconds (5
+  by default), and reports `CANCELED` once they have stopped, so `cancel_task()` can
+  take up to that long to return. Each command runs in its own session, because killing
+  a shell alone leaves its children running: a signal sent to the process group of the
+  caller, such as Ctrl-C in a terminal, no longer reaches commands directly.
+  `shutdown()` and `asyncio.run()` stop them instead. `shutdown()` now waits for the
+  commands, and a repeated `cancel_task()` no longer reports the task twice.
+- **A task's function is pickled once, not once per task.** `DragonNativeExecutionBackend` (pool
+  tasks) and `ConcurrentExecutionBackend` on a process pool cloudpickled each task's function
+  again. For a function cloudpickle cannot import by name (a closure, a lambda, a function of
+  `__main__`), each pickle scans every loaded module, so in a process that has loaded a few
+  thousand modules a task wrapped in two closures cost about a millisecond of the event loop's
+  time. A function's pickle is now kept, once a second pickle of it comes out the same, and given
+  again while nothing it holds has changed: the function and its code, closure, defaults,
+  attributes and the globals its code reads, and the functions, containers, cells and type hints
+  among them, are the same objects with the same contents. A function holding an object whose
+  changes cannot be seen this way (an instance, a class or module pickled by value) is pickled for
+  every task, as before, at about the cost of `cloudpickle.dumps`, and so is a function that
+  changes before every task or whose pickle has been over 1 MB. A closure made for a single task is
+  never kept. The native backend still loads a task's function and arguments on the
+  worker as from one pickle, so an object both hold stays one object.
+- **BEHAVIOUR CHANGE: the native backend's worker message is `(uid, fn_data, rest)`.** It was
+  `(uid, body)`: a worker and a client of different versions cannot run each other's tasks.
+- **`DragonNativeExecutionBackend` no longer holds the event loop for a whole batch.**
+  `submit_tasks` built every task of a batch in one go, and the result thread's batches of task
+  states were handed to the callback in one loop callback: a batch of a few thousand tasks held
+  the loop for seconds, and every other coroutine of the process with it. Both now let the loop
+  run every 20 ms. A task that a submit has not reached yet can be cancelled, and is cancelled at
+  shutdown.
+- **BEHAVIOUR CHANGE: `DragonNativeExecutionBackend.cancel_task` returns `True` for a task of a
+  batch still being submitted**, and reports it CANCELED; it returned `False` for a task the
+  backend had not built yet. A CANCELED callback that raises an `Exception` is now logged, and the
+  other CANCELED states and the cancel itself go on; `cancel_task` used to raise it to its caller.
+- **BEHAVIOUR CHANGE: `DragonNativeExecutionBackend.submit_tasks` calls can interleave.** Two
+  concurrent calls now build their tasks in turns, 20 ms at a time. A call cancelled midway leaves
+  the tasks it already built running and reports the rest CANCELED; after any other error the
+  caller fails the batch, as before.
+- **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
+  is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
+  empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
+  manager now flushes it about a second after events are written (one timer at a time, so at
+  most one write per second and nothing while no events arrive). The buffer stays, and
+  `checkpoint_interval` still sets the metric and span snapshots.
+- **Telemetry on GPU nodes: per-GPU samples no longer overwrite the node's values.** Each poll
+  sends a node-level `ResourceUpdate` and then one per GPU, which carries only that GPU's
+  `gpu_percent`. `summary()["resources"]` kept the last of them, so on a GPU node it showed CPU,
+  memory, disk and network as `null`, and the `node_gpu_utilization` metric ended at the last
+  GPU's value instead of the busiest one. Both now use only the node-level sample, whose
+  `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
+  only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
+- **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
+  resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
+  exception queue in a thread that spins a whole core for as long as the group runs: every process
+  with RHAPSODY's telemetry on under Dragon carried one, and at interpreter exit, with telemetry
+  not stopped, the process never ended. The group now ignores errors on exit, so Dragon starts no
+  such thread; a sampler that fails costs only its node's readings, as before.
+- **Telemetry costs less CPU per task.** An application with tens of thousands of tasks per engine
+  sends six events per task through the telemetry manager (an AsyncFlow engine does), and each cost
+  more than it had to. The task counters and the running-tasks gauge are now tallied in the
+  instrumentation and read by observable instruments when metrics are collected, instead of one
+  instrument call per lifecycle event; each finished task still records its duration as it ends.
+  A subscriber's kind (coroutine function or not) is found once, when it subscribes, not for every
+  event; the checkpoint writer reuses one JSON encoder and each event class's field names; a task
+  span's final attributes are set in one call; and event ids come from a generator of their own
+  (seeded from `os.urandom`, seeded again in a forked child) instead of a system call per event.
+  `summary()`, `task_count()`, `task_spans()`, `read_traces()`, `read_metrics()` and the
+  checkpoint file give what they gave. One difference for a metric reader passed with
+  `metric_readers` that sets its temporality per instrument kind: the task counters are now
+  `ObservableCounter` and `ObservableUpDownCounter` instruments, so such a reader must name those
+  kinds to get them as deltas (OTLP's `DELTA` preference does).
+- **BEHAVIOUR CHANGE: `ConcurrentExecutionBackend` lets go of a task once it has reported the
+  task's final state.** It kept every task it ran in `tasks`, and each task's handler (an asyncio
+  task) in the task's `"future"`, so an engine on it kept every task, and in Python 3.12 each
+  `async def` function task cost more than the one before (`asyncio.run` walks every live asyncio
+  task). Now `tasks` holds only the tasks that have not ended, and a task that ended has no
+  `"future"`; its results stay in the task. `cancel_all_tasks()` returns the number of tasks that
+  were still running, not of every task the backend ran. A task cancelled before it started, a
+  later task with the same uid, and a handler that an eager task factory ran to its end inside
+  `submit_tasks` are handled too. The noop backend no longer keeps a finished asyncio task per
+  task under an eager task factory.
+
+- **`DragonVllmInferenceBackend`: a `queue.Empty` from `get_nowait()` no longer fails a whole batch** — the
+  response loop called `empty()` and then `get_nowait()`. Dragon documents `empty()` as
+  unreliable, so `get_nowait()` could still raise `queue.Empty`, and the batch processor then
+  failed the batch. The loop now only calls `get_nowait()` and treats `queue.Empty` as "no answer
+  yet".
+
+- **`DragonVllmInferenceBackend`: a prompt that Dragon answers with an exception object fails its
+  task** — a worker that fails a prompt puts the exception object in the response queue
+  (`RuntimeError(...)`), which was returned as the prompt's result and the task was reported DONE.
+  The task is now reported FAILED with `task["exception"]` set to that exception; the prompt's
+  result is `"ERROR: <class>: <message>"`; the batch ends with `BatchFailed`. The string
+  `"LLM inference failed ..."` that Dragon sends for a failed whole batch is not detected (it has
+  no marker): such a task is still reported DONE.
+
+- **`DragonVllmInferenceBackend`: `generate([])` no longer hangs** — a request without prompts was
+  never answered, so the call waited until its timeout. `generate()` now raises `ValueError` for
+  an empty prompt list. An `AITask` cannot have an empty prompt (its constructor refuses it); a
+  plain dict task without prompts is still not validated and is never finished.
+
+- **Telemetry: a batch that fails in the batch processor now ends its batch span** — the batch
+  span stayed open until the next batch or the end of the session, ending with "batch did not
+  finish", and the queue times of its tasks were missing. It now emits `BatchFailed` (see above).
+  A batch cancelled while in flight (for example by a shutdown) still emits no end event.
+
+- **`DragonVllmInferenceBackend`: late responses after a batch timeout no longer leak into the next
+  batch** — the answers of a batch that timed out used to stay in the one response queue shared by
+  all batches, and the next batch read them as its own, so a task could get another task's text and
+  be reported DONE with healthy-looking telemetry (issue B2). A batch that gives up now hands its
+  response queue to a background task that reads and discards the late answers and then closes it;
+  the next batch uses a new queue. Batches that are fully read still share one queue, so nothing is
+  allocated per batch. Shutdown now runs `Inference.destroy()` in a thread with a bounded wait
+  (120 s) while the late answers are discarded. This also removes a shutdown hang: with the old
+  code, one timed-out batch of 224 prompts (more late answers than one 100-slot response queue
+  holds) made `shutdown()` hang, and with this change it returns in a few seconds. Checked with a
+  0.5B model on one node with one GPU (1 hang in 1 run before, no hang in 5 of 5 runs after) and
+  on two nodes with one GPU each (no hang in 5 of 5 runs after; the old code was not run there).
 
 - **BEHAVIOUR CHANGE: `DragonVllmInferenceBackend` reports a timed-out AITask as FAILED, not DONE** —
   when some prompts of a task got no response within the batch deadline (300 s), the task was
