@@ -419,13 +419,36 @@ class AITask(BaseTask):
         top_p: Nucleus sampling parameter
         top_k: Top-k sampling parameter
         stop_sequences: List of sequences that stop generation
+        agent_id: The running agent this task is one turn of, or None for a plain request
         response: AI model response (populated after execution)
+        usage: Token usage reported by the backend, or None (populated after execution)
+
+    A turn of an agent:
+        With ``agent_id`` set, the task is one turn of an agent that an agent backend has
+        started: ``prompt`` is the one message sent to it, ``response`` is the agent's final
+        answer, and the agent keeps its conversation for its next turn. The agent's model, role
+        and sampling are fixed when it starts, so ``model``, ``inference_endpoint``,
+        ``system_prompt``, ``temperature``, ``max_tokens``, ``top_p``, ``top_k`` and
+        ``stop_sequences`` must be unset, and ``backend`` must name the agent backend.
 
     Note:
         Resource requirements (GPU count, CPU threads, memory, ranks) are backend-specific
         and must be specified via ``task_backend_specific_kwargs``. See each backend's
         documentation for supported resource keys.
     """
+
+    #: Per-request fields a turn of an agent cannot set: the agent's model, role and sampling
+    #: are fixed when it starts, and Dragon's agent loop takes no per-turn sampling.
+    _NOT_FOR_AGENT_TURNS = (
+        "model",
+        "inference_endpoint",
+        "system_prompt",
+        "temperature",
+        "max_tokens",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+    )
 
     def __init__(
         self,
@@ -440,6 +463,7 @@ class AITask(BaseTask):
         stop_sequences: list[str] | None = None,
         uid: str | None = None,
         backend: str | None = None,
+        agent_id: str | None = None,
         **extra_kwargs: Any,
     ):
         """Initialize AI task.
@@ -455,7 +479,8 @@ class AITask(BaseTask):
             top_k: Top-k sampling parameter
             stop_sequences: Sequences that stop generation
             uid: Unique identifier for the task (auto-generated if not provided)
-            backend: Backend to use for task execution (optional)
+            backend: Backend to use for task execution (optional; required with agent_id)
+            agent_id: The running agent this task is one turn of (see the class docstring)
             **extra_kwargs: Additional custom fields
 
         Raises:
@@ -472,6 +497,7 @@ class AITask(BaseTask):
             "top_p": top_p,
             "top_k": top_k,
             "stop_sequences": stop_sequences,
+            "agent_id": agent_id,
         }
 
         # Initialize base with all fields
@@ -481,6 +507,8 @@ class AITask(BaseTask):
             **task_fields,
             **extra_kwargs,
         )
+        # A result field; from_dict() may pass an existing value through extra_kwargs.
+        self.setdefault("usage", None)
 
     def _validate_specific(self) -> None:
         """Validate AI task specific fields.
@@ -494,6 +522,11 @@ class AITask(BaseTask):
         # Prompt is required
         if not prompt:
             raise TaskValidationError(uid, "prompt is required")
+
+        agent_id = self.get("agent_id")
+        if agent_id is not None:
+            self._validate_agent_turn(uid, agent_id, prompt)
+            return
 
         if not isinstance(prompt, (str, list)):
             raise TaskValidationError(
@@ -556,6 +589,34 @@ class AITask(BaseTask):
         if stop_sequences is not None and not isinstance(stop_sequences, list):
             raise TaskValidationError(
                 uid, f"stop_sequences must be a list, got {type(stop_sequences)}"
+            )
+
+    def _validate_agent_turn(self, uid: str, agent_id: Any, prompt: Any) -> None:
+        """Validate an AITask that is one turn of an agent (``agent_id`` set).
+
+        Raises:
+            TaskValidationError: If ``agent_id`` is not a non-empty string, ``prompt`` is not
+                one non-empty string, ``backend`` is missing, or a per-request model or
+                sampling field is set.
+        """
+        if not isinstance(agent_id, str) or not agent_id.strip():
+            raise TaskValidationError(uid, f"agent_id must be a non-empty string, got {agent_id!r}")
+        if not isinstance(prompt, str):
+            raise TaskValidationError(
+                uid,
+                f"an AITask for agent {agent_id!r} takes one message: prompt must be a string, "
+                f"got {type(prompt).__name__}",
+            )
+        if not self.get("backend"):
+            raise TaskValidationError(
+                uid, f"an AITask for agent {agent_id!r} needs backend=<the agent backend's name>"
+            )
+        set_fields = [name for name in self._NOT_FOR_AGENT_TURNS if self.get(name) is not None]
+        if set_fields:
+            raise TaskValidationError(
+                uid,
+                f"an AITask for agent {agent_id!r} cannot set {', '.join(set_fields)}: the "
+                "agent's model, role and sampling are fixed when it starts",
             )
 
     def __repr__(self) -> str:

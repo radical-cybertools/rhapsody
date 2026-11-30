@@ -230,6 +230,28 @@ async def test_only_the_task_with_unanswered_prompts_fails(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_turn_of_an_agent_is_refused_without_reaching_the_model(monkeypatch):
+    """An AITask with agent_id belongs to the agent backend: it fails here, with the reason."""
+    seen = []
+
+    def respond(prompt):
+        seen.append(prompt)
+        return {"assistant": f"re: {prompt}"}
+
+    pipeline = _FakePipeline(respond=respond)
+    async with _running_backend(monkeypatch, pipeline=pipeline) as (backend, states):
+        turn = {"uid": "t1", "prompt": "is run 42 plausible?", "agent_id": "analyst-0"}
+        plain = {"uid": "t2", "prompt": "a"}
+        await backend.submit_tasks([turn, plain])
+        await _wait_terminal(states, 2)
+        final = {uid: state for uid, state in states if state in ("DONE", "FAILED")}
+        assert final == {"t1": "FAILED", "t2": "DONE"}
+        assert isinstance(turn["exception"], ValueError)
+        assert "analyst-0" in str(turn["exception"])
+        assert seen == ["a"]
+
+
+@pytest.mark.asyncio
 async def test_generate_keeps_error_strings_on_timeout(monkeypatch):
     async with _running_backend(monkeypatch, answer=0) as (backend, _states):
         results = await backend.generate(["a", "b"], timeout=5)

@@ -378,12 +378,23 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         Each task is decomposed into prompts and added to the batching queue. An ``AITask`` always
         has a prompt (its constructor refuses an empty one); a plain dict task is not validated.
+        A task with ``agent_id`` is one turn of an agent and belongs to an agent backend: it is
+        reported FAILED, with the reason, and never reaches the model.
         """
         if not self.is_initialized:
             await self.initialize()
 
         for task in tasks:
             uid = task["uid"]
+            agent_id = task.get("agent_id")
+            if agent_id is not None:
+                task["exception"] = ValueError(
+                    f"task {uid} is a turn of agent {agent_id!r}: send it to the agent backend, "
+                    f"not to the inference backend {self.name!r}"
+                )
+                if self._callback_func:
+                    self._callback_func(task, "FAILED")
+                continue
             self._tasks_in_flight[uid] = task
 
             # Report RUNNING state

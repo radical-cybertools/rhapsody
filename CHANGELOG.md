@@ -4,6 +4,18 @@
 
 ### Added
 
+- **`AITask(agent_id=...)`: one turn of an agent** (experimental). With `agent_id` set, an
+  `AITask` is one message to an agent that an agent backend has started; `response` is the
+  agent's answer and the new `usage` result field its token usage. Such a task must name its
+  `backend` and send one message (a string), and must leave `model`, `inference_endpoint`,
+  `system_prompt`, `temperature`, `max_tokens`, `top_p`, `top_k` and `stop_sequences` unset,
+  because the agent's model, role and sampling are fixed when it starts; the constructor raises
+  `TaskValidationError` otherwise. An `AITask` without `agent_id` is unchanged.
+  `DragonVllmInferenceBackend` reports an `AITask` with `agent_id` FAILED, with the reason,
+  without sending it to the model. `rhapsody.backends.agents.config` re-exports the agent
+  types of `dragon.ai.agent.batch` (`AgentSpec`, `RuntimeOptions`, `TurnResult`) and
+  `MCPServerConfig`, as `rhapsody.backends.ai.config` does for `dragon.ai.inference`; they are
+  `None` without a Dragon that has the agent package.
 - **`DragonNativeExecutionBackend`** (backend name `dragon_native`) — a second
   Dragon backend beside `DragonExecutionBackend`, on Dragon's `Process`,
   `ProcessGroup`, `Policy` and `Queue`, without `dragon.workflows.batch`. It takes

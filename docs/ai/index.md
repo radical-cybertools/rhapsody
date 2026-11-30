@@ -108,6 +108,15 @@ if __name__ == "__main__":
     dragon -m my_script.py
     ```
 
+!!! note "An `AITask` with `agent_id` is a turn of an agent"
+    `AITask(prompt=..., agent_id="analyst-0", backend="agents")` is one message to an agent that
+    an agent backend has started: `response` is the agent's answer, and the agent keeps its
+    conversation for its next turn. Such a task names its backend, and leaves the per-request
+    fields (`model`, `inference_endpoint`, `system_prompt`, `temperature`, `max_tokens`,
+    `top_p`, `top_k`, `stop_sequences`) unset, because the agent's model, role and sampling are
+    fixed when it starts; the constructor refuses it otherwise. `DragonVllmInferenceBackend`
+    reports such a task FAILED, with the reason, without sending it to the model.
+
 ### Configuration
 
 `DragonVllmInferenceBackend` takes typed configuration objects — re-exported as-is from `dragon.ai.inference` via `rhapsody.backends.ai.config` — instead of a YAML file. `model` is required; `hardware`, `batching`, `guardrails`, and `dynamic_worker` are optional and default to sensible values (single node/GPU, request batching enabled, guardrails and dynamic worker scaling off) when omitted.
