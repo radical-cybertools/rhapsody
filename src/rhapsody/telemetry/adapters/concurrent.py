@@ -40,9 +40,8 @@ logger = logging.getLogger(__name__)
 class _NodeSampler:
     """One node-level collection thread per process and polling interval.
 
-    Polls psutil / NVML every *interval* seconds and hands each sample to every
-    subscribed adapter.  The thread starts with the first subscriber and ends
-    after the last one unsubscribes.
+    Polls psutil / NVML every *interval* seconds and hands each sample to every subscribed adapter.
+    The thread starts with the first subscriber and ends after the last one unsubscribes.
     """
 
     _lock = threading.Lock()
