@@ -331,6 +331,8 @@ Trace (one per session)
     ├── task span  [TaskStarted … TaskFailed]       task_id=B
     ├── task span  [TaskStarted … TaskCompleted]   task_id=C
     │   ⋮
+    ├── chat span  [batch dispatched … last response]   inference batch (experimental),
+    │              linked to the task spans of the batch
     │
     └── ResourceUpdate events (linked to session span via span_id)
         ├── resource_scope="per_node", node_id=node0, gpu_id=null   (aggregate)
@@ -349,7 +351,7 @@ This hierarchy means:
 
 ## Real run visualization
 
-The image below is the plot generated from an actual RHAPSODY session using `python examples/plot.py`. It shows CPU, memory, GPU utilization, disk and network I/O, task throughput, and a task lifetime timeline — all derived from a single JSONL checkpoint file.
+The image below was generated from an actual RHAPSODY session by an earlier plotting script that is no longer in the repository; the current scripts, `examples/telemetry/plot_dashboard.py` and `examples/telemetry/plot_session_snapshot.py`, draw similar panels (see [Plotting the checkpoint](quickstart.md#plotting-the-checkpoint)). It shows CPU, memory, GPU utilization, disk and network I/O, task throughput, and a task lifetime timeline — all derived from a single JSONL checkpoint file.
 
 ![RHAPSODY telemetry run](assets/rhapsody-telemetry-run.png)
 
