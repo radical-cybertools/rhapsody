@@ -97,12 +97,16 @@ def test_model_name_convenience_field():
     assert backend.model_name == "my-model"
 
 
-def test_dynamic_batch_type_rejected():
-    """batch_type='dynamic' is out of scope for this backend and must fail fast."""
-    with pytest.raises(NotImplementedError):
+def test_unsupported_batch_type_rejected():
+    """A batch_type other than 'pre-batch' or 'dynamic' must fail fast.
+
+    'dynamic' used to be rejected here too; the backend supports it now (see
+    test_backend_ai_vllm_dynamic.py).
+    """
+    with pytest.raises(NotImplementedError, match="bogus"):
         DragonVllmInferenceBackend(
             model=_model_config(),
-            batching=BatchingConfig(enabled=True, batch_type="dynamic"),
+            batching=BatchingConfig(enabled=True, batch_type="bogus"),
             use_service=False,
         )
 

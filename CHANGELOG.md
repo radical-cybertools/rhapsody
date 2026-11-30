@@ -4,6 +4,13 @@
 
 ### Added
 
+- **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
+  - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
+  - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
+  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises `RuntimeError` unless batching is dynamic.
+  - At shutdown, tasks still in flight are reported CANCELED.
+  - Pre-batch mode is unchanged. Dynamic mode emits no batch telemetry events.
+
 - **`AITask(agent_id=...)`: one turn of an agent** (experimental). With `agent_id` set, an
   `AITask` is one message to an agent that an agent backend has started; `response` is the
   agent's answer and the new `usage` result field its token usage. Such a task must name its

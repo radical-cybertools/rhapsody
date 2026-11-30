@@ -138,7 +138,7 @@ inference_backend = await DragonVllmInferenceBackend(
         max_tokens=256,
     ),
     hardware=HardwareConfig(num_nodes=1, num_gpus=1, node_offset=0),
-    batching=BatchingConfig(enabled=True, batch_type="pre-batch"),  # only "pre-batch" is supported today
+    batching=BatchingConfig(enabled=True, batch_type="pre-batch"),  # or "dynamic" (see Dynamic Batching)
     guardrails=GuardrailsConfig(enabled=False),
     dynamic_worker=DynamicWorkerConfig(enabled=False),
     port=8001,
@@ -153,13 +153,14 @@ inference_backend = await DragonVllmInferenceBackend(
 |-----------|------|---------|-------------|
 | `model` | `ModelConfig` | Required | Model name/path, HF token, tensor-parallel size, sampling defaults |
 | `hardware` | `HardwareConfig` | `HardwareConfig()` | Node/GPU allocation, node offset for multi-service deployments |
-| `batching` | `BatchingConfig` | pre-batch enabled | Request batching mode (`batch_type="dynamic"` is not yet supported by this backend) |
+| `batching` | `BatchingConfig` | pre-batch enabled | Request batching mode: `"pre-batch"` (RHAPSODY batches) or `"dynamic"` (Dragon batches; see Dynamic Batching) |
 | `guardrails` | `GuardrailsConfig` | disabled | Optional PromptGuard-based prompt filtering |
 | `dynamic_worker` | `DynamicWorkerConfig` | disabled | Optional automatic GPU worker spin-up/spin-down |
 | `port` | int | 8000 | HTTP server port (if `use_service=True`) |
 | `use_service` | bool | True | Enable HTTP server with OpenAI-compatible API |
 | `max_batch_size` | int | 1024 | Maximum requests RHAPSODY accumulates client-side per pipeline call |
 | `max_batch_wait_ms` | int | 500 | Maximum time to wait for client-side batch accumulation |
+| `max_inflight_requests` | int | 1024 | Dynamic batching only: prompts in flight at once; more wait |
 
 `ModelConfig`/`HardwareConfig`/`BatchingConfig`/`GuardrailsConfig`/`DynamicWorkerConfig` are `dragon.ai.inference` dataclasses — see the [Dragon AI inference API reference](https://dragonhpc.github.io/dragon/doc/_build/html/ref/ai/inference/index.html) for the full field list on each.
 
@@ -215,3 +216,27 @@ This is significantly more efficient than processing requests individually, espe
     - Increase `max_batch_size` for higher throughput with more memory
     - Reduce `max_batch_wait_ms` for lower latency
     - Use `ModelConfig(tp_size=...)` greater than 1 for large models that don't fit on a single GPU
+
+### Dynamic Batching
+
+With `batching=BatchingConfig(enabled=True, batch_type="dynamic")`, Dragon's pipeline batches the
+requests itself:
+
+- **RHAPSODY sends each prompt as one request** through Dragon's own `DragonQueueLLMProxy`.
+- **Each reply goes back to the call that asked,** so `task["response"]` keeps the order of the task's prompts.
+- **`task["usage"]` holds the token counts:** `prompt_tokens`, `output_tokens` and `cached_prompt_tokens`, summed over the task's prompts, plus `partial` when a prompt ended without counts.
+- **At most `max_inflight_requests` prompts (default 1024) are in flight at once;** more wait.
+- **No answer within the backend's response timeout fails the prompt,** and its request is cancelled on the worker.
+
+Dynamic batching is also what other clients of the same pipeline need: an agent's model client sends one chat request per model call. `input_queue()` returns the pipeline's input queue for them, and raises `RuntimeError` with pre-batch batching, because the pipeline would not answer such requests.
+
+```python
+llm = await DragonVllmInferenceBackend(
+    name="vllm",
+    model=ModelConfig(model_name="Qwen/Qwen3-8B", hf_token="...", tp_size=1),
+    batching=BatchingConfig(enabled=True, batch_type="dynamic"),
+)
+queue = llm.input_queue()  # for an agent backend's agents
+```
+
+In dynamic mode RHAPSODY forms no batches of its own, so the backend emits no batch telemetry events (`BatchStarted`, `BatchDone`, `BatchFailed`).
