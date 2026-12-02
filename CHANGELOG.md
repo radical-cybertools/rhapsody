@@ -4,7 +4,6 @@
 
 ### Added
 
-<<<<<<< HEAD
 - **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
   - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
   - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
@@ -24,12 +23,10 @@
   types of `dragon.ai.agent.batch` (`AgentSpec`, `RuntimeOptions`, `TurnResult`) and
   `MCPServerConfig`, as `rhapsody.backends.ai.config` does for `dragon.ai.inference`; they are
   `None` without a Dragon that has the agent package.
-=======
 - **`DragonExecutionBackend.add_dependent(backend)`.** Registers a backend that uses this
   backend's Batch, for example through a cloned handle. `shutdown()` shuts the dependents down,
   newest first, before it closes the Batch, whatever order the `Session` holds the backends in;
   a dependent that fails to shut down is logged and does not stop the shutdown.
->>>>>>> fix/dragon-monitor-shutdown
 - **`DragonNativeExecutionBackend`** (backend name `dragon_native`) — a second
   Dragon backend beside `DragonExecutionBackend`, on Dragon's `Process`,
   `ProcessGroup`, `Policy` and `Queue`, without `dragon.workflows.batch`. It takes
@@ -154,7 +151,6 @@
 
 ### Fixed
 
-<<<<<<< HEAD
 - **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` ends every task it still tracks.**
   It used to clear its task registry after closing the Batch, so a task still running, or one
   whose result arrived while the Batch was closing, never reached a final state and the caller's
@@ -171,7 +167,6 @@
   destroyed only if it was created with `managed_lifecycle=True`, and terminated only if it fails
   to join, with a warning.
 
-=======
 - **The telemetry checkpoint file can be followed during a run.** The docs said the JSONL file
   is line-buffered and can be read with `tail -f`; since it moved to a 128 KB buffer it stayed
   empty until the buffer filled or the session closed, unless `checkpoint_interval` was set. The
@@ -185,7 +180,6 @@
   GPU's value instead of the busiest one. Both now use only the node-level sample, whose
   `gpu_percent` is the busiest GPU; the per-GPU events are unchanged. A custom adapter that sends
   only per-GPU samples no longer appears in `summary()["resources"]` or in the node metrics.
->>>>>>> 85d9eace7ddfd35266a45d200a5037345c08cb46
 - **Telemetry under Dragon no longer keeps a core busy.** The Dragon telemetry adapter runs its
   resource samplers as a Dragon `ProcessGroup`, and Dragon 0.15's group client watches the group's
   exception queue in a thread that spins a whole core for as long as the group runs: every process
