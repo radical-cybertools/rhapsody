@@ -14,8 +14,10 @@ import contextlib
 import ctypes
 import heapq
 import inspect
+import io
 import itertools
 import os
+import pickle
 import queue
 import sys
 import tempfile
@@ -254,11 +256,14 @@ def run_task(token, fn, args, kwargs, out_path, err_path, inline):
 def worker_main(wid, inbox, results):
     """A pool worker: report ready, then run tasks from ``inbox`` until it receives ``None``.
 
-    Each inbox item is a pickled ``(uid, body)``, where ``body`` is a pickled
-    ``(token, fn, args, kwargs, out_path, err_path, inline)``: a body that cannot be unpickled here
-    (say, its function's module is missing on this node) still fails only its own task. Each result
-    is a pickled ``(DONE, wid, uid, ok, value, traceback, stdout, stderr, seconds)``, where
-    ``seconds`` is how long the task ran here, without the time its messages took.
+    Each inbox item is a pickled ``(uid, fn_data, rest)``: ``fn_data`` pickles the task's function,
+    and ``rest`` its ``(token, args, kwargs, out_path, err_path, inline)``, continuing that pickle,
+    so one unpickler loads the two as from one pickle. The client keeps a function's pickle while
+    the function stays the same, so many tasks can carry the same ``fn_data``. A call that cannot
+    be unpickled here (say, its function's module is missing on this node) still fails only its
+    own task. Each result is a pickled
+    ``(DONE, wid, uid, ok, value, traceback, stdout, stderr, seconds)``, where ``seconds`` is how
+    long the task ran here, without the time its messages took.
     """
     import socket
 
@@ -267,15 +272,19 @@ def worker_main(wid, inbox, results):
         raw = inbox.get()
         if raw is None:
             return
-        uid, body = cloudpickle.loads(raw)
+        uid, fn_data, rest = cloudpickle.loads(raw)
         del raw
+        loader = pickle.Unpickler(io.BytesIO(fn_data + rest))  # noqa: S301 - the client's message
+        del fn_data, rest
+        fn = None
         try:
-            token, fn, args, kwargs, out_path, err_path, inline = cloudpickle.loads(body)
+            fn = loader.load()
+            token, args, kwargs, out_path, err_path, inline = loader.load()
         except BaseException as exc:  # noqa: BLE001 - the error goes back to the client
-            del body
+            del loader, fn  # waiting for the next task, the worker keeps nothing of this one
             send(results, (DONE, wid, uid, False, exc, traceback.format_exc(), "", "", 0.0), 4)
             continue
-        del body
+        del loader  # its memo holds everything it loaded
         start = time.monotonic()
         ok, value, tb, out, err = run_task(token, fn, args, kwargs, out_path, err_path, inline)
         send(results, (DONE, wid, uid, ok, value, tb, out, err, time.monotonic() - start), 4)
@@ -329,7 +338,7 @@ def relay_main(
     forwarded_at = [0.0]  # when the relay last forwarded a batch
     hold_until = [0.0]  # until when it waits for the tasks the client just sent
     stale_after = 10 * idle_interval
-    notes = queue.SimpleQueue()  # reports that found no room on ``results``, for the next batch
+    notes: queue.SimpleQueue[bytes] = queue.SimpleQueue()  # reports with no room on ``results``
 
     def report(wid, uid, kind, error, payload):
         msg = (UNSENT, wid, uid, kind, f"{type(error).__name__}: {error}", payload)
@@ -387,7 +396,7 @@ def relay_main(
         def __init__(self):
             self.cv = threading.Condition()
             self.ops = {}  # wid -> its operations not yet made
-            self.waiting = deque()  # wids with operations, served by no thread
+            self.waiting: deque[int] = deque()  # wids with operations, served by no thread
             self.later = []  # heap of (when, seq, wid): workers whose next put waits for room
             self.seq = itertools.count()
             self.served = set()  # wids a thread is serving
@@ -480,7 +489,7 @@ def relay_main(
                 if raw is None:
                     return
                 sent = False
-                by_node = {}  # this batch's operations for each node, in order
+                by_node: dict[str | None, list[tuple]] = {}  # this batch's operations, by node
                 handed = set()  # wids whose operations in this batch go to their node's threads
                 for op in cloudpickle.loads(raw):
                     if op[0] == "ack":
@@ -625,13 +634,15 @@ def _redirect_for_good(out_path, err_path):
 def run_function_process(results, uid, fn, args, kwargs, out_path, err_path):
     """Run a function task in its own Dragon process and send its return value to ``results``.
 
-    Output is appended to ``out_path``/``err_path`` when they are set. A raised exception is sent,
-    then re-raised, so Dragon prints its traceback to stderr and the process exits with 1. The
-    result is flushed, so it is on the queue before the process exits.
+    Output is appended to ``out_path``/``err_path`` when they are set, and flushed before the result
+    goes: the client reports the task when the result comes, and may read the output then. A raised
+    exception is sent, then re-raised, so Dragon prints its traceback to stderr and the process
+    exits with 1. The result is flushed, so it is on the queue before the process exits.
     """
     if out_path:
         _redirect_for_good(out_path, err_path)
     ok, value, tb = outcome(fn, args, kwargs)
+    flush_all()
     send(results, (RESULT, uid, ok, value, tb), 3, flush=True)
     if not ok:
         raise value
