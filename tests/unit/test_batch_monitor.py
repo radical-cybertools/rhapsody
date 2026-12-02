@@ -62,7 +62,7 @@ class FakeBatchTask:
 
 
 class Recorder:
-    """deliver / deliver_cancelled callbacks recording what they got and on which thread."""
+    """Deliver / deliver_cancelled callbacks recording what they got and on which thread."""
 
     def __init__(self):
         self.completions = []
