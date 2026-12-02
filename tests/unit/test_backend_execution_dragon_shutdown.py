@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rhapsody.backends.execution import _batch_monitor as monitor_module
 from rhapsody.backends.execution import dragon as dragon_module
 from rhapsody.backends.execution.dragon import DragonExecutionBackend
 
@@ -125,15 +126,15 @@ def batch():
 @pytest.fixture
 def backend(batch):
     """Backend on ``batch``; makes sure no monitor thread outlives the test."""
-    with patch.object(dragon_module, "TaskCancelledError", FakeTaskCancelledError):
+    with patch.object(monitor_module, "TaskCancelledError", FakeTaskCancelledError):
         backend = make_backend(batch)
         yield backend
         # Stop a monitor thread the code under test failed to stop, so it cannot leak.
-        backend._shutdown_event.set()
-        backend._monitored_batches.clear()
-        backend._pending_tuids.clear()
-        if backend._batch_monitor_thread is not None:
-            backend._batch_monitor_thread.join(timeout=5.0)
+        backend._monitor._shutdown_event.set()
+        backend._monitor._monitored_batches.clear()
+        backend._monitor._pending_tuids.clear()
+        if backend._monitor._thread is not None:
+            backend._monitor._thread.join(timeout=5.0)
 
 
 def track(backend, uid, batch_task):
@@ -145,7 +146,7 @@ def track(backend, uid, batch_task):
         "batch_task": batch_task,
         "is_native_function": True,
     }
-    backend._monitored_batches[batch_task.uid] = (batch_task, uid)
+    backend._monitor.register(batch_task, uid, read_logs=True)
     return task_desc
 
 
@@ -189,7 +190,7 @@ async def test_shutdown_delivers_a_task_that_finishes_during_the_grace_period(ba
 async def test_shutdown_stops_the_monitor_thread(backend):
     track(backend, "task.never", FakeDoneBatchTask("tuid-never"))
     await start_monitor(backend)
-    thread = backend._batch_monitor_thread
+    thread = backend._monitor._thread
 
     await asyncio.wait_for(backend.shutdown(), 30)
     await asyncio.to_thread(thread.join, 2.0)

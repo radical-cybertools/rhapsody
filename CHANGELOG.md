@@ -77,6 +77,7 @@
 
 ### Changed
 
+- The Dragon monitor loop moved to `_batch_monitor.BatchMonitor`; no behaviour change.
 - **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
   running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
   and results and never reaches a backend. Before, a repeat of a running task was also sent to
