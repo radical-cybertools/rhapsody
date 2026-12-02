@@ -218,8 +218,8 @@ def _factory_for(config: ModelClientConfig) -> Callable[[Any, int], Any]:
 def _install(config: ModelClientConfig) -> None:
     """Make this process's agent runtime use ``config``'s client, or refuse loudly.
 
-    Dragon reads the factory only when it creates the runtime, and would ignore a later one
-    without a message. So a runtime that already runs with another factory is refused.
+    Dragon reads the factory only when it creates the runtime, and would ignore a later one without
+    a message. So a runtime that already runs with another factory is refused.
     """
     runtime_cls = _dragon().AgentRuntime
     factory = _factory_for(config)

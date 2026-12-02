@@ -43,6 +43,9 @@ async def test_finished_tasks_are_freed_once_the_caller_drops_them(backend, tmp_
     refs = [weakref.ref(task) for task in tasks]
 
     del tasks
+    # On Python 3.11 the loop keeps the callback that resumed this coroutine until it next
+    # yields, and that callback holds gather()'s result, i.e. the tasks. Yield once first.
+    await asyncio.sleep(0)
     gc.collect()  # a task and its future refer to each other
 
     assert sum(ref() is not None for ref in refs) == 0

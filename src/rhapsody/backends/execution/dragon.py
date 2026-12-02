@@ -2,7 +2,6 @@ import asyncio
 import logging
 import os
 import shutil
-import threading
 import time
 from typing import TYPE_CHECKING
 from typing import Any
@@ -13,6 +12,7 @@ from typing import Union
 from ..base import BaseBackend
 from ..constants import BackendMainStates
 from ..constants import StateMapper
+from ._batch_monitor import BatchMonitor
 
 DRAGON_BATCH_INIT_ERROR = None
 
@@ -22,7 +22,6 @@ try:
     from dragon.native.machine import System
     from dragon.native.process import ProcessTemplate
     from dragon.workflows.batch import Batch
-    from dragon.workflows.batch import TaskCancelledError
 
 except ImportError as e:  # pragma: no cover - environment without Dragon
     dragon = None
@@ -30,7 +29,6 @@ except ImportError as e:  # pragma: no cover - environment without Dragon
     System = None
     ProcessTemplate = None
     Batch = None
-    TaskCancelledError = None
     TaskNotReadyError = None
     DRAGON_BATCH_INIT_ERROR = e
 
@@ -309,23 +307,17 @@ class DragonExecutionBackend(BaseBackend):
         self._task_states = TaskStateMapper()
         self._initialized = False
         self._cancelled_tasks: set[str] = set()
-        self._monitored_batches = {}
-        # Tuids polled before registration landed; retried each sweep. tuid -> first-seen time.
-        self._pending_tuids: dict[str, float] = {}
-        # Dragon tuids confirmed cancelled, so _monitor_loop discards them instead of retrying.
-        self._cancelled_tuids: set[str] = set()
-        self._batch_monitor_thread = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         # Job warnings: no PMI, once per kind of job (see _job_options); no timeout, once.
         self._warned_job_pmi: set[tuple[bool, bool]] = set()
         self._warned_job_timeout = False
 
-        self._shutdown_event = threading.Event()
-        # Set by shutdown() once the grace period is over: the monitor thread then exits even
-        # if tasks are still tracked (shutdown reports those CANCELED).
-        self._monitor_stop = threading.Event()
         # Backends that use this backend's Batch; shutdown() stops them first (add_dependent).
         self._dependents: list[BaseBackend] = []
+
+        self._monitor = BatchMonitor(
+            self.batch, self.logger, pending_timeout=self.PENDING_TUID_TIMEOUT
+        )
 
         self.logger.info(
             f"DragonExecutionBackend: {self.batch.num_workers} workers, "
@@ -382,102 +374,6 @@ class DragonExecutionBackend(BaseBackend):
                 self._initialized = False
                 raise
         return self
-
-    def _monitor_loop(self) -> None:
-        """Single thread to monitor all active tasks via event-driven Batch.poll().
-
-        Blocks on poll() at the OS queue level — zero CPU when idle. Drains all simultaneously
-        available completions before waking the asyncio event loop, preserving O(sweeps) cross-
-        thread wakeups instead of O(tasks).
-        """
-        self.logger.debug("Starting Dragon batch monitor loop (event-driven)")
-
-        # Runs until shutdown, and after it while tracked tasks may still finish; shutdown()
-        # sets _monitor_stop when its grace period ends, so the loop cannot outlive the backend.
-        while not self._monitor_stop.is_set() and (
-            not self._shutdown_event.is_set() or self._monitored_batches or self._pending_tuids
-        ):
-            try:
-                tuid = self.batch.poll(timeout=0.05)
-
-                tuids = []
-                if tuid is not None:
-                    tuids.append(tuid)
-                    # Drain all already-queued completions in one pass
-                    while True:
-                        nxt = self.batch.poll(timeout=0)
-                        if nxt is None:
-                            break
-                        tuids.append(nxt)
-
-                # Retry tuids not yet registered when last seen.
-                if self._pending_tuids:
-                    tuids = list(self._pending_tuids.keys()) + tuids
-
-                if not tuids:
-                    continue
-
-                completed = []
-                cancelled = []
-                # Deliver what this sweep resolved even if a later tuid raises below.
-                try:
-                    for t in tuids:
-                        entry = self._monitored_batches.pop(t, None)
-                        if entry is None:
-                            if t in self._cancelled_tuids:
-                                self._cancelled_tuids.discard(t)
-                                self._pending_tuids.pop(t, None)
-                                continue
-                            # Not registered yet; keep retrying instead of assuming cancellation.
-                            first_seen = self._pending_tuids.setdefault(t, time.monotonic())
-                            if time.monotonic() - first_seen > self.PENDING_TUID_TIMEOUT:
-                                self.logger.warning(f"Dragon tuid {t} never registered; dropping")
-                                self._pending_tuids.pop(t, None)
-                            continue
-                        self._pending_tuids.pop(t, None)
-                        batch_task, uid = entry
-
-                        try:
-                            # Block until the result is fully committed to the DDict.
-                            # poll() and the DDict write are not atomic; block=True here
-                            # ensures get_stdout(block=False) is safe afterward.
-                            result = batch_task.get(block=True)
-                            raised, tb = False, None
-                        except TaskCancelledError:
-                            # Dragon-side timeout / upstream cancel (not a user cancel_task call)
-                            cancelled.append(uid)
-                            continue
-                        except Exception as exc:
-                            result, raised, tb = exc, True, batch_task.traceback
-
-                        # Exit codes of process/job tasks pass through unchanged;
-                        # _deliver_batch maps them to exit_code and DONE/FAILED.
-                        task_reg = self._task_registry.get(uid)
-                        capture_stdio = (
-                            task_reg.get("description", {}).get("capture_stdio")
-                            if task_reg
-                            else False
-                        )
-                        if capture_stdio:
-                            stdout = batch_task.stdout_path or ""
-                            stderr = batch_task.stderr_path or ""
-                        else:
-                            try:
-                                stdout = batch_task.get_stdout(block=False) or ""
-                                stderr = batch_task.get_stderr(block=False) or ""
-                            except OSError:
-                                stdout, stderr = "", ""
-                        completed.append((uid, result, tb, raised, stdout, stderr))
-                finally:
-                    if completed:
-                        self._loop.call_soon_threadsafe(self._deliver_batch, completed)
-                    if cancelled:
-                        self._loop.call_soon_threadsafe(self._deliver_cancelled, cancelled)
-
-            except Exception as e:
-                self.logger.exception(f"Critical error in monitor loop: {e}")
-
-        self.logger.debug("Dragon batch monitor loop stopped")
 
     def _deliver_batch(self, completions: list) -> None:
         """Deliver a batch of completed tasks. Runs on the asyncio event loop (via
@@ -544,12 +440,7 @@ class DragonExecutionBackend(BaseBackend):
             self._loop = asyncio.get_running_loop()
 
         # Start monitor thread on first submission (lazy — avoids idle spin before tasks exist)
-        if self._batch_monitor_thread is None or not self._batch_monitor_thread.is_alive():
-            self._shutdown_event.clear()
-            self._batch_monitor_thread = threading.Thread(
-                target=self._monitor_loop, name="dragon_monitor_loop", daemon=True
-            )
-            self._batch_monitor_thread.start()
+        self._monitor.start(self._loop, self._deliver_batch, self._deliver_cancelled)
 
         # Build tasks
         batch_tasks_data = []
@@ -569,7 +460,7 @@ class DragonExecutionBackend(BaseBackend):
             return
 
         # Tasks are already in-flight and registered for result monitoring —
-        # build_task() registers each one into _monitored_batches immediately
+        # build_task() registers each one with the monitor immediately
         # after Dragon dispatch, not in a second pass here (a fast task can
         # otherwise complete and be polled before this loop even finishes).
         self.logger.info(f"Submitted {len(batch_tasks_data)} tasks (streaming, auto-dispatched)")
@@ -691,14 +582,15 @@ class DragonExecutionBackend(BaseBackend):
                 ProcessTemplate(target, **_build_process_template_kwargs({}))
             )
 
-        # Register and return. Write _task_registry before _monitored_batches (order matters).
+        # Register and return. Write _task_registry before registering with the monitor
+        # (order matters).
         self._task_registry[uid] = {
             "uid": uid,
             "description": task,
             "batch_task": batch_task,
             "is_native_function": is_native_function,
         }
-        self._monitored_batches[batch_task.uid] = (batch_task, uid)
+        self._monitor.register(batch_task, uid, read_logs=not task.get("capture_stdio"))
 
         self.logger.debug(
             f"Created {'function' if is_native_function else 'process/job'} task: {uid}"
@@ -798,11 +690,8 @@ class DragonExecutionBackend(BaseBackend):
                 # Task completed naturally between the executor call and here — not cancelled.
                 return False
             task_desc = registry_entry["description"]
-            # Eagerly pop from _monitored_batches so when the cancelled tuid arrives from
-            # poll(), the None entry is skipped without delivering a spurious result.
-            # Mark cancelled so _monitor_loop drops it instead of retrying it forever.
-            self._monitored_batches.pop(batch_task.uid, None)
-            self._cancelled_tuids.add(batch_task.uid)
+            # Drop it from the monitor so a later poll() of its tuid is discarded, not retried.
+            self._monitor.discard(uid)
             self._callback_func(task_desc, "CANCELED")
 
         return cancelled
@@ -857,28 +746,15 @@ class DragonExecutionBackend(BaseBackend):
                     "down; closing the Batch anyway"
                 )
 
-        # The monitor loop keeps running while tasks are tracked; deliveries reach this loop.
-        self._shutdown_event.set()
-        thread = self._batch_monitor_thread
-        deadline = time.monotonic() + self.SHUTDOWN_GRACE_S
-        while (
-            self._task_registry
-            and thread is not None
-            and thread.is_alive()
-            and time.monotonic() < deadline
-        ):
-            await asyncio.sleep(0.05)
+        # The monitor keeps delivering while tasks are tracked, then stops within its deadline.
+        await self._monitor.stop(
+            time.monotonic() + self.SHUTDOWN_GRACE_S,
+            busy=lambda: bool(self._task_registry),
+            join_timeout=self.MONITOR_STOP_TIMEOUT_S,
+        )
 
-        self._monitor_stop.set()
-        if thread is not None and thread.is_alive():
-            await asyncio.to_thread(thread.join, self.MONITOR_STOP_TIMEOUT_S)
-            if thread.is_alive():
-                self.logger.warning(
-                    f"Batch monitor thread did not stop within {self.MONITOR_STOP_TIMEOUT_S} s"
-                )
-        # Run any delivery the monitor handed to this loop before it stopped.
-        await asyncio.sleep(0)
-
+        # The registry, not the monitor's return value: it also holds a task the monitor took
+        # but could not deliver.
         unfinished = list(self._task_registry)
         if unfinished:
             self.logger.warning(
@@ -886,9 +762,6 @@ class DragonExecutionBackend(BaseBackend):
                 f"{self.SHUTDOWN_GRACE_S} s; reporting them CANCELED (first: {unfinished[:5]})"
             )
             self._deliver_cancelled(unfinished)
-        self._monitored_batches.clear()
-        self._pending_tuids.clear()
-        self._cancelled_tuids.clear()
 
         if self.batch:
             await asyncio.to_thread(self._close_batch)

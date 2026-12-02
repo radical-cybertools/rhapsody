@@ -461,8 +461,8 @@ class TestEdgeCases:
 class TestAITaskForAnAgent:
     """An AITask with ``agent_id`` is one turn of a running agent.
 
-    The agent's role and sampling are fixed when it starts, so the per-request model and
-    sampling fields must be unset; a turn is one message; it must name the agent backend.
+    The agent's role and sampling are fixed when it starts, so the per-request model and sampling
+    fields must be unset; a turn is one message; it must name the agent backend.
     """
 
     def test_valid_turn_keeps_agent_id(self):

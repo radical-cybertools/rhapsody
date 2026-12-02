@@ -788,15 +788,16 @@ def _run_monitor_one_cycle(
       resolved immediately instead of being retried through the pending-tuid buffer
     """
     mock_loop = MagicMock()
-    backend._loop = mock_loop
+    backend._monitor._loop = mock_loop
 
     if monitored_entry is not None:
-        backend._monitored_batches[poll_tuid] = monitored_entry
+        read_logs = not (task_registry_entry or {}).get("description", {}).get("capture_stdio")
+        backend._monitor._monitored_batches[poll_tuid] = (*monitored_entry, read_logs)
     if task_registry_entry is not None:
         uid = task_registry_entry["uid"]
         backend._task_registry[uid] = task_registry_entry
     if cancelled:
-        backend._cancelled_tuids.add(poll_tuid)
+        backend._monitor._cancelled_tuids.add(poll_tuid)
 
     calls = [0]
 
@@ -804,11 +805,11 @@ def _run_monitor_one_cycle(
         calls[0] += 1
         if calls[0] == 1:
             return poll_tuid
-        backend._shutdown_event.set()
+        backend._monitor._shutdown_event.set()
         return None
 
     backend.batch.poll.side_effect = poll_side_effect
-    backend._monitor_loop()
+    backend._monitor._monitor_loop()
     return mock_loop
 
 
@@ -856,8 +857,8 @@ def test_monitor_loop_skips_cancelled_tuid(backend_dragon):
     mock_loop = _run_monitor_one_cycle(backend_dragon, poll_tuid=tuid, cancelled=True)
 
     mock_loop.call_soon_threadsafe.assert_not_called()
-    assert tuid not in backend_dragon._cancelled_tuids
-    assert tuid not in backend_dragon._pending_tuids
+    assert tuid not in backend_dragon._monitor._cancelled_tuids
+    assert tuid not in backend_dragon._monitor._pending_tuids
 
 
 def test_monitor_loop_buffers_unregistered_tuid_until_it_lands(backend_dragon):
@@ -887,7 +888,7 @@ def test_monitor_loop_buffers_unregistered_tuid_until_it_lands(backend_dragon):
     }
 
     mock_loop = MagicMock()
-    backend_dragon._loop = mock_loop
+    backend_dragon._monitor._loop = mock_loop
 
     calls = [0]
 
@@ -903,19 +904,19 @@ def test_monitor_loop_buffers_unregistered_tuid_until_it_lands(backend_dragon):
             # Sweep 2 outer poll: the registration lands right here, before sweep 2's
             # processing loop runs — then request shutdown so the loop exits once this
             # sweep delivers the now-resolved completion.
-            backend_dragon._monitored_batches[tuid] = (mock_task, uid)
-            backend_dragon._shutdown_event.set()
+            backend_dragon._monitor._monitored_batches[tuid] = (mock_task, uid, True)
+            backend_dragon._monitor._shutdown_event.set()
             return None
         return None
 
     backend_dragon.batch.poll.side_effect = poll_side_effect
 
-    backend_dragon._monitor_loop()
+    backend_dragon._monitor._monitor_loop()
 
     mock_loop.call_soon_threadsafe.assert_called_once()
     _, completions = mock_loop.call_soon_threadsafe.call_args.args
     assert completions == [(uid, "late-result", None, False, "", "")]
-    assert tuid not in backend_dragon._pending_tuids
+    assert tuid not in backend_dragon._monitor._pending_tuids
 
 
 def test_monitor_loop_reads_paths_from_batch_task(backend_dragon):
@@ -993,7 +994,7 @@ async def test_cancel_task_calls_dragon_cancel(backend_dragon):
         "description": task_desc,
         "batch_task": mock_batch_task,
     }
-    backend_dragon._monitored_batches[mock_batch_task.uid] = (mock_batch_task, uid)
+    backend_dragon._monitor.register(mock_batch_task, uid, read_logs=True)
 
     result = await backend_dragon.cancel_task(uid)
 
@@ -1003,9 +1004,9 @@ async def test_cancel_task_calls_dragon_cancel(backend_dragon):
     backend_dragon._callback_func.assert_called_once_with(task_desc, "CANCELED")
     # Task must be eagerly removed so the monitor loop stops polling
     assert uid not in backend_dragon._task_registry
-    assert mock_batch_task.uid not in backend_dragon._monitored_batches
+    assert mock_batch_task.uid not in backend_dragon._monitor._monitored_batches
     # Recorded so _monitor_loop discards this tuid immediately if it later arrives via poll().
-    assert mock_batch_task.uid in backend_dragon._cancelled_tuids
+    assert mock_batch_task.uid in backend_dragon._monitor._cancelled_tuids
 
 
 @pytest.mark.asyncio
@@ -1078,14 +1079,14 @@ async def test_cancel_task_dragon_raises_falls_back_to_soft_cancel(backend_drago
         "description": task_desc,
         "batch_task": mock_batch_task,
     }
-    backend_dragon._monitored_batches[mock_batch_task.uid] = (mock_batch_task, uid)
+    backend_dragon._monitor.register(mock_batch_task, uid, read_logs=True)
 
     result = await backend_dragon.cancel_task(uid)
 
     assert result is True
     backend_dragon._callback_func.assert_called_once_with(task_desc, "CANCELED")
     assert uid not in backend_dragon._task_registry
-    assert mock_batch_task.uid not in backend_dragon._monitored_batches
+    assert mock_batch_task.uid not in backend_dragon._monitor._monitored_batches
 
 
 @pytest.mark.asyncio
