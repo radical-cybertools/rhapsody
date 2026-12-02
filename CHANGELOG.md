@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`short_task_workers`** for `DragonNativeExecutionBackend` — while most of a
+  node's recent pool tasks ran under 10 ms, at most this many of its workers run at
+  once (32 by default; `None` turns it off). Short tasks contend for a lock in each
+  node's Dragon memory pool, and running them all at once collapsed the rate. Workers
+  now report how long each task ran.
+
 
 ## [0.8.0] 2026-11-29
 
