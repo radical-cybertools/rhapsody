@@ -188,6 +188,19 @@ def test_a_turn_after_dragons_session_died_reports_an_error_instead_of_raising(f
     session.close()
 
 
+def test_only_turns_after_dragons_session_died_are_marked_session_ended(fake_dragon):
+    fake_dragon.agent_session = fake_agent_session(fail_on="boom")
+    session = started()
+
+    ok = session.send("fine")
+    failed = session.send("boom")
+    later = session.send("next")
+
+    assert ok.session_ended is False
+    assert failed.session_ended is True and later.session_ended is True
+    session.close()
+
+
 def test_closing_the_session_releases_dragons_runtime():
     session = started()
     session.close()
