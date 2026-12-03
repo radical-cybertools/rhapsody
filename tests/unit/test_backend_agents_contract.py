@@ -27,8 +27,8 @@ DRAGON_SIBLINGS = ("dragon", "_experimental")
 
 
 def run_without_dragon(code: str) -> subprocess.CompletedProcess:
-    """Run ``code`` in a fresh interpreter in which every ``dragon`` import fails, as it does
-    where Dragon is not installed (``sys.modules["dragon"] = None`` makes it raise ImportError).
+    """Run ``code`` in a fresh interpreter in which every ``dragon`` import fails, as it does where
+    Dragon is not installed (``sys.modules["dragon"] = None`` makes it raise ImportError).
 
     Blocking is needed because ``import rhapsody`` itself loads the Dragon execution backends
     when Dragon is installed, so "no dragon module was loaded" cannot be observed otherwise.
