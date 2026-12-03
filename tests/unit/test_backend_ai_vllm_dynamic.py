@@ -60,10 +60,10 @@ class FakeProxy:
 
 
 @contextlib.asynccontextmanager
-async def dynamic_backend(proxy=None, **kwargs):
-    """A dynamic-mode backend on a fake proxy, as initialize() leaves it."""
+async def dynamic_backend(proxy=None, batching=DYNAMIC, **kwargs):
+    """A per-request backend (dynamic by default) on a fake proxy, as initialize() leaves it."""
     backend = DragonVllmInferenceBackend(
-        model=model_config(), batching=DYNAMIC, use_service=False, **kwargs
+        model=model_config(), batching=batching, use_service=False, **kwargs
     )
     backend._proxy = proxy or FakeProxy()
     backend.inference_pipeline = FakePipeline()
@@ -120,6 +120,22 @@ def test_input_queue_is_the_pipelines_queue_in_dynamic_mode(monkeypatch):
 
 
 # --------------------------------------------------------------------------- tasks
+
+
+@pytest.mark.asyncio
+async def test_disabled_pre_batch_sends_each_prompt_as_one_request():
+    # With batching off Dragon reads one prompt per request, whatever batch_type says; the
+    # pre-batch path would send the whole prompt list as one message.
+    proxy = FakeProxy()
+    off = BatchingConfig(enabled=False, batch_type="pre-batch")
+    async with dynamic_backend(proxy, batching=off) as (backend, states):
+        task = {"uid": "t1", "prompt": ["a", "b"]}
+        await backend.submit_tasks([task])
+        await wait_terminal(states, 1, limit=2.0)
+
+        assert [messages[-1]["content"] for messages, _ in proxy.seen] == ["a", "b"]
+        assert final_states(states) == {"t1": "DONE"}
+        assert task["response"] == ["re: a", "re: b"]
 
 
 @pytest.mark.asyncio

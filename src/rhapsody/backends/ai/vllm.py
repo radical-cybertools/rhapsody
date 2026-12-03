@@ -330,8 +330,10 @@ class DragonVllmInferenceBackend(BaseBackend):
                 f"DragonVllmInferenceBackend supports batching.batch_type 'pre-batch' or "
                 f"'dynamic', got {self.batching.batch_type!r}"
             )
-        # Dynamic batching: one request per prompt through Dragon's proxy (see the class docs).
-        self._dynamic = self.batching.batch_type == "dynamic"
+        # One request per prompt through Dragon's proxy (see the class docs), unless RHAPSODY
+        # forms the batches itself. With batching off Dragon reads one prompt per request,
+        # whatever batch_type says.
+        self._dynamic = not (self.batching.enabled and self.batching.batch_type == "pre-batch")
         if max_inflight_requests < 1:
             raise ValueError(
                 f"max_inflight_requests must be at least 1, got {max_inflight_requests}"
