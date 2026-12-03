@@ -19,6 +19,10 @@
   the tutorial's first example failed in a fresh kernel and a Dask unit test failed when run alone
   or under `pytest -n`. `get_task_states_map()` now registers the default task states when they are
   missing, and keeps states already registered.
+- **`DragonVllmInferenceBackend` named anything but `"vllm"` can join a `Session`.** It
+  registered its task states under its own `name` but looked them up under `"vllm"`, so
+  `Session(backends=[...])` raised `ValueError: Backend 'vllm' not registered` unless another
+  backend named `"vllm"` had been created first.
 
 ## [0.8.0] 2026-11-29
 
