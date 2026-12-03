@@ -281,13 +281,29 @@ class DragonVllmInferenceBackend(BaseBackend):
     into plain data and the inference instrumentation
     (``rhapsody.telemetry.instrumentation.inference``) turns it into spans and metrics.
 
-    Dynamic batching (``BatchingConfig(batch_type="dynamic")``): Dragon batches requests itself,
-    so the backend sends every prompt as one request through Dragon's own
-    ``DragonQueueLLMProxy`` (at most ``max_inflight_requests`` at once; more wait), the way
-    agents' model clients send theirs. Each reply goes to the call that asked, so answers keep
-    their prompts' order; ``task["usage"]`` gets the token counts. RHAPSODY forms no batches in
-    this mode, so it emits no batch telemetry events. ``input_queue()`` gives the pipeline's queue
-    to other clients of the same pipeline, such as an agent backend's agents.
+    Modes: the backend runs in one of three modes, set by ``batching`` and ``model``:
+
+    - pre-batch (the default, ``BatchingConfig(enabled=True, batch_type="pre-batch")``): RHAPSODY
+      forms the batches, as described above.
+    - dynamic batching (``BatchingConfig(enabled=True, batch_type="dynamic")``): Dragon batches
+      the requests itself.
+    - async streaming (``ModelConfig(use_async_streaming=True)`` with
+      ``BatchingConfig(enabled=False)``): Dragon's ``AsyncLLM`` loop runs up to vLLM's
+      ``max_num_seqs`` requests at once. Recommended for agents and mixed traffic. It needs a
+      Dragon build that has this loop (the lux-integration branch). Only this mode cancels a
+      timed-out request on the worker.
+
+    In the two per-request modes (and whenever batching is off) the backend sends every prompt as
+    one request through Dragon's own ``DragonQueueLLMProxy`` (at most ``max_inflight_requests`` at
+    once; more wait), the way agents' model clients send theirs. Each reply goes to the call that
+    asked, so answers keep their prompts' order; ``task["usage"]`` gets the token counts. RHAPSODY
+    forms no batches in these modes, so it emits no batch telemetry events and ignores
+    ``max_batch_size`` and ``max_batch_wait_ms``. ``input_queue()`` gives the pipeline's queue to
+    other clients of the same pipeline, such as an agent backend's agents.
+
+    Raises:
+        ValueError: ``ModelConfig(use_async_streaming=True)`` with batching on or left unset, or
+            with guardrails on: Dragon runs neither with async streaming.
     """
 
     telemetry_domain = "inference"
@@ -330,8 +346,25 @@ class DragonVllmInferenceBackend(BaseBackend):
                 f"DragonVllmInferenceBackend supports batching.batch_type 'pre-batch' or "
                 f"'dynamic', got {self.batching.batch_type!r}"
             )
-        # Dynamic batching: one request per prompt through Dragon's proxy (see the class docs).
-        self._dynamic = self.batching.batch_type == "dynamic"
+        # One request per prompt through Dragon's proxy (see the class docs), unless RHAPSODY
+        # forms the batches itself. With batching off Dragon reads one prompt per request,
+        # whatever batch_type says.
+        self._dynamic = not (self.batching.enabled and self.batching.batch_type == "pre-batch")
+        if self.model.use_async_streaming:
+            # Dragon refuses both pairs only when the pipeline starts; refuse them here at once.
+            if batching is None or self.batching.enabled:
+                given = "left unset (pre-batch)" if batching is None else "on"
+                raise ValueError(
+                    "ModelConfig(use_async_streaming=True) needs batching=BatchingConfig("
+                    f"enabled=False), but batching is {given}: Dragon's async streaming and its "
+                    "batching are mutually exclusive"
+                )
+            if self.guardrails.enabled:
+                raise ValueError(
+                    "ModelConfig(use_async_streaming=True) cannot run with guardrails: Dragon's "
+                    "async streaming and its guardrails are mutually exclusive; pass "
+                    "GuardrailsConfig(enabled=False)"
+                )
         if max_inflight_requests < 1:
             raise ValueError(
                 f"max_inflight_requests must be at least 1, got {max_inflight_requests}"
@@ -411,19 +444,22 @@ class DragonVllmInferenceBackend(BaseBackend):
         """The pipeline's input queue, for clients that send their own requests to it.
 
         An agent backend hands it to its agents, whose ``DragonQueueLLMProxy`` clients send one
-        chat request per model call. Only Dragon's dynamic batching answers such requests; with
-        pre-batch batching they would get no reply.
+        chat request per model call. Async streaming and dynamic batching answer such requests;
+        with pre-batch batching they would get no reply.
 
         Returns:
             The Dragon queue the pipeline reads.
 
         Raises:
-            RuntimeError: Unless ``batching.batch_type`` is ``"dynamic"``.
+            RuntimeError: In pre-batch mode (``BatchingConfig(enabled=True,
+                batch_type="pre-batch")``).
         """
         if not self._dynamic:
             raise RuntimeError(
-                "input_queue() needs BatchingConfig(batch_type='dynamic'): with pre-batch batching "
-                "the pipeline does not answer a client's single requests"
+                "input_queue() needs a per-request mode: async streaming "
+                "(ModelConfig(use_async_streaming=True) with BatchingConfig(enabled=False)) or "
+                "BatchingConfig(batch_type='dynamic'); with pre-batch batching the pipeline does "
+                "not answer a client's single requests"
             )
         return self._get_input_queue()
 
@@ -490,9 +526,20 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         mode = "service" if self.use_service else "engine"
         logger.info(f"Initializing VLLM {mode} on {self.hostname}...")
-        logger.info(
-            f"Batching: max_size={self.max_batch_size}, max_wait={self.max_batch_wait_ms}ms"
-        )
+        if self._dynamic:
+            if self.model.use_async_streaming:
+                kind = "async streaming"
+            else:
+                kind = "dynamic batching" if self.batching.enabled else "batching off"
+            logger.info(
+                f"Mode: {kind}, one request per prompt, at most "
+                f"{self.max_inflight_requests} in flight"
+            )
+        else:
+            logger.info(
+                f"Mode: pre-batch, max_size={self.max_batch_size}, "
+                f"max_wait={self.max_batch_wait_ms}ms"
+            )
 
         config = self._build_inference_config()
 
@@ -513,7 +560,7 @@ class DragonVllmInferenceBackend(BaseBackend):
         logger.info("VLLM pipeline initialized!")
 
         if self._dynamic:
-            # Dragon batches; each prompt goes as one request through Dragon's own proxy.
+            # Each prompt goes as one request through Dragon's own proxy.
             self._proxy = _make_dynamic_proxy(input_queue, self.max_inflight_requests)
         else:
             # Start batch processor
@@ -1008,8 +1055,9 @@ class DragonVllmInferenceBackend(BaseBackend):
     async def _ask(self, prompt: str) -> Any:
         """One prompt as one request; its reply (a ``ChatResult``) or the exception it raised.
 
-        A prompt without a reply within ``_BATCH_RESPONSE_TIMEOUT_S`` raises ``TimeoutError``;
-        the proxy then cancels its request on the worker.
+        A prompt without a reply within ``_BATCH_RESPONSE_TIMEOUT_S`` raises ``TimeoutError``. In
+        async streaming the proxy then cancels its request on the worker; in the other modes the
+        worker sends no acceptance the proxy could cancel by, so the request runs to its end.
         """
         return await asyncio.wait_for(
             self._proxy.chat(self._messages(prompt), return_usage=True), _BATCH_RESPONSE_TIMEOUT_S
