@@ -212,8 +212,10 @@ class PipelineProcess:
         self.report: dict | None = None
 
     def stop(self) -> dict | None:
-        """Stop the process and destroy the input queue; return its report, or None if it gave
-        none. Calling it again returns the same report."""
+        """Stop the process and destroy the input queue; return its report, or None if it gave none.
+
+        Calling it again returns the same report.
+        """
         if self._stopped:
             return self.report
         self._stopped = True
@@ -247,8 +249,8 @@ class Pipeline:
 
 class FakeInference:
     """Stands in for Dragon's ``Inference`` in ``rhapsody.backends.ai.vllm``: the fake pipeline in
-    streaming mode on the backend's input queue, so the backend's own proxy and an agent
-    backend's agents share one streaming pipeline without vLLM."""
+    streaming mode on the backend's input queue, so the backend's own proxy and an agent backend's
+    agents share one streaming pipeline without vLLM."""
 
     def __init__(self, config, input_queue) -> None:
         if not config.model.use_async_streaming or config.batching.enabled:
@@ -276,8 +278,8 @@ def _fakes_importable_by_dragon_processes():
 
 @pytest.fixture(params=[fake.DYNAMIC, fake.STREAMING])
 def pipeline(request):
-    """A running fake pipeline in each per-request mode; on teardown, it must have run in that
-    mode and rejected no request or control message."""
+    """A running fake pipeline in each per-request mode; on teardown, it must have run in that mode
+    and rejected no request or control message."""
     fake_pipeline = Pipeline(request.param)
     yield fake_pipeline
     report = fake_pipeline.stop()
@@ -492,8 +494,11 @@ async def test_close_ends_every_turn_and_leaves_nothing(pipeline, order):
 async def test_turn_timeout_cancels_its_streaming_request(pipeline):
     """A model call that outlives ``turn_timeout``: Dragon's agent runtime cancels it, the proxy
     puts a cancel on the control queue named in the accepted announcement, and the pipeline
-    withholds the reply. The turn ends FAILED with the timeout, and the agent's next turn gets its
-    own answer, not the withheld one."""
+    withholds the reply.
+
+    The turn ends FAILED with the timeout, and the agent's next turn gets its own answer, not the
+    withheld one.
+    """
 
     async def body():
         async with running(pipeline) as env:
@@ -657,9 +662,12 @@ async def test_generator_exception_fails_turn_and_queue_agent_dead(pipeline):
 
 async def test_agents_and_ai_tasks_share_a_streaming_backend(monkeypatch):
     """4 agents x 3 turns and 6 plain ``AITask``s of 4 prompts each, all submitted at once to one
-    initialised ``DragonVllmInferenceBackend`` in async-streaming mode: the agents' proxies and
-    the backend's own proxy share its pipeline. Every task ends, the pipeline handled exactly the
-    calls submitted and rejected none, and the usage adds up exactly."""
+    initialised ``DragonVllmInferenceBackend`` in async-streaming mode: the agents' proxies and the
+    backend's own proxy share its pipeline.
+
+    Every task ends, the pipeline handled exactly the calls submitted and rejected none, and the
+    usage adds up exactly.
+    """
     monkeypatch.setattr(vllm_mod, "Inference", FakeInference)
     agent_ids = [f"i9-{i}" for i in range(4)]
     turns_per_agent, ai_tasks, prompts_per_task = 3, 6, 4

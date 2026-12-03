@@ -397,8 +397,8 @@ def test_fake_pipeline_refuses_an_unknown_mode_or_streaming_without_a_control_qu
 
 
 def test_serve_streaming_reads_cancels_from_the_control_queue_while_it_serves():
-    """serve() in a thread, as the Dragon process runs it: a cancel put on the control queue while
-    a slow reply waits withholds that reply and shows up in the report."""
+    """Serve() in a thread, as the Dragon process runs it: a cancel put on the control queue while a
+    slow reply waits withholds that reply and shows up in the report."""
     inbox, done, control = queue.Queue(), ListQueue(), ControlQueue()
     server = threading.Thread(target=fake.serve, args=(inbox, done, fake.STREAMING, control))
     server.start()
