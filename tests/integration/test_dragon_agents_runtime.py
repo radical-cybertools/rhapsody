@@ -151,45 +151,9 @@ def check_turn_answer(task, number: int) -> None:
     assert task["usage"] == expected_usage(messages)
 
 
-def _cgroup(pid) -> str | None:
-    try:
-        with open(f"/proc/{pid}/cgroup") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
-def our_processes() -> dict[int, str]:
-    """Live (not zombie) processes of this user in this process's cgroup: pid -> command line."""
-    uid, mine = str(os.getuid()), _cgroup("self")
-    found = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/status") as f:
-                fields = dict(line.split(":", 1) for line in f if ":" in line)
-            if fields["Uid"].split()[0] != uid or fields["State"].strip().startswith("Z"):
-                continue
-            if mine is not None and _cgroup(entry) != mine:
-                continue
-            with open(f"/proc/{entry}/cmdline", "rb") as f:
-                found[int(entry)] = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
-        except (OSError, KeyError, IndexError):
-            continue
-    return found
-
-
-def our_shm() -> set[str]:
-    """Names of this user's entries in /dev/shm."""
-    names = set()
-    for name in os.listdir("/dev/shm"):
-        try:
-            if os.stat(os.path.join("/dev/shm", name)).st_uid == os.getuid():
-                names.add(name)
-        except OSError:
-            continue
-    return names
+# In the fakes module, so a Dragon process on another node can run them (test_dragon_agents_scale).
+our_processes = fake.our_processes
+our_shm = fake.our_shm
 
 
 async def leftovers(procs_before: dict, shm_before: set) -> tuple[dict, set]:
@@ -263,13 +227,16 @@ def pipeline():
 
 
 @contextlib.asynccontextmanager
-async def running(pipeline, *, separate: bool = False, model_client=None):
+async def running(
+    pipeline, *, separate: bool = False, model_client=None, num_nodes: int = 1, **agent_kwargs
+):
     """``hpc`` (+ ``hpc-agents`` if ``separate``) and ``agents`` on it, in one Session.
 
-    On exit every backend is shut down, the agent backend first; a test may have shut them down
-    already (shutdown is idempotent).
+    ``hpc``'s Batch spans ``num_nodes`` nodes; ``agent_kwargs`` go to ``DragonAgentBackend``. On
+    exit every backend is shut down, the agent backend first; a test may have shut them down already
+    (shutdown is idempotent).
     """
-    batch_kwargs = {"num_nodes": 1, "workers_per_node": WORKERS_PER_NODE}
+    batch_kwargs = {"num_nodes": num_nodes, "workers_per_node": WORKERS_PER_NODE}
     backends = []
     try:
         hpc = await DragonExecutionBackend(batch_kwargs=dict(batch_kwargs), name="hpc")
@@ -283,6 +250,7 @@ async def running(pipeline, *, separate: bool = False, model_client=None):
             execution_backend=owner,
             inference_backend=pipeline.llm if model_client is None else None,
             model_client=model_client,
+            **agent_kwargs,
         )
         backends.append(agents)
         yield SimpleNamespace(
