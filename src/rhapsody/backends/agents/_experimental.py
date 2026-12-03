@@ -87,10 +87,15 @@ class TurnUsage:
 
 @dataclass(frozen=True)
 class TurnRecord:
-    """What one ``send(message)`` to :func:`client_agent_session` returns."""
+    """What one ``send(message)`` to :func:`client_agent_session` returns.
+
+    ``session_ended`` is True when Dragon's own agent session has ended, on the turn where it
+    ended and on every later one: the result then carries the error, and no later turn can run.
+    """
 
     result: Any  # Dragon's TurnResult
     usage: TurnUsage | None
+    session_ended: bool = False
 
 
 # --------------------------------------------------------------------------- usage
@@ -242,7 +247,8 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
     An error while starting (a factory that cannot be loaded, another client already installed)
     raises at priming, so the caller sees the agent fail to start. After priming it never
     raises: a turn that cannot run yields a record whose result carries the error, and the
-    session stays alive until it is closed.
+    session stays alive until it is closed. Once Dragon's own session has ended, every record has
+    ``session_ended=True``.
     """
     dragon = _dragon()
     recorder = UsageRecorder.get()
@@ -251,6 +257,7 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
         inner = dragon.agent_session(spec)
         inner.send(None)  # acquires the process's runtime, with the installed client
     turn = 0
+    ended = False
     try:
         message = yield None
         while True:
@@ -258,6 +265,7 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
             try:
                 result = inner.send(message)
             except Exception as exc:  # Dragon's session ended: report it on every later turn
+                ended = True
                 result = dragon.TurnResult(
                     spec.agent_id,
                     turn,
@@ -268,7 +276,7 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
                 )
             usage = recorder.end_turn(spec.agent_id)
             turn += 1
-            message = yield TurnRecord(result, usage)
+            message = yield TurnRecord(result, usage, ended)
     finally:
         inner.close()
 

@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 import time
+from collections import deque
 from typing import Any
 from typing import Callable
 from typing import Optional
@@ -22,14 +23,24 @@ class BatchMonitor:
 
     ``register``, ``discard``, ``start`` and ``stop`` run on the event-loop thread. The monitor
     thread only polls the handle, resolves the tasks and pops its own dicts; ``deliver`` and
-    ``deliver_cancelled`` always run on the event loop, through ``call_soon_threadsafe``. Every
-    shared access is a single dict or set operation, so no lock is needed.
+    ``deliver_cancelled`` always run on the event loop, through ``call_soon_threadsafe``, and never
+    after :meth:`stop` has returned. Every shared access is a single dict, set or deque operation,
+    so no lock is needed.
+
+    A result is handed over as ``get()`` returned it, never interpreted; an exception ``get()``
+    raises, ``StopIteration`` included, is delivered with ``raised=True``, except Dragon's
+    ``TaskCancelledError``, which goes to ``deliver_cancelled``. :meth:`register` and
+    :meth:`discard` cost O(1).
 
     Args:
         batch: The Batch handle whose ``poll()`` it drains; nothing else is called on it.
         logger: The owner's logger; log records keep its name.
         thread_name: Name of the monitor thread.
-        pending_timeout: Max seconds a polled tuid may stay unregistered before it is dropped.
+        pending_timeout: Max seconds a polled tuid may stay unregistered before it is dropped,
+            and a discarded tuid is remembered.
+        report_cancel_errors: False (the default) hands ``deliver_cancelled`` the uids; True
+            hands it ``(uid, exception)`` pairs, the exception being the ``TaskCancelledError``
+            that ``get()`` raised.
     """
 
     def __init__(
@@ -39,11 +50,13 @@ class BatchMonitor:
         *,
         thread_name: str = "dragon_monitor_loop",
         pending_timeout: float = 30.0,
+        report_cancel_errors: bool = False,
     ) -> None:
         self._batch = batch
         self._logger = logger
         self._thread_name = thread_name
         self._pending_timeout = pending_timeout
+        self._report_cancel_errors = report_cancel_errors
 
         # Dragon tuid -> (batch_task, uid, read_logs) for tasks dispatched and not yet completed.
         self._monitored_batches: dict = {}
@@ -51,6 +64,9 @@ class BatchMonitor:
         self._pending_tuids: dict[str, float] = {}
         # Dragon tuids confirmed cancelled, so _monitor_loop discards them instead of retrying.
         self._cancelled_tuids: set = set()
+        # (time discarded, tuid), oldest first: a discarded tuid that is never polled is forgotten
+        # after pending_timeout, so the set stays bounded.
+        self._cancelled_at: deque = deque()
         # uid -> Dragon tuid, so discard() can find a task by the owner's uid.
         self._tuid_of: dict[str, Any] = {}
         self._thread: Optional[threading.Thread] = None
@@ -64,6 +80,8 @@ class BatchMonitor:
         # still tracked (stop() returns those).
         self._monitor_stop = threading.Event()
         self._stopped = False
+        # Set when stop() returns; a delivery the thread hands over later is dropped.
+        self._delivery_closed = False
 
     def register(self, batch_task: Any, uid: str, read_logs: bool) -> None:
         """Start tracking a dispatched task.
@@ -79,7 +97,11 @@ class BatchMonitor:
         self._monitored_batches[batch_task.uid] = (batch_task, uid, read_logs)
 
     def discard(self, uid: str) -> None:
-        """Stop tracking a task the owner cancelled; a later poll() of it is dropped.
+        """Stop tracking a task; a later poll() of it is dropped without a warning.
+
+        Safe at any time. A completion the monitor has already taken may still be delivered, so
+        the owner must ignore a uid it no longer tracks. The discarded tuid is remembered until it
+        is polled or for ``pending_timeout`` seconds, whichever comes first.
 
         Args:
             uid: The owner's task uid. Unknown, or already taken by the monitor: no-op.
@@ -87,8 +109,10 @@ class BatchMonitor:
         tuid = self._tuid_of.pop(uid, None)
         if tuid is None:
             return
-        self._monitored_batches.pop(tuid, None)
+        if self._monitored_batches.pop(tuid, None) is None:
+            return  # the monitor thread took it first
         self._cancelled_tuids.add(tuid)
+        self._cancelled_at.append((time.monotonic(), tuid))
 
     def start(
         self,
@@ -102,8 +126,9 @@ class BatchMonitor:
             loop: The event loop the deliveries run on.
             deliver: Called with the sweep's ``(uid, result, traceback, raised, stdout,
                 stderr)`` tuples, once per sweep.
-            deliver_cancelled: Called with the uids whose ``get()`` raised
-                ``TaskCancelledError``, once per sweep.
+            deliver_cancelled: Called with the uids (or ``(uid, exception)`` pairs, see
+                ``report_cancel_errors``) whose ``get()`` raised ``TaskCancelledError``, once per
+                sweep.
 
         Raises:
             RuntimeError: If :meth:`stop` has run.
@@ -129,6 +154,9 @@ class BatchMonitor:
         join_timeout: float = 5.0,
     ) -> list[str]:
         """Let tracked tasks finish until ``deadline``, then stop the thread.
+
+        No delivery runs after it returns, even one a thread that failed to stop hands over
+        later. It reports nothing as cancelled itself: it returns the unfinished uids.
 
         Args:
             deadline: ``time.monotonic()`` value at which the grace wait ends.
@@ -159,13 +187,38 @@ class BatchMonitor:
                 self._logger.warning(f"Batch monitor thread did not stop within {join_timeout} s")
         # Run any delivery the monitor handed to this loop before it stopped.
         await asyncio.sleep(0)
+        self._delivery_closed = True
 
         unfinished = [uid for _, uid, _ in self._monitored_batches.values()]
         self._monitored_batches.clear()
         self._pending_tuids.clear()
         self._cancelled_tuids.clear()
+        self._cancelled_at.clear()
         self._tuid_of.clear()
         return unfinished
+
+    def _run_deliver(self, completed: list) -> None:
+        """Hand a sweep's completions to ``deliver``, on the loop, unless stop() has returned."""
+        if self._delivery_closed:
+            self._logger.debug(f"Dropped {len(completed)} completion(s) after the monitor stopped")
+            return
+        self._deliver(completed)
+
+    def _run_deliver_cancelled(self, cancelled: list) -> None:
+        """Hand a sweep's cancellations to ``deliver_cancelled``, unless stop() has returned."""
+        if self._delivery_closed:
+            self._logger.debug(
+                f"Dropped {len(cancelled)} cancellation(s) after the monitor stopped"
+            )
+            return
+        self._deliver_cancelled(cancelled)
+
+    def _forget_expired_discards(self) -> None:
+        """Forget discarded tuids older than ``pending_timeout``; O(expired)."""
+        horizon = time.monotonic() - self._pending_timeout
+        while self._cancelled_at and self._cancelled_at[0][0] < horizon:
+            _, tuid = self._cancelled_at.popleft()
+            self._cancelled_tuids.discard(tuid)
 
     def _monitor_loop(self) -> None:
         """Single thread to monitor all active tasks via event-driven Batch.poll().
@@ -182,6 +235,8 @@ class BatchMonitor:
             not self._shutdown_event.is_set() or self._monitored_batches or self._pending_tuids
         ):
             try:
+                if self._cancelled_at:
+                    self._forget_expired_discards()
                 tuid = self._batch.poll(timeout=0.05)
 
                 tuids = []
@@ -228,9 +283,9 @@ class BatchMonitor:
                             # ensures get_stdout(block=False) is safe afterward.
                             result = batch_task.get(block=True)
                             raised, tb = False, None
-                        except TaskCancelledError:
+                        except TaskCancelledError as exc:
                             # Dragon-side timeout / upstream cancel (not a user cancel_task call)
-                            cancelled.append(uid)
+                            cancelled.append((uid, exc) if self._report_cancel_errors else uid)
                             continue
                         except Exception as exc:
                             result, raised, tb = exc, True, batch_task.traceback
@@ -249,9 +304,9 @@ class BatchMonitor:
                         completed.append((uid, result, tb, raised, stdout, stderr))
                 finally:
                     if completed:
-                        self._loop.call_soon_threadsafe(self._deliver, completed)
+                        self._loop.call_soon_threadsafe(self._run_deliver, completed)
                     if cancelled:
-                        self._loop.call_soon_threadsafe(self._deliver_cancelled, cancelled)
+                        self._loop.call_soon_threadsafe(self._run_deliver_cancelled, cancelled)
 
             except Exception as e:
                 self._logger.exception(f"Critical error in monitor loop: {e}")

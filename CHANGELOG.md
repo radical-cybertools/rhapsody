@@ -4,6 +4,21 @@
 
 ### Added
 
+- **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
+  `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
+  (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a
+  cloned handle registered with `add_dependent`, and takes their turns as `AITask`s with
+  `agent_id`. `start_agents(specs)` returns `{agent_id: exception}` for the agents that did not
+  start; `stop_agents(agent_ids=None, timeout=None)` ends every turn the agents hold by its
+  deadline; `inference_queues()` gives the map for `AgentSpec.inference_queues`. One turn per
+  agent is in Dragon at a time, later ones wait in order; `cancel_task` returns False, since
+  Dragon cancels whole sessions only. See `docs/execution/dragon-agents.md`.
+  - `BatchMonitor` (internal): `report_cancel_errors=True` hands `deliver_cancelled` the
+    `TaskCancelledError` with each uid; no delivery runs after `stop()` returns; `discard()`
+    remembers a discarded task only while the monitor still tracked it, and for at most
+    `pending_timeout`. `DragonExecutionBackend` behaves as before.
+  - `TurnRecord.session_ended` (experimental client): True once Dragon's own agent session has
+    ended, so the agent backend marks the agent DEAD.
 - **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
   - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
   - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
