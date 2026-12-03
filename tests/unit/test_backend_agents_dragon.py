@@ -621,7 +621,7 @@ async def test_default_client_requires_an_inference_backend_with_an_input_queue(
         execution_backend=owner, inference_backend=FakeInferenceBackend(False)
     )
 
-    with pytest.raises(BackendError, match=r"batch_type='dynamic'"):
+    with pytest.raises(BackendError, match=r"use_async_streaming=True.*batch_type='dynamic'"):
         await backend
 
     assert owner._dependents == []

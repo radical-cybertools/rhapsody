@@ -347,7 +347,11 @@ class FakeInferenceBackend:
 
     def input_queue(self) -> Any:
         if not self.accepts_single_requests:
-            raise RuntimeError("input_queue() needs BatchingConfig(batch_type='dynamic')")
+            raise RuntimeError(
+                "input_queue() needs a per-request mode: async streaming "
+                "(ModelConfig(use_async_streaming=True) with BatchingConfig(enabled=False)) or "
+                "BatchingConfig(batch_type='dynamic')"
+            )
         return self.queue
 
 

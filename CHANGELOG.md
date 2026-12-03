@@ -22,9 +22,18 @@
 - **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
   - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
   - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
-  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises `RuntimeError` unless batching is dynamic.
+  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises `RuntimeError` in pre-batch mode.
   - At shutdown, tasks still in flight are reported CANCELED.
   - Pre-batch mode is unchanged. Dynamic mode emits no batch telemetry events.
+- **`DragonVllmInferenceBackend` supports Dragon's async streaming**, recommended for agents and
+  for agents next to plain `AITask`s. With `ModelConfig(use_async_streaming=True)` and
+  `BatchingConfig(enabled=False)`, the backend sends each prompt as one request, as in dynamic
+  mode, and Dragon's `AsyncLLM` loop runs up to vLLM's `max_num_seqs` requests at once.
+  `input_queue()` works in this mode. Only this mode cancels a timed-out request on the worker.
+  It needs Dragon's lux-integration build: the PyPI `dragonhpc==0.15.0` lacks the concurrent
+  loop. The constructor raises `ValueError` for async streaming with batching on or left unset,
+  and for async streaming with guardrails on; Dragon refused both only when the pipeline
+  started. See the inference modes in `docs/ai/index.md`.
 
 - **`AITask(agent_id=...)`: one turn of an agent** (experimental). With `agent_id` set, an
   `AITask` is one message to an agent that an agent backend has started; `response` is the
@@ -193,6 +202,14 @@
   Orbit task execution is unchanged.
 
 ### Fixed
+
+- **BEHAVIOUR CHANGE: `DragonVllmInferenceBackend` with `BatchingConfig(enabled=False,
+  batch_type="pre-batch")` sends one request per prompt.** It used to take the pre-batch path,
+  which sends a task's whole prompt list as one message; with batching off Dragon reads that list
+  as a single prompt. It now takes the per-request path of dynamic mode. Users of this
+  configuration lose the batch telemetry events (`BatchStarted`, `BatchDone`, `BatchFailed`), and
+  `max_batch_size` and `max_batch_wait_ms` are ignored; `max_inflight_requests` bounds the
+  prompts in flight instead.
 
 - **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` ends every task it still tracks.**
   It used to clear its task registry after closing the Batch, so a task still running, or one
