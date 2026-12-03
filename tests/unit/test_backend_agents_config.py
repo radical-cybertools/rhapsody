@@ -1,40 +1,190 @@
-"""rhapsody.backends.agents.config: the one import boundary to Dragon's agent types."""
+"""rhapsody.backends.agents.config: RHAPSODY's own agent types (AgentSpec, TurnResult, MCPServer).
 
-import importlib
-import sys
+They are plain dataclasses that no engine owns (D1). ``AgentSpec`` checks what every engine relies
+on when it is built; an engine checks the rest when it starts the agent (D5).
+"""
+
+import dataclasses
 
 import pytest
 
-NAMES = ("AgentSpec", "RuntimeOptions", "TurnResult", "MCPServerConfig")
+from rhapsody.backends.agents import config
+from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents.config import MCPServer
+from rhapsody.backends.agents.config import TurnResult
+
+# A turn with one tool call, in the shape Dragon's agent loop records it
+# (dragon/ai/agent/reasoning/tool_dispatcher.py): the assistant's call has no content, the tool's
+# result carries the tool's name, and the final answer comes last.
+TOOL_CALL_TURN = [
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "call00001",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"run": 12}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "call00001", "name": "lookup", "content": '{"ok": true}'},
+    {"role": "assistant", "content": "Run 12 converged."},
+]
 
 
-def reload_config():
-    import rhapsody.backends.agents.config as config
-
-    return importlib.reload(config)
+# --------------------------------------------------------------------------- exports
 
 
-def test_names_are_none_without_the_dragon_agent_package(monkeypatch):
-    # A None entry in sys.modules makes the import raise ImportError, as a missing package does.
-    monkeypatch.setitem(sys.modules, "dragon.ai.agent.batch", None)
-
-    config = reload_config()
-
-    assert all(getattr(config, name) is None for name in NAMES)
+def test_config_exports_only_rhapsody_types():
+    assert sorted(config.__all__) == ["AgentSpec", "MCPServer", "TurnResult"]
+    for name in config.__all__:
+        assert getattr(config, name).__module__ == "rhapsody.backends.agents.config", name
 
 
-def test_names_are_dragons_own_types_when_installed():
-    batch = pytest.importorskip("dragon.ai.agent.batch")
-    agent_config = pytest.importorskip("dragon.ai.agent.config")
-
-    config = reload_config()
-
-    assert config.AgentSpec is batch.AgentSpec
-    assert config.RuntimeOptions is batch.RuntimeOptions
-    assert config.TurnResult is batch.TurnResult
-    assert config.MCPServerConfig is agent_config.MCPServerConfig
+# --------------------------------------------------------------------------- AgentSpec
 
 
-def test_all_lists_the_re_exported_names():
-    config = reload_config()
-    assert sorted(config.__all__) == sorted(NAMES)
+def test_agent_spec_defaults():
+    spec = AgentSpec(agent_id="analyst-0")
+
+    assert (spec.role, spec.tools, spec.mcp_servers) == ("", None, [])
+    assert (spec.max_tool_call_iterations, spec.turn_timeout) == (20, 600.0)
+    assert (spec.initial_messages, spec.options) == ([], None)
+
+
+def test_agent_spec_turn_timeout_none_means_no_limit():
+    assert AgentSpec(agent_id="a0", turn_timeout=None).turn_timeout is None
+
+
+@pytest.mark.parametrize("agent_id", ["", "   ", None, 7])
+def test_agent_spec_rejects_an_agent_id_that_is_not_a_non_empty_string(agent_id):
+    with pytest.raises(ValueError, match="agent_id"):
+        AgentSpec(agent_id=agent_id)
+
+
+def test_agent_spec_has_no_engine_only_fields():
+    names = {f.name for f in dataclasses.fields(AgentSpec)}
+
+    assert names == {
+        "agent_id",
+        "role",
+        "tools",
+        "mcp_servers",
+        "max_tool_call_iterations",
+        "turn_timeout",
+        "initial_messages",
+        "options",
+    }
+
+
+def test_agent_spec_refuses_a_system_message_in_the_history():
+    with pytest.raises(ValueError, match=r"AgentSpec\.role"):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": "system", "content": "be brief"}])
+
+
+@pytest.mark.parametrize("role", ["bot", None, ""])
+def test_agent_spec_refuses_an_unknown_message_role(role):
+    with pytest.raises(ValueError, match="role"):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": role, "content": "hi"}])
+
+
+@pytest.mark.parametrize("message", ["hello", ("user", "hello"), None])
+def test_agent_spec_refuses_a_message_that_is_not_a_dict(message):
+    with pytest.raises(ValueError, match="dict"):
+        AgentSpec(agent_id="a0", initial_messages=[message])
+
+
+def test_agent_spec_refuses_a_history_that_is_not_a_list():
+    with pytest.raises(ValueError, match="list"):
+        AgentSpec(agent_id="a0", initial_messages="hello")
+
+
+@pytest.mark.parametrize("role", ["user", "tool"])
+def test_agent_spec_refuses_a_user_or_tool_message_without_string_content(role):
+    with pytest.raises(ValueError, match="content"):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": role, "content": None}])
+
+
+def test_agent_spec_refuses_an_assistant_message_with_neither_content_nor_tool_calls():
+    with pytest.raises(ValueError, match="tool_calls"):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": "assistant", "content": None}])
+
+
+def test_agent_spec_names_the_bad_message_index():
+    history = [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]
+
+    with pytest.raises(ValueError, match=r"initial_messages\[1\]"):
+        AgentSpec(agent_id="a0", initial_messages=history)
+
+
+def test_new_messages_of_a_turn_start_a_new_agent_unchanged():
+    """A saved conversation (the user's messages plus each turn's ``new_messages``) is a valid
+    starting history: the round trip a resumed agent takes."""
+    turn = TurnResult(
+        agent_id="a0",
+        turn=0,
+        answer="Run 12 converged.",
+        error=None,
+        new_messages=TOOL_CALL_TURN,
+    )
+    history = [{"role": "user", "content": "Did run 12 converge?"}, *turn.new_messages]
+
+    spec = AgentSpec(agent_id="a0", initial_messages=history)
+
+    assert spec.initial_messages == history
+
+
+# --------------------------------------------------------------------------- TurnResult
+
+
+def test_turn_result_ok_without_error():
+    result = TurnResult(agent_id="a0", turn=0, answer="yes", error=None)
+
+    assert result.ok
+    assert (result.new_messages, result.elapsed, result.usage, result.session_ended) == (
+        [],
+        0.0,
+        None,
+        False,
+    )
+
+
+def test_turn_result_not_ok_with_error():
+    assert not TurnResult(agent_id="a0", turn=0, answer=None, error="model error").ok
+
+
+def test_turn_result_has_no_status_field():
+    """D3: a turn's status is its task's final state; ``ok`` is derived from ``error``."""
+    names = {f.name for f in dataclasses.fields(TurnResult)}
+
+    assert names == {
+        "agent_id",
+        "turn",
+        "answer",
+        "error",
+        "new_messages",
+        "elapsed",
+        "usage",
+        "session_ended",
+    }
+
+
+# --------------------------------------------------------------------------- MCPServer
+
+
+def test_mcp_server_defaults_match_dragons_mcp_server_config():
+    server = MCPServer(url="http://localhost:8000/mcp", alias="sim")
+
+    assert (server.token, server.max_retries, server.retry_delay, server.timeout) == (
+        None,
+        3,
+        0.5,
+        5.0,
+    )
+
+
+@pytest.mark.parametrize("alias", ["", "  "])
+def test_mcp_server_refuses_an_empty_alias(alias):
+    with pytest.raises(ValueError, match="alias"):
+        MCPServer(url="http://localhost:8000/mcp", alias=alias)

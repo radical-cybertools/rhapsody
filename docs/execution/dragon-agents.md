@@ -7,22 +7,21 @@ with that backend's functions and MPI jobs. A turn is an `AITask` with `agent_id
 `prompt` is the one message sent to the agent, its `response` is the agent's answer, and the agent
 keeps its conversation for its next turn.
 
+It is the first engine of the [agent contract](agent-backends.md): it takes RHAPSODY's
+`AgentSpec` and returns RHAPSODY's `TurnResult`, and builds Dragon's own types when an agent
+starts.
+
 ```python
 from rhapsody.api import AITask, Session
 from rhapsody.backends import DragonAgentBackend, DragonExecutionBackend, DragonVllmInferenceBackend
-from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents import AgentSpec
 from rhapsody.backends.ai.config import BatchingConfig
 
 hpc = await DragonExecutionBackend()
 llm = await DragonVllmInferenceBackend(model=..., batching=BatchingConfig(batch_type="dynamic"))
 agents = await DragonAgentBackend(execution_backend=hpc, inference_backend=llm)
 
-failed = await agents.start_agents(
-    [
-        AgentSpec(agent_id=f"analyst-{i}", inference_queues=agents.inference_queues(), role="...")
-        for i in range(8)
-    ]
-)
+failed = await agents.start_agents([AgentSpec(agent_id=f"analyst-{i}", role="...") for i in range(8)])
 assert not failed, failed  # {agent_id: exception} for each agent that did not start
 
 async with Session(backends=[hpc, llm, agents]) as session:
@@ -61,11 +60,56 @@ script with the Dragon launcher: `dragon my_workflow.py`.
 - Each session runs with its output sent to `os.devnull` and, by default, as an `io_bound`
   generator: a running turn holds an I/O slot of its node, not a core.
 
+## Agent specs and Dragon's options
+
+`start_agents` takes RHAPSODY's `AgentSpec` (`rhapsody.backends.agents`). Settings only Dragon
+has go in `AgentSpec.options`, as a `DragonAgentOptions`; `None` means its defaults.
+
+```python
+from rhapsody.backends.agents import AgentSpec, MCPServer
+from rhapsody.backends.agents.dragon import DragonAgentOptions, MemoryConfig, RuntimeOptions
+
+spec = AgentSpec(
+    agent_id="analyst-0",
+    role="You are a careful analyst.",
+    tools="mytools:registry",  # Dragon's "package.module:attribute" of a ToolRegistry
+    mcp_servers=[MCPServer(url="http://sim-host:8000/mcp", alias="sim")],
+    turn_timeout=300.0,  # None: no limit
+    options=DragonAgentOptions(
+        runtime=RuntimeOptions(max_concurrent_llm_requests=64),
+        max_history_messages=40,
+    ),
+)
+```
+
+| `DragonAgentOptions` field | Default | Dragon's `AgentSpec` field |
+|---|---|---|
+| `inference_queues` | `None`: the backend's `inference_queues()` | `inference_queues` |
+| `pipeline` | `"default"` | `pipeline` |
+| `memory` | `None` | `memory` (a Dragon `MemoryConfig`) |
+| `runtime` | `None`: Dragon's default `RuntimeOptions()` | `runtime` |
+| `max_history_messages` | `None`: keep all | `max_history_messages` |
+| `tool_context` | `None` | `tool_context` |
+
+The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
+Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
+`rhapsody.backends.agents.dragon` (`None` without Dragon's agent package). Only Dragon's spec, built
+in the client, goes to the Batch workers.
+
+`start_agents` reports an agent as not started, without starting its session, when:
+
+- its `options` is not a `DragonAgentOptions` (`TypeError`);
+- it has `initial_messages` (`NotImplementedError`): Dragon's `AgentSpec` takes no starting
+  history yet (upstream request U11), and the contract's D5 says a backend refuses what it cannot
+  honour;
+- Dragon's `AgentSpec` refuses a value (`ValueError`), for example `max_history_messages=0`.
+
 ## Hosts and inference queues
 
 Dragon picks an agent's inference queue by the hostname of the node its session runs on, and
-Batch may place a session on any of its nodes. So every `AgentSpec` needs a queue for every host
-of the Batch: pass `inference_queues=agents.inference_queues()`.
+Batch may place a session on any of its nodes. So every agent needs a queue for every host of the
+Batch. By default an agent gets the backend's `inference_queues()`; to give it another map, set
+`DragonAgentOptions(inference_queues=...)`.
 
 - With the default model client, every host gets the inference backend's `input_queue()`. The
   inference backend must accept single requests through `input_queue()` (today:
@@ -90,8 +134,11 @@ compete for the same pools.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
   False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
   by `AgentSpec.turn_timeout`.
-- **Results.** `response` is the answer, `return_value` Dragon's `TurnResult`, and `usage` a dict
-  with `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`.
+- **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
+  `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
+  `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
+  that failed before it reached Dragon (refused, or queued when its agent stopped or died) has
+  no `return_value`. `TurnResult.turn` counts from 0 at each start of the agent.
 - **Uids.** A uid names one turn. The backend refuses a turn whose uid is still queued or running
   in it; a `Session` attaches such a repeat to the first turn instead of sending it. A `Session`
   remembers the last `retained_tasks` ended tasks (100,000 by default), each with its

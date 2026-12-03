@@ -1,0 +1,144 @@
+# Agent Backends: the Contract (experimental)
+
+An agent backend starts long-lived agents and runs their turns. A turn is an `AITask` with
+`agent_id` set, submitted through a `Session` like any other task. RHAPSODY owns the contract and
+its types. Each engine implements it by subclassing `AgentBackend`. Dragon's batch agents
+([Dragon Agent Backend](dragon-agents.md)) are the first engine; a Flowgentic or LangGraph engine
+can be the next.
+
+This page is for whoever builds the next engine, whether a person or an agent. The decisions
+D1–D7 are also in the docstring of `rhapsody.backends.agents.contract`.
+
+```
+  application ── AITask(prompt, agent_id, backend="agents") ──► Session
+                                                                   │ submit_tasks, callbacks
+                                                                   ▼
+  rhapsody.backends.agents (no engine imports)        ┌────────────────────────────┐
+    config.py    AgentSpec, TurnResult, MCPServer ──► │ AgentBackend  contract.py  │
+    contract.py  AgentBackend, AgentState,            │ start_agents, stop_agents, │
+                 USAGE_KEYS, decisions D1-D7          │ agent_state, agents        │
+                                                      └──────┬──────────────┬──────┘
+                                                   subclass  │              │  subclass
+                              ┌──────────────────────────────▼─┐          ┌─▼──────────────────────────┐
+                              │ DragonAgentBackend  (dragon.py)│          │ FlowgenticAgentBackend     │
+                              │ AgentSpec -> Dragon's AgentSpec│          │ in Flowgentic's package;   │
+                              │ Dragon's result -> TurnResult  │          │ RHAPSODY never imports it  │
+                              └───────────────┬────────────────┘          └─────────────┬──────────────┘
+                                              ▼                                         ▼
+                                    dragon.ai.agent.batch                    LoopRunner / LangGraph
+```
+
+## The types
+
+```python
+from rhapsody.backends.agents import AgentSpec, MCPServer, TurnResult
+```
+
+| Type | Fields |
+|---|---|
+| `AgentSpec` | `agent_id`, `role` (the system prompt), `tools`, `mcp_servers`, `max_tool_call_iterations` (20), `turn_timeout` (600 s; `None` is no limit), `initial_messages` (a starting history), `options` (engine-only settings) |
+| `TurnResult` | `agent_id`, `turn`, `answer`, `error`, `new_messages`, `elapsed`, `usage`, `session_ended`; the property `ok` |
+| `MCPServer` | `url`, `alias`, `token`, `max_retries`, `retry_delay`, `timeout` |
+
+`AgentSpec` checks, when it is built, what every engine relies on:
+
+- `agent_id` is a non-empty string;
+- every message of `initial_messages` is a dict whose `role` is `user`, `assistant` or `tool`. A
+  system message is refused: the system prompt is `role`. An assistant message may have
+  `content: None` with `tool_calls`, and a tool message may carry `name`. So a turn's
+  `new_messages`, after the user's message, can be fed back in as they are.
+
+## The decisions
+
+**D1 Types.** RHAPSODY owns `AgentSpec`, `TurnResult` and `MCPServer`. A backend maps them to its
+engine and never exposes the engine's types. Settings only one engine has go in a typed options
+object of that backend, passed as `AgentSpec.options` (for Dragon, `DragonAgentOptions`).
+
+**D2 Turns.**
+
+- One turn per agent is in flight; later turns of the agent wait in submit order. Agents run in
+  parallel with each other.
+- Every turn ends DONE or FAILED; a FAILED turn has `task["exception"]`.
+- `task["response"]` is the answer. `task["usage"]` is a dict with the keys `USAGE_KEYS`:
+  `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls`, `partial`.
+- `task["return_value"]` is a RHAPSODY `TurnResult` only for a turn the engine ran. It is `None`
+  for a turn refused, or failed before or outside the engine.
+
+**D3 Status.** A turn's status is its task's final state. `TurnResult` has no status field;
+`ok` is `error is None`. Reserved for the long-tools work: a third outcome, "suspended, a tool
+call pending", as Flowgentic's `Suspended` and `Interrupted`.
+
+**D4 IDs.** The owner of the agents (AUTONMI, or a Flowgentic campaign) names them. RHAPSODY uses
+each ID as given and never rewrites it.
+
+- `start_agents` takes `AgentSpec` objects only (`TypeError` otherwise) and raises `ValueError`
+  for one ID twice in the call. In both cases no agent starts.
+- An ID whose agent is live is refused, and reported for that agent.
+- `stop_agents` with an ID that names no agent raises `ValueError`.
+- `TurnResult.turn` counts turns since this start of the agent; a restarted or resumed agent
+  begins again at 0. Key turns by the task's `uid`.
+
+**D5 Fields a backend cannot honour.** For any field, a backend refuses a non-default value it
+cannot honour: `start_agents` reports that agent as not started, with a `NotImplementedError`
+that says why. It never ignores the value silently.
+
+- The Dragon backend refuses `initial_messages` until Dragon's `AgentSpec` takes a starting
+  history (upstream request U11).
+- A Flowgentic backend may refuse, for example, per-agent `mcp_servers`.
+- `tools` is a reference that the engine interprets.
+
+**D6 Cancel.** A backend may refuse to cancel one turn: `cancel_task` returns False, logs why,
+and the turn goes on. `stop_agents` is the guaranteed way to end an agent.
+
+**D7 Dependencies.** A new engine's backend lives in its own package and subclasses
+`AgentBackend`. RHAPSODY never imports it.
+
+## Building a backend
+
+Subclass `AgentBackend` and implement:
+
+| Method | Must |
+|---|---|
+| `start_agents(specs)` | Call `self._check_specs(specs)` first (D4: types and duplicate IDs). Map each spec to the engine; refuse what it cannot honour (D5). Return `{agent_id: exception}` for the agents that did not start. |
+| `stop_agents(agent_ids=None, timeout=None)` | Fail the queued turns with "agent stopped", let running ones finish until `timeout`, and leave every turn ended when it returns. Raise `ValueError` for an unknown ID. |
+| `agent_state(agent_id)`, `agents` | Report `AgentState`: `STARTING`, `ALIVE`, `STOPPING`, `STOPPED`, `DEAD`. |
+| `submit_tasks(tasks)` | Accept turns (`AITask` with `agent_id`), one in flight per agent; report each through `self._callback_func(task, state)`. |
+| `cancel_task(uid)`, `shutdown()`, `state()` | As for every RHAPSODY backend; see D6 for cancel. |
+
+`AgentBackend` already registers the default task states and provides `task_state_cb`,
+`get_task_states_map` and a no-op `build_task`.
+
+**The conformance suite.** `tests/unit/agent_backend_conformance.py` holds one test suite that
+every engine passes. Subclass `AgentBackendConformance` and give it an `engine` fixture: the
+running backend (named `"agents"`) plus a few handles (hold a turn, the most turns in flight, the
+answer, a spec the engine cannot honour). It runs today against the Dragon backend on a fake Batch
+and against `EchoAgentBackend` (`tests/unit/echo_agent_backend.py`), a test-only engine of about
+150 lines with no Dragon: start from it.
+
+## How a Flowgentic backend would plug in
+
+There are two ways to combine Flowgentic and RHAPSODY; this contract serves both.
+
+- **Flowgentic as the owner above RHAPSODY** (Matteo's mode 3). Flowgentic keeps the agent's
+  identity, state and policy, and sends each turn to RHAPSODY as `AITask(agent_id)`, on whichever
+  engine is configured. It saves `TurnResult.new_messages` and restarts or resumes an agent with
+  `AgentSpec.initial_messages`, once per start, not every turn.
+- **Flowgentic as a second agent backend.** A `FlowgenticAgentBackend(AgentBackend)` in
+  Flowgentic's package runs each turn with Flowgentic's loop (`LoopRunner` or LangGraph). It maps
+  `AgentSpec` to its own agent definition, `options` to a `FlowgenticAgentOptions` of its own, and
+  its result to `TurnResult`. Applications keep the same `AITask(agent_id)` whatever the engine.
+  Build it when there is a user for it.
+
+## Where we differ from Matteo's proposal: no salting
+
+Matteo's proposal (PR #178) has RHAPSODY salt each agent ID per session. We agree that the owner
+names agents, but RHAPSODY does not rewrite IDs:
+
+- Flowgentic needs IDs that stay the same across processes and allocations: a salted ID would
+  differ from the one the owner stored.
+- Logs, traces and telemetry would carry IDs that match nothing the owner knows.
+- RHAPSODY already refuses a duplicate of a live agent on a backend, so a collision fails loudly
+  instead of mixing two agents.
+
+The owner (AUTONMI, or the Flowgentic campaign) guarantees unique IDs. If two sessions ever share
+one engine runtime, a prefix is the fix, and the original ID is what RHAPSODY reports back.

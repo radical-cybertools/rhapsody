@@ -126,7 +126,8 @@ markers = [
     "slow: marks tests as slow-running",
     "performance: marks tests as performance benchmarks",
     "result_contract: marks tests that verify the task callback contract — required fields, types, and state transitions — across all backends",
-    "redis: marks tests that require a real redis-server binary on PATH"
+    "redis: marks tests that require a real redis-server binary on PATH",
+    "dragon: marks tests that run under the Dragon launcher (they skip without it)"
 ]
 
 [tool.ruff]

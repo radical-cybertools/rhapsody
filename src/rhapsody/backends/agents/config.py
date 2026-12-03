@@ -1,27 +1,157 @@
-"""Re-export of the ``dragon.ai.agent.batch`` types used by RHAPSODY's agent backend.
+"""RHAPSODY's agent types: what an agent is and what one turn returns, for every engine.
 
-Single import boundary: RHAPSODY code and its users take these types from here, never from
-``dragon.ai.agent.batch`` directly, as ``rhapsody.backends.ai.config`` does for
-``dragon.ai.inference``. Without a Dragon that has the agent package (Dragon's
-``lux-integration`` line), every name is ``None``.
+These dataclasses belong to RHAPSODY, not to an engine (decision D1 in
+:mod:`rhapsody.backends.agents.contract`). An agent backend maps them to its engine's own types;
+engine-only settings go in ``AgentSpec.options``, as a typed options object of that backend (for
+example ``DragonAgentOptions``). They import nothing from any engine.
 
-- ``AgentSpec``: one agent (id, role, tools, MCP servers, inference queues by hostname, ...).
-- ``RuntimeOptions``: limits of the agent runtime shared by the agents of one process.
-- ``TurnResult``: the outcome of one turn (answer, error, messages added, elapsed seconds).
-- ``MCPServerConfig``: an MCP server whose tools an agent can call.
+- :class:`AgentSpec`: one agent (id, role, tools, MCP servers, limits, starting history).
+- :class:`TurnResult`: the outcome of one turn (answer, error, messages added, usage).
+- :class:`MCPServer`: an MCP server whose tools an agent can call.
 """
 
 from __future__ import annotations
 
-try:
-    from dragon.ai.agent.batch import AgentSpec
-    from dragon.ai.agent.batch import RuntimeOptions
-    from dragon.ai.agent.batch import TurnResult
-    from dragon.ai.agent.config import MCPServerConfig
-except ImportError:
-    AgentSpec = None
-    RuntimeOptions = None
-    TurnResult = None
-    MCPServerConfig = None
+from dataclasses import dataclass
+from dataclasses import field
+from typing import Any
 
-__all__ = ["AgentSpec", "MCPServerConfig", "RuntimeOptions", "TurnResult"]
+__all__ = ["AgentSpec", "MCPServer", "TurnResult"]
+
+# Roles a starting history may hold. The system prompt is ``AgentSpec.role``, never a message.
+_HISTORY_ROLES = ("user", "assistant", "tool")
+
+
+@dataclass(frozen=True)
+class MCPServer:
+    """An MCP server whose tools an agent can call.
+
+    The fields are those of Dragon's ``MCPServerConfig``. An engine that cannot honour one of
+    them refuses the agent at start (D5).
+
+    Args:
+        url: The server's HTTP or HTTPS endpoint.
+        alias: A short label, unique per agent, that scopes the server's tool names.
+        token: A bearer token, if the server needs one.
+        max_retries: Connection attempts before giving up.
+        retry_delay: Seconds between attempts.
+        timeout: Seconds one connection attempt may take.
+
+    Raises:
+        ValueError: If ``alias`` is empty.
+    """
+
+    url: str
+    alias: str
+    token: str | None = None
+    max_retries: int = 3
+    retry_delay: float = 0.5
+    timeout: float = 5.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.alias, str) or not self.alias.strip():
+            raise ValueError(f"MCPServer needs a non-empty alias (url={self.url!r})")
+
+
+@dataclass
+class AgentSpec:
+    """One agent, for any agent backend.
+
+    Args:
+        agent_id: The agent's name, chosen by its owner and used as given (D4).
+        role: The system prompt.
+        tools: A reference to the agent's tools that the engine interprets, for example
+            ``"package.module:attribute"`` for Dragon.
+        mcp_servers: MCP servers whose tools the agent can call.
+        max_tool_call_iterations: Most model and tool rounds in one turn.
+        turn_timeout: Seconds one turn may take; ``None`` means no limit.
+        initial_messages: The conversation the agent starts from, for example a saved one: user,
+            assistant and tool messages, in order, as chat-message dicts. A turn's
+            ``TurnResult.new_messages`` can be fed back in as they are. Empty means a new
+            conversation. A backend that cannot start from a history refuses a non-empty one
+            (D5).
+        options: Settings only one engine has, as that backend's options type; ``None`` means
+            the backend's defaults.
+
+    Raises:
+        ValueError: If ``agent_id`` is not a non-empty string, or a message of
+            ``initial_messages`` is not a chat message of a user, the assistant or a tool.
+    """
+
+    agent_id: str
+    role: str = ""
+    tools: str | None = None
+    mcp_servers: list[MCPServer] = field(default_factory=list)
+    max_tool_call_iterations: int = 20
+    turn_timeout: float | None = 600.0
+    initial_messages: list[dict[str, Any]] = field(default_factory=list)
+    options: Any = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.agent_id, str) or not self.agent_id.strip():
+            raise ValueError(
+                f"AgentSpec.agent_id must be a non-empty string, got {self.agent_id!r}"
+            )
+        if not isinstance(self.initial_messages, list):
+            raise ValueError(
+                f"AgentSpec {self.agent_id!r}: initial_messages must be a list of messages, got "
+                f"{type(self.initial_messages).__name__}"
+            )
+        for index, message in enumerate(self.initial_messages):
+            problem = _message_problem(message)
+            if problem is not None:
+                raise ValueError(
+                    f"AgentSpec {self.agent_id!r}: initial_messages[{index}] {problem}"
+                )
+
+
+def _message_problem(message: Any) -> str | None:
+    """Why ``message`` cannot be part of a starting history, or None if it can."""
+    if not isinstance(message, dict):
+        return f"is a {type(message).__name__}, not a dict"
+    role = message.get("role")
+    if role == "system":
+        return "is a system message: set the system prompt with AgentSpec.role"
+    if role not in _HISTORY_ROLES:
+        return f"has role {role!r}, not one of {list(_HISTORY_ROLES)}"
+    content = message.get("content")
+    if role == "assistant":
+        if isinstance(content, str) or (content is None and message.get("tool_calls")):
+            return None
+        return "is an assistant message with neither string content nor tool_calls"
+    if not isinstance(content, str):
+        return f"is a {role} message without string content"
+    return None
+
+
+@dataclass
+class TurnResult:
+    """The outcome of one turn that the engine ran; the turn task's ``return_value`` (D2).
+
+    A turn's status is its task's final state (D3); ``ok`` says whether ``error`` is unset.
+
+    Args:
+        agent_id: The agent that ran the turn.
+        turn: The turn's index since this start of the agent, from 0 (D4).
+        answer: The final answer, or ``None`` if the turn failed.
+        error: Why the turn failed, or ``None``.
+        new_messages: The messages the turn added to the conversation, tool calls and tool
+            results included.
+        elapsed: Seconds the turn took in the engine.
+        usage: Token usage under the contract's ``USAGE_KEYS``, or ``None``.
+        session_ended: True if the agent's session ended with this turn: no later turn can run.
+    """
+
+    agent_id: str
+    turn: int
+    answer: str | None
+    error: str | None
+    new_messages: list[dict[str, Any]] = field(default_factory=list)
+    elapsed: float = 0.0
+    usage: dict[str, Any] | None = None
+    session_ended: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """True if the turn succeeded (no ``error``)."""
+        return self.error is None
