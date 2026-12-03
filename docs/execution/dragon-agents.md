@@ -2,10 +2,10 @@
 
 `DragonAgentBackend` runs long-lived Dragon agents (`dragon.ai.agent.batch`, Dragon's
 `lux-integration` line) and takes their turns as RHAPSODY tasks. Each agent is one generator
-session of the Batch that a `DragonExecutionBackend` already runs, so agents share the allocation
-with that backend's functions and MPI jobs. A turn is an `AITask` with `agent_id` set: its
-`prompt` is the one message sent to the agent, its `response` is the agent's answer, and the agent
-keeps its conversation for its next turn.
+session on the Dragon Batch runtime that a `DragonExecutionBackend` already runs, so agents share
+the allocation with that backend's functions and MPI jobs. A turn is an `AITask` with `agent_id`
+set: its `prompt` is the one message sent to the agent, its `response` is the agent's answer, and
+the agent keeps its conversation for its next turn.
 
 It is the first engine of the [agent contract](agent-backends.md): it takes RHAPSODY's
 `AgentSpec` and returns RHAPSODY's `TurnResult`, and builds Dragon's own types when an agent
@@ -52,11 +52,11 @@ script with the Dragon launcher: `dragon my_workflow.py`.
                                                        DragonVllmInferenceBackend.input_queue()
 ```
 
-- The backend clones the execution backend's Batch handle (a new Batch client) and registers
-  itself with `add_dependent`, so `hpc.shutdown()` shuts the agents down before it closes its
-  Batch, whatever order the `Session` holds the backends in.
-- Completions of the clone are read by a `BatchMonitor` of its own: Batch hands a completion to
-  the client that submitted it only.
+- The backend clones the execution backend's handle of the Dragon Batch runtime (a new client of
+  that runtime) and registers itself with `add_dependent`, so `hpc.shutdown()` shuts the agents
+  down before it closes its Batch runtime, whatever order the `Session` holds the backends in.
+- Completions of the clone are read by a `BatchMonitor` of its own: the Batch runtime hands a
+  completion to the client that submitted it only.
 - Each session runs with its output sent to `os.devnull` and, by default, as an `io_bound`
   generator: a running turn holds an I/O slot of its node, not a core.
 
@@ -94,7 +94,7 @@ spec = AgentSpec(
 The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
 Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
 `rhapsody.backends.agents.dragon` (`None` without Dragon's agent package). Only Dragon's spec, built
-in the client, goes to the Batch workers.
+in the client, goes to the Dragon Batch runtime's workers.
 
 `start_agents` reports an agent as not started, without starting its session, when:
 
@@ -106,22 +106,22 @@ in the client, goes to the Batch workers.
 
 ## Hosts and inference queues
 
-Dragon picks an agent's inference queue by the hostname of the node its session runs on, and
-Batch may place a session on any of its nodes. So every agent needs a queue for every host of the
-Batch. By default an agent gets the backend's `inference_queues()`; to give it another map, set
-`DragonAgentOptions(inference_queues=...)`.
+Dragon picks an agent's inference queue by the hostname of the node its session runs on, and the
+Dragon Batch runtime may place a session on any of its nodes. So every agent needs a queue for
+every host of the Batch runtime. By default an agent gets the backend's `inference_queues()`; to
+give it another map, set `DragonAgentOptions(inference_queues=...)`.
 
 - With the default model client, every host gets the inference backend's `input_queue()`. The
   inference backend must accept single requests through `input_queue()` (today:
   `DragonVllmInferenceBackend` with `batch_type='dynamic'`); otherwise `await
   DragonAgentBackend(...)` raises `BackendError` with that backend's reason.
 - With another client (for example the fleet client), every host gets a placeholder the client
-  does not read. The fleet client's `options["hosts"]` defaults to the Batch's hosts.
+  does not read. The fleet client's `options["hosts"]` defaults to the Batch runtime's hosts.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
 
-Agents may share the Batch of the backend that runs your other tasks, or have their own
+Agents may share the Batch runtime of the backend that runs your other tasks, or have their own
 `DragonExecutionBackend` (say, `hpc-agents`). For runs with MPI jobs, give them their own: a
 session holds its node from jobs that the scheduler places, and the two kinds of work then do not
 compete for the same pools.
@@ -151,7 +151,7 @@ What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the 
 |---|---|---|
 | The turn's `TurnResult` has an `error` (model error, `turn_timeout`, tool error) | the error | stays ALIVE |
 | Dragon's agent session ended during the turn | `agent '<id>' session ended: ...` | DEAD; its queued turns fail with the same message |
-| The Batch session raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
+| The agent's session on the Dragon Batch runtime raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
 | The session was already closed when the turn was sent | `agent '<id>' session ended: <reason>` | DEAD; same |
 | The agent was stopped with the turn queued, or still running at the stop deadline | `agent stopped` | STOPPED |
 | No `agent_id`; a uid still queued or running; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
@@ -171,7 +171,8 @@ until shutdown, and their id may start again.
 - `stop_agents(agent_ids=None, timeout=None)` ends the agents' queued turns at once, lets running
   turns finish until `timeout` (default `stop_timeout`, 30 s), ends those still running FAILED,
   and closes the sessions. It returns `{agent_id: exception}` for the sessions it could not close:
-  such a session stays open in Dragon until its turn ends, and the Batch handle's join closes it.
+  such a session stays open in Dragon until its turn ends, and joining the cloned handle of the
+  Dragon Batch runtime closes it.
   Every turn has ended when `stop_agents` returns.
 - `shutdown()` stops every agent, then joins the cloned handle (it only detaches while the
   execution backend's handle is attached) and removes the handle's log directory. If the join
@@ -183,8 +184,8 @@ until shutdown, and their id may start again.
 The agents' model client is installed by `rhapsody.backends.agents._experimental`, a workaround
 until Dragon lets each agent choose its client and returns token usage. While it is in use:
 
-- one client configuration per Batch run;
-- no other Dragon agents in that Batch;
+- one client configuration per run of the Dragon Batch runtime;
+- no other Dragon agents in that run;
 - the starts of the agents placed in one process are serialised by the module's install lock
   (and by the GIL). Each start holds the lock for microseconds: it installs the client and takes
   a reference to the process's agent runtime. The first agent's start also creates that runtime,
