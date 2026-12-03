@@ -2,10 +2,10 @@
 
 An agent backend starts long-lived agents and runs their turns. A turn is an ``AITask`` with
 ``agent_id`` set, submitted through a ``Session`` like any other task. RHAPSODY owns this contract
-and its types; each engine implements it by subclassing :class:`AgentBackend`. Dragon's batch
-agents (:class:`~rhapsody.backends.agents.dragon.DragonAgentBackend`) are the first engine. A
-Flowgentic or LangGraph engine can be the next, in its own package. This module and
-:mod:`rhapsody.backends.agents.config` import nothing from any engine.
+and its types; each engine implements it by subclassing :class:`AgentBackend`. Dragon's agents
+on the Dragon Batch runtime (:class:`~rhapsody.backends.agents.dragon.DragonAgentBackend`) are
+the first engine. A Flowgentic or LangGraph engine can be the next, in its own package. This
+module and :mod:`rhapsody.backends.agents.config` import nothing from any engine.
 
 The decisions below bind every implementation, whether a person or an agent writes it.
 

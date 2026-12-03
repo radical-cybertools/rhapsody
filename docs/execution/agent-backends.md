@@ -2,9 +2,9 @@
 
 An agent backend starts long-lived agents and runs their turns. A turn is an `AITask` with
 `agent_id` set, submitted through a `Session` like any other task. RHAPSODY owns the contract and
-its types. Each engine implements it by subclassing `AgentBackend`. Dragon's batch agents
-([Dragon Agent Backend](dragon-agents.md)) are the first engine; a Flowgentic or LangGraph engine
-can be the next.
+its types. Each engine implements it by subclassing `AgentBackend`. Dragon's agents on the Dragon
+Batch runtime ([Dragon Agent Backend](dragon-agents.md)) are the first engine; a Flowgentic or
+LangGraph engine can be the next.
 
 This page is for whoever builds the next engine, whether a person or an agent. The decisions
 D1–D7 are also in the docstring of `rhapsody.backends.agents.contract`.
@@ -111,15 +111,15 @@ Subclass `AgentBackend` and implement:
 **The conformance suite.** `tests/unit/agent_backend_conformance.py` holds one test suite that
 every engine passes. Subclass `AgentBackendConformance` and give it an `engine` fixture: the
 running backend (named `"agents"`) plus a few handles (hold a turn, the most turns in flight, the
-answer, a spec the engine cannot honour). It runs today against the Dragon backend on a fake Batch
-and against `EchoAgentBackend` (`tests/unit/echo_agent_backend.py`), a test-only engine of about
-150 lines with no Dragon: start from it.
+answer, a spec the engine cannot honour). It runs today against the Dragon backend on a fake
+Dragon Batch runtime and against `EchoAgentBackend` (`tests/unit/echo_agent_backend.py`), a
+test-only engine of about 150 lines with no Dragon: start from it.
 
 ## How a Flowgentic backend would plug in
 
 There are two ways to combine Flowgentic and RHAPSODY; this contract serves both.
 
-- **Flowgentic as the owner above RHAPSODY** (Matteo's mode 3). Flowgentic keeps the agent's
+- **Flowgentic as the owner above RHAPSODY**. Flowgentic keeps the agent's
   identity, state and policy, and sends each turn to RHAPSODY as `AITask(agent_id)`, on whichever
   engine is configured. It saves `TurnResult.new_messages` and restarts or resumes an agent with
   `AgentSpec.initial_messages`, once per start, not every turn.
@@ -129,10 +129,10 @@ There are two ways to combine Flowgentic and RHAPSODY; this contract serves both
   its result to `TurnResult`. Applications keep the same `AITask(agent_id)` whatever the engine.
   Build it when there is a user for it.
 
-## Where we differ from Matteo's proposal: no salting
+## Why RHAPSODY does not salt agent IDs
 
-Matteo's proposal (PR #178) has RHAPSODY salt each agent ID per session. We agree that the owner
-names agents, but RHAPSODY does not rewrite IDs:
+An alternative, having RHAPSODY salt each agent ID per session, was considered and not adopted.
+The owner names agents, and RHAPSODY does not rewrite IDs, because:
 
 - Flowgentic needs IDs that stay the same across processes and allocations: a salted ID would
   differ from the one the owner stored.

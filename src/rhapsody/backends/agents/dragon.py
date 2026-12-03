@@ -1,16 +1,16 @@
-"""Dragon agent backend: Dragon batch agents whose turns are RHAPSODY tasks (experimental).
+"""Dragon agent backend: Dragon agents whose turns are RHAPSODY tasks (experimental).
 
-The first engine of the agent contract (:mod:`rhapsody.backends.agents.contract`). Each agent is
-one generator session of Dragon's Batch (``dragon.ai.agent.batch``), opened on a cloned handle of
-a :class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch, so agents share the
-allocation with that backend's functions and MPI jobs. A turn is an ``AITask`` with ``agent_id``
-set; its ``prompt`` is the one message sent to the agent.
+The first engine of the agent contract (:mod:`rhapsody.backends.agents.contract`). Each agent
+(``dragon.ai.agent.batch``) is one generator session on the Dragon Batch runtime, opened on a
+cloned handle of a :class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch
+runtime, so agents share the allocation with that backend's functions and MPI jobs. A turn is an
+``AITask`` with ``agent_id`` set; its ``prompt`` is the one message sent to the agent.
 
 The backend takes RHAPSODY's ``AgentSpec`` and returns RHAPSODY's ``TurnResult``. It builds
 Dragon's own ``AgentSpec`` in the client when an agent starts, and only that spec goes to the Batch
-workers. Settings only Dragon has go in :class:`DragonAgentOptions`. ``RuntimeOptions`` and
-``MemoryConfig``, the types two of those settings take, are re-exported here from Dragon (``None``
-without Dragon's agent package).
+runtime's workers. Settings only Dragon has go in :class:`DragonAgentOptions`. ``RuntimeOptions``
+and ``MemoryConfig``, the types two of those settings take, are re-exported here from Dragon
+(``None`` without Dragon's agent package).
 
 See ``docs/execution/dragon-agents.md`` for the user guide.
 """
@@ -80,8 +80,8 @@ class DragonAgentOptions:
 
     Args:
         inference_queues: Hostname -> input queue of the inference pipeline on that node, for
-            every Batch host; ``None`` means the backend's :meth:`DragonAgentBackend.
-            inference_queues`.
+            every host of the Dragon Batch runtime; ``None`` means the backend's
+            :meth:`DragonAgentBackend.inference_queues`.
         pipeline: Name of the inference pipeline mapping; agents with one name share one model
             client per process.
         memory: Dragon's ``MemoryConfig``, a memory strategy applied within each turn.
@@ -124,7 +124,7 @@ class _Agent:
 
 
 def _clone_batch(batch: Any) -> Any:
-    """A new client handle of the same Batch runtime, as Dragon's own tests make one."""
+    """A new client handle of the same Dragon Batch runtime, as Dragon's own tests make one."""
     import cloudpickle  # a Dragon dependency; only needed when Dragon is
 
     return cloudpickle.loads(cloudpickle.dumps(batch))
@@ -145,13 +145,14 @@ def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
 
 
 class DragonAgentBackend(AgentBackend):
-    """Runs the turns of Dragon batch agents as RHAPSODY tasks (experimental).
+    """Runs the turns of Dragon agents as RHAPSODY tasks (experimental).
 
     It implements the agent contract (:mod:`rhapsody.backends.agents.contract`): it takes
     RHAPSODY's ``AgentSpec``, with Dragon-only settings in :class:`DragonAgentOptions`, and a turn
-    it ran returns RHAPSODY's ``TurnResult`` as ``return_value``. The backend clones the Batch handle of ``execution_backend`` and registers itself as that
-    backend's dependent, so the owner shuts it down before it closes its Batch. Each agent is one
-    Batch generator session running :func:`~rhapsody.backends.agents._experimental.
+    it ran returns RHAPSODY's ``TurnResult`` as ``return_value``. The backend clones the handle of
+    the Dragon Batch runtime that ``execution_backend`` holds and registers itself as that
+    backend's dependent, so the owner shuts it down before it closes its Batch runtime. Each agent
+    is one Batch runtime generator session running :func:`~rhapsody.backends.agents._experimental.
     client_agent_session`, with its output sent to ``os.devnull``. A turn is an ``AITask`` with
     ``agent_id`` set and ``backend`` naming this backend.
 
@@ -171,16 +172,16 @@ class DragonAgentBackend(AgentBackend):
 
     Args:
         name: The backend's name; turns name it in ``backend``.
-        execution_backend: The ``DragonExecutionBackend`` whose Batch the agents run on.
+        execution_backend: The ``DragonExecutionBackend`` whose Batch runtime the agents run on.
         inference_backend: With the default model client, the inference backend whose
             ``input_queue()`` the agents send their model calls to. It must accept single
             requests through ``input_queue()`` (today: ``DragonVllmInferenceBackend`` with
             ``batch_type='dynamic'``).
         model_client: Which model client the agents use; ``None`` means the default client,
             Dragon's queue proxy. With the fleet client, ``options["hosts"]`` defaults to the
-            Batch's hosts.
-        io_bound: Run the sessions as Batch ``io_bound`` generators (a running turn holds an I/O
-            slot, not a core).
+            Batch runtime's hosts.
+        io_bound: Run the sessions as Batch runtime ``io_bound`` generators (a running turn holds
+            an I/O slot, not a core).
         start_timeout: Seconds :meth:`start_agents` waits for the agents to start; ``None``
             waits as long as it takes.
         stop_timeout: Default seconds :meth:`stop_agents` and :meth:`shutdown` let running turns
@@ -272,7 +273,7 @@ class DragonAgentBackend(AgentBackend):
         return self._async_init().__await__()
 
     async def _async_init(self) -> DragonAgentBackend:
-        """Clone the Batch handle, find its hosts, set up the client and the monitor.
+        """Clone the Dragon Batch runtime's handle, find its hosts, set up the client and monitor.
 
         Raises:
             BackendError: If any step fails; the clone is then joined and nothing is registered.
@@ -344,7 +345,7 @@ class DragonAgentBackend(AgentBackend):
 
     @property
     def hosts(self) -> tuple[str, ...]:
-        """The Batch's hostnames, sorted; every agent needs an inference queue for each."""
+        """The Dragon Batch runtime's hostnames, sorted; agents need an inference queue for each."""
         return self._hosts
 
     @property
@@ -363,11 +364,11 @@ class DragonAgentBackend(AgentBackend):
         return None if agent is None else agent.state
 
     def inference_queues(self) -> dict[str, Any]:
-        """The default ``DragonAgentOptions.inference_queues``: one entry per Batch host.
+        """The default ``DragonAgentOptions.inference_queues``: one entry per host.
 
-        With the default client, every host gets the inference backend's ``input_queue()``; Dragon's
-        queues can be reached from every node. With any other client, every host gets a placeholder
-        the client does not read.
+        With the default client, every host of the Dragon Batch runtime gets the inference backend's
+        ``input_queue()``; Dragon's queues can be reached from every node. With any other client,
+        every host gets a placeholder the client does not read.
         """
         if self._model_client.factory == DEFAULT_FACTORY:
             return dict.fromkeys(self._hosts, self._input_queue)
@@ -382,7 +383,7 @@ class DragonAgentBackend(AgentBackend):
         - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
         - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
         - it has ``initial_messages``, which Dragon cannot take yet (``NotImplementedError``, D5);
-        - its inference queues miss a Batch host (``LookupError``);
+        - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
         - Dragon's ``AgentSpec`` refuses a value (``ValueError``), Dragon refuses the session, or
           the session raises while starting;
         - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
@@ -448,8 +449,9 @@ class DragonAgentBackend(AgentBackend):
         finish until ``timeout``; at the deadline it ends FAILED ("agent stopped") and its late
         result is ignored. Then each session is closed, within what is left of the timeout. A
         session still running a turn stays open in Dragon until that turn ends (bounded by
-        ``AgentSpec.turn_timeout``); the Batch handle's join at shutdown closes it. A DEAD agent
-        stays DEAD; an agent another stop is closing is left to that stop.
+        ``AgentSpec.turn_timeout``); joining the cloned handle of the Dragon Batch runtime at
+        shutdown closes it. A DEAD agent stays DEAD; an agent another stop is closing is left to
+        that stop.
 
         Args:
             agent_ids: The agents to stop; ``None`` stops all.
@@ -514,12 +516,12 @@ class DragonAgentBackend(AgentBackend):
         return False
 
     async def shutdown(self) -> None:
-        """Stop every agent, then detach the cloned Batch handle; calling it again is a no-op.
+        """Stop every agent, then detach the cloned handle; calling it again is a no-op.
 
-        Every turn ends DONE or FAILED within ``stop_timeout``. The cloned handle is then joined,
-        which only detaches it while the execution backend's handle is attached. If the join fails,
-        the handle is kept and the failure logged: the handle is never terminated, which would end
-        the Batch runtime for every client.
+        Every turn ends DONE or FAILED within ``stop_timeout``. The cloned handle of the Dragon
+        Batch runtime is then joined, which only detaches it while the execution backend's handle is
+        attached. If the join fails, the handle is kept and the failure logged: the handle is never
+        terminated, which would end the Batch runtime for every client.
         """
         if self._state in ("shutting_down", "shutdown"):
             return
