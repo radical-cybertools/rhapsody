@@ -235,7 +235,7 @@ class Pipeline:
         except queue.Empty:
             report = None
         self._process.join(timeout=PIPELINE_STOP_TIMEOUT)
-        if self._process.is_alive():
+        if self._process.is_alive:  # a property on dragon.native.process.Process
             self._process.kill()
         self._done.destroy()
         self.queue.destroy()
