@@ -92,6 +92,33 @@
 
 ### Changed
 
+- **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
+  agent API is now an engine-neutral contract that Dragon implements first and other engines
+  (Flowgentic, LangGraph) can implement in their own packages. See
+  `docs/execution/agent-backends.md`.
+  - New `rhapsody.backends.agents.contract`: the `AgentBackend` base class (`start_agents`,
+    `stop_agents`, `agent_state`, `agents`), `AgentState` (moved from `agents.dragon`, which
+    re-exports it), `USAGE_KEYS`, and the decisions D1-D7 every engine follows. It and
+    `agents.config` import nothing from Dragon; `rhapsody.backends.agents` exports them whether
+    Dragon is installed or not. `DragonAgentBackend` subclasses `AgentBackend`.
+  - `rhapsody.backends.agents.config` no longer re-exports Dragon's `AgentSpec`, `TurnResult`,
+    `RuntimeOptions` and `MCPServerConfig`. It defines RHAPSODY's `AgentSpec` (`agent_id`,
+    `role`, `tools`, `mcp_servers`, `max_tool_call_iterations`, `turn_timeout`,
+    `initial_messages`, `options`), `TurnResult` (adds `usage` and `session_ended`; `ok`) and
+    `MCPServer`.
+  - Dragon-only settings move to `rhapsody.backends.agents.dragon.DragonAgentOptions`
+    (`inference_queues`, `pipeline`, `memory`, `runtime`, `max_history_messages`,
+    `tool_context`), passed as `AgentSpec.options`. `inference_queues` now defaults to the
+    backend's `inference_queues()`. `RuntimeOptions` and `MemoryConfig` are re-exported from
+    `agents.dragon`.
+  - A turn's `return_value` is RHAPSODY's `TurnResult`, and only for a turn Dragon ran.
+  - `start_agents` raises `TypeError` for a spec that is not RHAPSODY's `AgentSpec`, and reports
+    an agent as not started for an `options` of another type (`TypeError`) and for a non-empty
+    `initial_messages` (`NotImplementedError`), which Dragon cannot take yet.
+  - Migration: `AgentSpec(agent_id=..., inference_queues=q, runtime=r, ...)` from
+    `agents.config` becomes `AgentSpec(agent_id=..., options=DragonAgentOptions(inference_queues=q,
+    runtime=r))`, with `AgentSpec` from `rhapsody.backends.agents` and `DragonAgentOptions` and
+    `RuntimeOptions` from `rhapsody.backends.agents.dragon`.
 - The Dragon monitor loop moved to `_batch_monitor.BatchMonitor`; no behaviour change.
 - **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
   running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
