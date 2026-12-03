@@ -185,5 +185,8 @@ until Dragon lets each agent choose its client and returns token usage. While it
 
 - one client configuration per Batch run;
 - no other Dragon agents in that Batch;
-- the agents placed in one process start one at a time: each holds the module's install lock
-  while Dragon starts it.
+- the starts of the agents placed in one process are serialised by the module's install lock
+  (and by the GIL). Each start holds the lock for microseconds: it installs the client and takes
+  a reference to the process's agent runtime. The first agent's start also creates that runtime,
+  in under a millisecond. The model client itself is created on the agent's first turn, outside
+  the lock. The start rate per node at large agent counts has not been measured yet.
