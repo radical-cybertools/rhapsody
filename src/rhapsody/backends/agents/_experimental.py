@@ -1,14 +1,14 @@
-"""Experimental model clients for Dragon batch agents: the U1/U2 workarounds (test build only).
+"""Experimental model clients for Dragon agents: the U1/U2 workarounds (test build only).
 
-Dragon's agent runtime (``dragon.ai.agent.batch``, Dragon's ``lux-integration`` line) builds
-its model client with a factory that only ``AgentRuntime.set_factories`` can change, and that
-hook is meant for tests and is global to the process (U1). It also drops the token counts of
-its model calls before ``TurnResult`` (U2). Until Dragon has a client hook per agent and usage
-in ``TurnResult``, this module provides:
+Dragon's agent runtime (``dragon.ai.agent.batch``, Dragon's ``lux-integration`` line), whose
+agents run as sessions on the Dragon Batch runtime, builds its model client with a factory that
+only ``AgentRuntime.set_factories`` can change, and that hook is meant for tests and is global to
+the process (U1). It also drops the token counts of its model calls before ``TurnResult`` (U2).
+Until Dragon has a client hook per agent and usage in ``TurnResult``, this module provides:
 
-- :func:`client_agent_session`: the generator body each agent's Batch session runs. It installs
-  the configured client factory once per process, then drives Dragon's own ``agent_session``
-  and returns each turn with its token usage, as a :class:`TurnRecord`;
+- :func:`client_agent_session`: the generator body each agent's session on the Batch runtime
+  runs. It installs the configured client factory once per process, then drives Dragon's own
+  ``agent_session`` and returns each turn with its token usage, as a :class:`TurnRecord`;
 - :func:`dragon_proxy_client`: Dragon's ``DragonQueueLLMProxy`` (the default client), asked for
   token usage on every call;
 - :func:`fleet_chat_client`: a fleet of model servers, such as Flowgentic's ``Fleet``, built in
@@ -18,8 +18,8 @@ in ``TurnResult``, this module provides:
 
 Conditions, which docs/execution/dragon-agents.md lists:
 
-- one client configuration per Batch run;
-- no other Dragon agents in that Batch.
+- one client configuration per run of the Batch runtime;
+- no other Dragon agents in that run.
 
 To refuse a second configuration loudly, instead of having it silently ignored, this module
 reads the private ``AgentRuntime._current`` and ``AgentRuntime._llm_factory``. Delete the
@@ -52,7 +52,9 @@ RESPONSE_SCHEMA_NAME = "agent_response"
 
 @dataclass(frozen=True)
 class ModelClientConfig:
-    """Which model client the agents of one Batch run use. Picklable; sent with every session.
+    """Which model client the agents of one Dragon Batch runtime use.
+
+    Picklable; sent with every session.
 
     Args:
         factory: ``"package.module:attribute"`` of a callable ``(options, input_queue,
@@ -246,7 +248,7 @@ def _install(config: ModelClientConfig) -> None:
 
 
 def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any, Any, None]:
-    """Generator body of one agent's Batch session: Dragon's ``agent_session``, chosen client.
+    """Generator body of one agent's Dragon Batch runtime session: ``agent_session``, chosen client.
 
     Prime it with ``send(None)``; each later ``send(message)`` yields a :class:`TurnRecord`.
 
@@ -290,8 +292,8 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
 def placeholder_queues(hostnames: list[str]) -> dict[str, str]:
     """An ``inference_queues`` map for a client that does not read Dragon queues.
 
-    Dragon refuses an empty map and a missing host, and treats ``None`` as missing, so every
-    Batch host gets a non-None placeholder.
+    Dragon refuses an empty map and a missing host, and treats ``None`` as missing, so every host of
+    the Dragon Batch runtime gets a non-None placeholder.
     """
     return dict.fromkeys(hostnames, "unused-by-this-client")
 
@@ -434,8 +436,8 @@ def fleet_chat_client(
         builder: ``"package.module:attribute"`` of ``builder(process=(index, count), **kwargs)``
             returning the fleet; importable on every node.
         builder_kwargs: Picklable keyword arguments for the builder.
-        hosts: The Batch's hostnames, in the same order in every process; this process's index
-            in it is the fleet's ``process`` index (one agent runtime per node).
+        hosts: The Dragon Batch runtime's hostnames, in the same order in every process; this
+            process's index in it is the fleet's ``process`` index (one agent runtime per node).
         request_kwargs: Keyword arguments for every model call (sampling, ``extra_body``, ...).
     """
     builder = _load(options["builder"])
