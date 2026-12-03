@@ -119,7 +119,7 @@ test-only engine of about 150 lines with no Dragon: start from it.
 
 There are two ways to combine Flowgentic and RHAPSODY; this contract serves both.
 
-- **Flowgentic as the owner above RHAPSODY** (Matteo's mode 3). Flowgentic keeps the agent's
+- **Flowgentic as the owner above RHAPSODY**. Flowgentic keeps the agent's
   identity, state and policy, and sends each turn to RHAPSODY as `AITask(agent_id)`, on whichever
   engine is configured. It saves `TurnResult.new_messages` and restarts or resumes an agent with
   `AgentSpec.initial_messages`, once per start, not every turn.
@@ -129,10 +129,10 @@ There are two ways to combine Flowgentic and RHAPSODY; this contract serves both
   its result to `TurnResult`. Applications keep the same `AITask(agent_id)` whatever the engine.
   Build it when there is a user for it.
 
-## Where we differ from Matteo's proposal: no salting
+## Why RHAPSODY does not salt agent IDs
 
-Matteo's proposal (PR #178) has RHAPSODY salt each agent ID per session. We agree that the owner
-names agents, but RHAPSODY does not rewrite IDs:
+An alternative, having RHAPSODY salt each agent ID per session, was considered and not adopted.
+The owner names agents, and RHAPSODY does not rewrite IDs, because:
 
 - Flowgentic needs IDs that stay the same across processes and allocations: a salted ID would
   differ from the one the owner stored.
