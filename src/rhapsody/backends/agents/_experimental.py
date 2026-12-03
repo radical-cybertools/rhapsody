@@ -206,6 +206,12 @@ def _current_agent_id() -> str | None:
 
 # --------------------------------------------------------------------------- install + session
 
+# Held across installing the client and Dragon's priming of the session (which acquires the
+# process's AgentRuntime): the two must be atomic, or another configuration could install its
+# factory between the check and the runtime's creation. It is not narrowed further: priming only
+# takes a reference under Dragon's own AgentRuntime._class_lock, and the GIL serialises that pure
+# Python anyway; the model and MCP clients are created on the first turn, outside this lock. This
+# holds only while Dragon's agent_session does nothing slow before its first yield.
 _INSTALL_LOCK = threading.Lock()
 _factories_by_key: dict[str, Callable[[Any, int], Any]] = {}
 
