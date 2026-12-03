@@ -7,9 +7,11 @@ Dragon.
 
 - :func:`serve`: a fake inference pipeline. It reads the queue that
   ``DragonVllmInferenceBackend.input_queue()`` returns, checks that every request has the shape
-  Dragon's ``DragonQueueLLMProxy`` sends with shared replies and no tools, and answers like
-  Dragon's dynamic-batching worker: a reply dict with the text and token counts. A request of
-  another shape gets a ``ValueError`` reply and is counted as rejected.
+  Dragon's ``DragonQueueLLMProxy`` sends with shared replies and no tools, and answers in one of
+  the backend's two per-request modes (:class:`FakePipeline`): like Dragon's dynamic-batching
+  worker (a reply dict with the text and token counts), or like its async-streaming loop (an
+  accepted announcement with a real control queue, then the reply; cancels on that queue are
+  counted). A request of another shape gets a ``ValueError`` reply and is counted as rejected.
 - :func:`fake_fleet`: a fleet builder for the fleet client (``FLEET_FACTORY``). Each agent runtime
   process builds its own :class:`FakeFleet`, which answers as :func:`serve` does, counts calls and
   tokens, and reports them on a Dragon queue when the runtime closes it.
@@ -29,7 +31,9 @@ import pickle
 import socket
 import threading
 import time
+import uuid
 from dataclasses import dataclass
+from queue import Empty
 from typing import Any
 
 STOP = "fake-pipeline-stop"
@@ -48,6 +52,19 @@ CACHED_PROMPT_TOKENS = 2
 # dragon.ai.inference.protocol.make_request: a plain 12-tuple in wire slot order.
 WIRE_SLOTS = 12
 ROLES = {"system", "user", "assistant", "tool"}
+
+# The per-request modes of DragonVllmInferenceBackend the fake pipeline answers as.
+DYNAMIC = "dynamic"  # dynamic batching: the reply only
+STREAMING = "streaming"  # async streaming: an accepted announcement, then the reply
+MODES = (DYNAMIC, STREAMING)
+
+# dragon.ai.inference.protocol: tags of the accepted announcement and of the cancel message.
+ACCEPTED_TAG = "dragon.inference.accepted.v1"
+CANCEL_TAG = "dragon.inference.cancel.v1"
+# Dragon's worker control queue (InferenceWorker.CONTROL_QUEUE_MAXSIZE and _BLOCK_SIZE).
+CONTROL_QUEUE_MAXSIZE = 1024
+CONTROL_QUEUE_BLOCK_SIZE = 2048
+CONTROL_POLL_SECONDS = 0.2
 
 
 def answer_for(messages: list[dict]) -> str:
@@ -156,64 +173,219 @@ def reply_node(reply_to: Any, cache: dict) -> int | None:
     return node
 
 
-def serve(input_queue: Any, done_queue: Any) -> None:
+class FakePipeline:
+    """What :func:`serve` does with each request and each control message, and what it counted.
+
+    Dynamic mode answers like Dragon's dynamic-batching worker: one reply per request. Streaming
+    mode answers like Dragon's concurrent ``AsyncLLM`` loop (``use_async_streaming``): before each
+    request starts, an accepted announcement (``protocol.make_accepted``: tag, cancel token,
+    worker key, the control queue's ``serialize()``), then the reply. A cancel with that token on
+    the control queue before the reply is sent withholds the reply, as Dragon's loop puts nothing
+    more for a cancelled request. A request of another shape gets a ``ValueError`` reply and no
+    announcement, as Dragon checks a request before it announces it.
+
+    Thread-safe: slow replies are sent by timer threads and cancels come from a reader thread.
+
+    Args:
+        mode: :data:`DYNAMIC` or :data:`STREAMING`.
+        control_queue: In streaming mode, the queue cancels arrive on (anything with
+            ``serialize()``). Not used in dynamic mode.
+
+    Raises:
+        ValueError: If ``mode`` is unknown, or streaming mode has no control queue.
+    """
+
+    def __init__(self, mode: str = DYNAMIC, control_queue: Any = None) -> None:
+        if mode not in MODES:
+            raise ValueError(f"mode is {mode!r}, not one of {MODES}")
+        if mode == STREAMING and control_queue is None:
+            raise ValueError("streaming mode needs a control queue for the cancels")
+        self.mode = mode
+        self._control_desc = control_queue.serialize() if mode == STREAMING else None
+        self._worker_key = f"{socket.gethostname()}:fake-pipeline:{os.getpid()}"
+        self._lock = threading.Lock()
+        self._handled = 0
+        self._accepted = 0
+        self._rejected: list[str] = []
+        self._usage = {"prompt_tokens": 0, "output_tokens": 0, "cached_prompt_tokens": 0}
+        self._first_prompt_nodes: dict[str, int | None] = {}
+        self._node_cache: dict = {}  # used by the thread that calls handle() only
+        self._timers: list[threading.Timer] = []
+        self._slow: dict[str, threading.Timer] = {}  # token -> timer of its slow reply
+        self._waiting: dict[str, str] = {}  # token -> prompt, announced and not yet answered
+        self._answered: set[str] = set()  # tokens of the requests whose reply was sent
+        self._cancelled: list[str] = []  # prompts of the requests cancelled before their reply
+        self._late_cancels = 0
+
+    def handle(self, request: Any) -> None:
+        """Answer one request read from the input queue."""
+        reason = check_request(request)
+        if reason is not None:
+            with self._lock:
+                self._rejected.append(reason)
+            reply_to = request[2] if isinstance(request, tuple) and len(request) > 2 else None
+            if callable(getattr(reply_to, "put", None)):
+                reply_to.put(ValueError(f"fake pipeline rejected the request: {reason}"))
+            return
+        messages, reply_to, request_id = request[1], request[2], request[9]
+        prompt = messages[-1]["content"]
+        first = sum(m["role"] == "user" for m in messages) == 1
+        node = reply_node(reply_to, self._node_cache) if first else None
+        token = None
+        with self._lock:
+            self._handled += 1
+            if first:
+                self._first_prompt_nodes[prompt] = node
+            if self.mode == STREAMING:
+                # Dragon's token: the request id plus a random suffix (_vllm_request_id).
+                token = f"{request_id}-{uuid.uuid4().hex[:8]}"
+                self._waiting[token] = prompt
+                self._accepted += 1
+        if token is not None:
+            reply_to.put((ACCEPTED_TAG, token, self._worker_key, self._control_desc))
+        reply = reply_for(messages)
+        if SLOW_MARK in prompt:
+            timer = threading.Timer(SLOW_SECONDS, self._send, args=(reply_to, reply, token))
+            timer.daemon = True
+            with self._lock:
+                self._timers.append(timer)
+                if token is not None:
+                    self._slow[token] = timer
+            timer.start()
+        else:
+            self._send(reply_to, reply, token)
+
+    def _send(self, reply_to: Any, reply: Any, token: str | None) -> None:
+        with self._lock:
+            if token is not None:
+                if token not in self._waiting:
+                    return  # cancelled: nothing more goes to its reply queue
+                del self._waiting[token]
+                self._slow.pop(token, None)
+                self._answered.add(token)
+            if isinstance(reply, dict):
+                self._usage["prompt_tokens"] += reply["total_prompt_tokens"]
+                self._usage["output_tokens"] += reply["total_output_tokens"]
+                self._usage["cached_prompt_tokens"] += reply["cached_prompt_tokens"]
+        reply_to.put(reply)
+
+    def handle_control(self, item: Any) -> None:
+        """Act on one message read from the control queue (streaming mode)."""
+        is_cancel = (
+            type(item) is tuple
+            and len(item) == 2
+            and item[0] == CANCEL_TAG
+            and isinstance(item[1], str)
+        )
+        timer = None
+        with self._lock:
+            if not is_cancel:
+                self._rejected.append(f"control queue got {item!r}, not a cancel")
+            elif item[1] in self._waiting:
+                self._cancelled.append(self._waiting.pop(item[1]))
+                timer = self._slow.pop(item[1], None)
+            elif item[1] in self._answered:
+                self._late_cancels += 1  # Dragon ignores a cancel of a finished request
+            else:
+                self._rejected.append(f"cancel of {item[1]!r}, a token this pipeline never sent")
+        if timer is not None:
+            timer.cancel()  # its reply is withheld anyway; this only stops the wait
+
+    def wait_for_replies(self) -> None:
+        """Wait until every slow reply was sent or withheld."""
+        with self._lock:
+            timers = list(self._timers)
+        for timer in timers:
+            timer.join(SLOW_SECONDS + 5)
+
+    def report(self) -> dict:
+        """The report :func:`serve` puts on its done queue (see there)."""
+        with self._lock:
+            return {
+                "mode": self.mode,
+                "handled": self._handled,
+                "accepted": self._accepted,
+                "rejected": list(self._rejected),
+                "usage": dict(self._usage),
+                "first_prompt_nodes": dict(self._first_prompt_nodes),
+                "cancelled": list(self._cancelled),
+                "late_cancels": self._late_cancels,
+            }
+
+
+def make_control_queue() -> Any:
+    """A Dragon queue sized as Dragon's worker sizes its control queue."""
+    from dragon.native.queue import Queue
+
+    return Queue(maxsize=CONTROL_QUEUE_MAXSIZE, block_size=CONTROL_QUEUE_BLOCK_SIZE)
+
+
+def read_control(control_queue: Any, pipeline: FakePipeline, stop: threading.Event) -> None:
+    """Hand every control message to ``pipeline`` until ``stop`` is set and the queue is empty."""
+    while True:
+        try:
+            item = control_queue.get(timeout=CONTROL_POLL_SECONDS)
+        except Empty:
+            if stop.is_set():
+                return
+            continue
+        pipeline.handle_control(item)
+
+
+def serve(
+    input_queue: Any, done_queue: Any, mode: str = DYNAMIC, control_queue: Any = None
+) -> None:
     """Fake inference pipeline: answer requests until :data:`STOP`, then report on ``done_queue``.
+
+    ``mode`` is :data:`DYNAMIC` or :data:`STREAMING` (see :class:`FakePipeline`). In streaming
+    mode a thread reads the cancels from ``control_queue``; ``None`` means a new Dragon queue
+    (:func:`make_control_queue`), destroyed when the pipeline stops.
 
     The report is a dict:
 
+    - ``mode``: the mode it ran in;
     - ``handled``: requests of the expected shape;
-    - ``rejected``: the reason of each request of another shape;
-    - ``usage``: the tokens of every successful reply, summed under ``prompt_tokens``,
+    - ``accepted``: accepted announcements sent (streaming mode; 0 in dynamic mode);
+    - ``rejected``: the reason of each request of another shape, and of each control message
+      that is not a cancel of a request this pipeline announced;
+    - ``usage``: the tokens of every successful reply sent, summed under ``prompt_tokens``,
       ``output_tokens`` and ``cached_prompt_tokens``, as the proxy reports them for a turn;
-    - ``first_prompt_nodes``: for each request with one user message (an agent's first turn), that
-      message -> the node index of its sender (:func:`reply_node`; None if unknown).
+    - ``first_prompt_nodes``: for each request with one user message (an agent's first turn, or
+      one prompt of a plain ``AITask``), that message -> the node index of its sender
+      (:func:`reply_node`; None if unknown);
+    - ``cancelled``: the prompt of each request cancelled before its reply was sent;
+    - ``late_cancels``: cancels that came after the reply was sent.
 
     A rejected request gets a ``ValueError`` reply when it has somewhere to reply to, so its turn
     fails with the reason.
     """
-    handled = 0
-    rejected: list[str] = []
-    usage = {"prompt_tokens": 0, "output_tokens": 0, "cached_prompt_tokens": 0}
-    first_prompt_nodes: dict[str, int | None] = {}
-    node_cache: dict = {}
-    timers: list[threading.Timer] = []
-    while True:
-        request = input_queue.get()
-        if isinstance(request, str) and request == STOP:
-            break
-        reason = check_request(request)
-        if reason is not None:
-            rejected.append(reason)
-            reply_to = request[2] if isinstance(request, tuple) and len(request) > 2 else None
-            if callable(getattr(reply_to, "put", None)):
-                reply_to.put(ValueError(f"fake pipeline rejected the request: {reason}"))
-            continue
-        handled += 1
-        messages, reply_to = request[1], request[2]
-        reply = reply_for(messages)
-        if isinstance(reply, dict):
-            usage["prompt_tokens"] += reply["total_prompt_tokens"]
-            usage["output_tokens"] += reply["total_output_tokens"]
-            usage["cached_prompt_tokens"] += reply["cached_prompt_tokens"]
-        if sum(m["role"] == "user" for m in messages) == 1:
-            first_prompt_nodes[messages[-1]["content"]] = reply_node(reply_to, node_cache)
-        if SLOW_MARK in messages[-1]["content"]:
-            timer = threading.Timer(SLOW_SECONDS, reply_to.put, args=(reply,))
-            timer.daemon = True
-            timer.start()
-            timers.append(timer)
-        else:
-            reply_to.put(reply)
-    for timer in timers:
-        timer.join(SLOW_SECONDS + 5)
-    done_queue.put(
-        {
-            "handled": handled,
-            "rejected": rejected,
-            "usage": usage,
-            "first_prompt_nodes": first_prompt_nodes,
-        }
-    )
+    if mode not in MODES:
+        raise ValueError(f"mode is {mode!r}, not one of {MODES}")
+    owned = mode == STREAMING and control_queue is None
+    if owned:
+        control_queue = make_control_queue()
+    try:
+        pipeline = FakePipeline(mode, control_queue)
+        stop = threading.Event()
+        reader = None
+        if mode == STREAMING:
+            reader = threading.Thread(
+                target=read_control, args=(control_queue, pipeline, stop), daemon=True
+            )
+            reader.start()
+        while True:
+            request = input_queue.get()
+            if isinstance(request, str) and request == STOP:
+                break
+            pipeline.handle(request)
+        pipeline.wait_for_replies()
+        if reader is not None:
+            stop.set()
+            reader.join(CONTROL_POLL_SECONDS + 10)
+    finally:
+        if owned:
+            control_queue.destroy()
+    done_queue.put(pipeline.report())
 
 
 # --------------------------------------------------------------------------- fake fleet

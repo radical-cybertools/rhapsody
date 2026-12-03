@@ -167,6 +167,10 @@ class DragonAgentBackend(AgentBackend):
 
     Construct it, then ``await`` it::
 
+        llm = await DragonVllmInferenceBackend(
+            model=ModelConfig(model_name=..., use_async_streaming=True),
+            batching=BatchingConfig(enabled=False),
+        )
         agents = await DragonAgentBackend(execution_backend=hpc, inference_backend=llm)
         failed = await agents.start_agents([AgentSpec(agent_id="analyst-0", role="...")])
 
@@ -175,8 +179,11 @@ class DragonAgentBackend(AgentBackend):
         execution_backend: The ``DragonExecutionBackend`` whose Batch runtime the agents run on.
         inference_backend: With the default model client, the inference backend whose
             ``input_queue()`` the agents send their model calls to. It must accept single
-            requests through ``input_queue()`` (today: ``DragonVllmInferenceBackend`` with
-            ``batch_type='dynamic'``).
+            requests through ``input_queue()``. Use ``DragonVllmInferenceBackend`` in async
+            streaming (``ModelConfig(use_async_streaming=True)`` with
+            ``BatchingConfig(enabled=False)``): it runs the calls concurrently and cancels on the
+            worker a call that ``turn_timeout`` ends. Dynamic batching
+            (``BatchingConfig(batch_type='dynamic')``) also works but cannot cancel a call.
         model_client: Which model client the agents use; ``None`` means the default client,
             Dragon's queue proxy. With the fleet client, ``options["hosts"]`` defaults to the
             Batch runtime's hosts.

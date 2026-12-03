@@ -203,6 +203,10 @@
 
 ### Fixed
 
+- **`DragonVllmInferenceBackend` named anything but `"vllm"` can join a `Session`.** It
+  registered its task states under its own `name` but looked them up under `"vllm"`, so
+  `Session(backends=[...])` raised `ValueError: Backend 'vllm' not registered` unless another
+  backend named `"vllm"` had been created first.
 - **BEHAVIOUR CHANGE: `DragonVllmInferenceBackend` with `BatchingConfig(enabled=False,
   batch_type="pre-batch")` sends one request per prompt.** It used to take the pre-batch path,
   which sends a task's whole prompt list as one message; with batching off Dragon reads that list

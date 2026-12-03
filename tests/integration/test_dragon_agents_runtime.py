@@ -2,10 +2,17 @@
 
 The agents run Dragon's own ``agent_session`` in Batch generator sessions, with the default model
 client (Dragon's ``DragonQueueLLMProxy``). Their model calls go to the input queue of a real
-``DragonVllmInferenceBackend`` in dynamic-batching mode, which is never initialised, so no vLLM
-runs. A fake pipeline (``fake_agent_pipeline.serve``, a Dragon process) answers that queue and
-rejects any request whose shape differs from what the proxy sends, so a protocol change fails the
-turns loudly.
+``DragonVllmInferenceBackend``, which is never initialised, so no vLLM runs. A fake pipeline
+(``fake_agent_pipeline.serve``, a Dragon process) answers that queue and rejects any request whose
+shape differs from what the proxy sends, so a protocol change fails the turns loudly.
+
+The tests that take the ``pipeline`` fixture run in both per-request modes of the inference
+backend: ``dynamic`` (``BatchingConfig(batch_type="dynamic")``; the pipeline sends the reply only)
+and ``streaming`` (``ModelConfig(use_async_streaming=True)`` with ``BatchingConfig(enabled=False)``;
+the pipeline first sends an accepted announcement with a real control queue, as Dragon's
+``AsyncLLM`` loop does, and counts the cancels the proxy puts there). I9 initialises a streaming
+backend with Dragon's ``Inference`` replaced by the fake pipeline, and runs plain ``AITask``s on it
+beside agent turns.
 
 Run under the Dragon launcher, with this directory on ``PYTHONPATH``: the Batch managers and the
 pipeline process import ``fake_agent_pipeline`` by name::
@@ -57,10 +64,16 @@ from rhapsody.backends.agents.dragon import AgentState  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentBackend  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentOptions  # noqa: E402
 from rhapsody.backends.agents.dragon import RuntimeOptions  # noqa: E402
+from rhapsody.backends.ai import vllm as vllm_mod  # noqa: E402
+from rhapsody.backends.ai.config import BatchingConfig  # noqa: E402
+from rhapsody.backends.ai.config import ModelConfig  # noqa: E402
+from rhapsody.backends.ai.vllm import DragonVllmInferenceBackend  # noqa: E402
 from rhapsody.backends.execution.dragon import DragonExecutionBackend  # noqa: E402
 
 TEST_TIMEOUT = float(os.environ.get("RHAPSODY_AGENTS_IT_TIMEOUT", "180"))
 TURN_TIMEOUT = 60.0  # AgentSpec.turn_timeout: a turn stuck in Dragon ends with an error
+# turn_timeout of the turn-timeout cancel test: well before a [slow] reply would come.
+CANCEL_TURN_TIMEOUT = 1.0
 LEFTOVER_TIMEOUT = 30.0  # seconds processes and /dev/shm entries may take to go after a close
 PIPELINE_STOP_TIMEOUT = 30.0
 WORKERS_PER_NODE = 4
@@ -94,12 +107,14 @@ async def bounded(coro, what: str, timeout: float = TEST_TIMEOUT):
     pytest.fail(f"{what} did not finish within {timeout} s (thread stacks are in stderr)")
 
 
-def agent_spec(agent_id: str, queues: dict, runtime=None) -> AgentSpec:
+def agent_spec(
+    agent_id: str, queues: dict, runtime=None, turn_timeout: float = TURN_TIMEOUT
+) -> AgentSpec:
     """RHAPSODY's spec; the backend maps it to Dragon's ``AgentSpec`` when the agent starts."""
     if runtime is None:
         runtime = RuntimeOptions(max_concurrent_llm_requests=8)
     options = DragonAgentOptions(inference_queues=queues, runtime=runtime)
-    return AgentSpec(agent_id=agent_id, turn_timeout=TURN_TIMEOUT, options=options)
+    return AgentSpec(agent_id=agent_id, turn_timeout=turn_timeout, options=options)
 
 
 async def start_all(agents: DragonAgentBackend, specs: list[AgentSpec]) -> None:
@@ -168,42 +183,87 @@ async def leftovers(procs_before: dict, shm_before: set) -> tuple[dict, set]:
         await asyncio.sleep(0.5)
 
 
-class Pipeline:
-    """The fake pipeline process on a real dynamic-mode inference backend's input queue."""
+def inference_backend(mode: str) -> DragonVllmInferenceBackend:
+    """A ``DragonVllmInferenceBackend`` in ``mode`` (``fake.DYNAMIC`` or ``fake.STREAMING``)."""
+    streaming = mode == fake.STREAMING
+    model = ModelConfig(
+        model_name="fake-model", hf_token="unused", tp_size=1, use_async_streaming=streaming
+    )
+    batching = (
+        BatchingConfig(enabled=False)
+        if streaming
+        else BatchingConfig(enabled=True, batch_type="dynamic")
+    )
+    return DragonVllmInferenceBackend(model=model, batching=batching, use_service=False, name="llm")
 
-    def __init__(self) -> None:
+
+class PipelineProcess:
+    """``fake.serve`` in ``mode`` as a Dragon process on ``input_queue``, until :meth:`stop`."""
+
+    def __init__(self, input_queue, mode: str) -> None:
         from dragon.native.process import Process
         from dragon.native.queue import Queue
 
-        from rhapsody.backends.ai.config import BatchingConfig
-        from rhapsody.backends.ai.config import ModelConfig
-        from rhapsody.backends.ai.vllm import DragonVllmInferenceBackend
-
-        # Never awaited: no vLLM. Only its input_queue() is used, as the agent backend uses it.
-        self.llm = DragonVllmInferenceBackend(
-            model=ModelConfig(model_name="fake-model", hf_token="unused", tp_size=1),
-            batching=BatchingConfig(enabled=True, batch_type="dynamic"),
-            use_service=False,
-            name="llm",
-        )
-        self.queue = self.llm.input_queue()
+        self.queue = input_queue
         self._done = Queue()
-        self._process = Process(target=fake.serve, args=(self.queue, self._done))
+        self._process = Process(target=fake.serve, args=(input_queue, self._done, mode))
         self._process.start()
+        self._stopped = False
+        self.report: dict | None = None
 
     def stop(self) -> dict | None:
-        """Stop the process; return its report, or None if it gave none."""
+        """Stop the process and destroy the input queue; return its report, or None if it gave none.
+
+        Calling it again returns the same report.
+        """
+        if self._stopped:
+            return self.report
+        self._stopped = True
         self.queue.put(fake.STOP)
         try:
-            report = self._done.get(timeout=PIPELINE_STOP_TIMEOUT)
+            self.report = self._done.get(timeout=PIPELINE_STOP_TIMEOUT)
         except queue.Empty:
-            report = None
+            self.report = None
         self._process.join(timeout=PIPELINE_STOP_TIMEOUT)
         if self._process.is_alive:  # a property on dragon.native.process.Process
             self._process.kill()
         self._done.destroy()
         self.queue.destroy()
-        return report
+        return self.report
+
+
+class Pipeline:
+    """The fake pipeline process on the input queue of a real inference backend in ``mode``."""
+
+    def __init__(self, mode: str = fake.DYNAMIC) -> None:
+        self.mode = mode
+        # Never awaited: no vLLM. Only its input_queue() is used, as the agent backend uses it.
+        self.llm = inference_backend(mode)
+        self.queue = self.llm.input_queue()
+        self._process = PipelineProcess(self.queue, mode)
+
+    def stop(self) -> dict | None:
+        """Stop the process; return its report, or None if it gave none (same on every call)."""
+        return self._process.stop()
+
+
+class FakeInference:
+    """Stands in for Dragon's ``Inference`` in ``rhapsody.backends.ai.vllm``: the fake pipeline in
+    streaming mode on the backend's input queue, so the backend's own proxy and an agent backend's
+    agents share one streaming pipeline without vLLM."""
+
+    def __init__(self, config, input_queue) -> None:
+        if not config.model.use_async_streaming or config.batching.enabled:
+            raise ValueError("FakeInference answers in async-streaming mode only")
+        self.input_queue = input_queue
+        self.process: PipelineProcess | None = None
+
+    def initialize(self) -> None:
+        self.process = PipelineProcess(self.input_queue, fake.STREAMING)
+
+    def destroy(self) -> None:
+        """Send STOP, join the process and destroy the input queue; the report stays readable."""
+        self.process.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -216,13 +276,15 @@ def _fakes_importable_by_dragon_processes():
         )
 
 
-@pytest.fixture
-def pipeline():
-    """A running fake pipeline; on teardown, it must have rejected no request."""
-    fake_pipeline = Pipeline()
+@pytest.fixture(params=[fake.DYNAMIC, fake.STREAMING])
+def pipeline(request):
+    """A running fake pipeline in each per-request mode; on teardown, it must have run in that mode
+    and rejected no request or control message."""
+    fake_pipeline = Pipeline(request.param)
     yield fake_pipeline
     report = fake_pipeline.stop()
     assert report is not None, "the fake pipeline did not report when stopped"
+    assert report["mode"] == request.param
     assert report["rejected"] == [], f"requests of an unexpected shape: {report['rejected']}"
 
 
@@ -384,6 +446,12 @@ async def test_close_ends_every_turn_and_leaves_nothing(pipeline, order):
     ``execution_first`` shuts ``hpc`` down, which must shut its dependent agent backend down first.
     The turn in the model ends DONE (it answers within ``stop_timeout``), the queued ones FAILED
     ("agent stopped"); afterwards no new process or /dev/shm entry of ours is left.
+
+    Only the turns in the model reached the pipeline. In streaming mode the close sends no cancel:
+    the backend waits for a running turn until ``stop_timeout``, and Dragon's Batch closes a
+    generator session only after its submitted inputs have ended, so no model call is still
+    waiting when the sessions close. Cancels come from ``turn_timeout`` instead (see
+    ``test_turn_timeout_cancels_its_streaming_request``).
     """
 
     async def body():
@@ -413,7 +481,50 @@ async def test_close_ends_every_turn_and_leaves_nothing(pipeline, order):
         assert not procs, f"processes left after the close: {procs}"
         assert not shm, f"/dev/shm entries left after the close: {sorted(shm)}"
 
+        report = pipeline.stop()
+        assert report is not None and report["handled"] == len(slow), report
+        if pipeline.mode == fake.STREAMING:
+            assert report["accepted"] == len(slow), report
+            assert (report["cancelled"], report["late_cancels"]) == ([], 0), report
+
     await bounded(body(), f"I4 close ({order})")
+
+
+@pytest.mark.parametrize("pipeline", [fake.STREAMING], indirect=True)
+async def test_turn_timeout_cancels_its_streaming_request(pipeline):
+    """A model call that outlives ``turn_timeout``: Dragon's agent runtime cancels it, the proxy
+    puts a cancel on the control queue named in the accepted announcement, and the pipeline
+    withholds the reply.
+
+    The turn ends FAILED with the timeout, and the agent's next turn gets its own answer, not the
+    withheld one.
+    """
+
+    async def body():
+        async with running(pipeline) as env:
+            agent_id = "i4-turn-timeout"
+            queues = env.agents.inference_queues()
+            await start_all(
+                env.agents, [agent_spec(agent_id, queues, turn_timeout=CANCEL_TURN_TIMEOUT)]
+            )
+            slow_prompt = f"{fake.SLOW_MARK} first question"
+            slow = turn(f"{agent_id}-t0", agent_id, slow_prompt)
+            following = turn(f"{agent_id}-t1", agent_id, "second question")
+            await settle(await env.session.submit_tasks([slow, following]))
+
+            assert_failed(slow, "turn exceeded")
+            assert env.agents.agent_state(agent_id) is AgentState.ALIVE
+            # Dragon drops the failed input, so the next turn sees one user message.
+            assert_done(following)
+            assert following["response"] == "answer:second question|users=1"
+            assert following["usage"] == expected_usage(1)
+
+        report = pipeline.stop()
+        assert report is not None and report["handled"] == 2, report
+        assert report["cancelled"] == [slow_prompt], report
+        assert report["late_cancels"] == 0, report
+
+    await bounded(body(), "I4 turn timeout cancel (streaming)")
 
 
 # ============================================================================
@@ -542,3 +653,89 @@ async def test_generator_exception_fails_turn_and_queue_agent_dead(pipeline):
             check_turn_answer(other, 0)
 
     await bounded(body(), "I8 generator exception")
+
+
+# ============================================================================
+# I9: agents and plain AITasks on one streaming inference backend
+# ============================================================================
+
+
+async def test_agents_and_ai_tasks_share_a_streaming_backend(monkeypatch):
+    """4 agents x 3 turns and 6 plain ``AITask``s of 4 prompts each, all submitted at once to one
+    initialised ``DragonVllmInferenceBackend`` in async-streaming mode: the agents' proxies and the
+    backend's own proxy share its pipeline.
+
+    Every task ends, the pipeline handled exactly the calls submitted and rejected none, and the
+    usage adds up exactly.
+    """
+    monkeypatch.setattr(vllm_mod, "Inference", FakeInference)
+    agent_ids = [f"i9-{i}" for i in range(4)]
+    turns_per_agent, ai_tasks, prompts_per_task = 3, 6, 4
+
+    async def body():
+        backends = []  # shut down in reverse: agents, then llm, then hpc
+        try:
+            hpc = await DragonExecutionBackend(
+                batch_kwargs={"num_nodes": 1, "workers_per_node": WORKERS_PER_NODE}, name="hpc"
+            )
+            backends.append(hpc)
+            llm = await inference_backend(fake.STREAMING)
+            backends.append(llm)
+            agents = await DragonAgentBackend(
+                "agents", execution_backend=hpc, inference_backend=llm
+            )
+            backends.append(agents)
+            session = Session(backends=list(backends))
+            await start_all(agents, [agent_spec(i, agents.inference_queues()) for i in agent_ids])
+
+            turns = {
+                (i, n): turn(f"{i}-t{n}", i) for i in agent_ids for n in range(turns_per_agent)
+            }
+            plain = [
+                AITask(
+                    prompt=[f"plain {t} prompt {p}" for p in range(prompts_per_task)],
+                    uid=f"i9-plain-{t}",
+                    backend="llm",
+                )
+                for t in range(ai_tasks)
+            ]
+            # Interleaved, so agent calls and plain prompts are in the pipeline together.
+            mixed = [*turns.values()]
+            for k, task in enumerate(plain):
+                mixed.insert(2 * k, task)
+            await settle(await session.submit_tasks(mixed))
+
+            for (_, number), task in turns.items():
+                check_turn_answer(task, number)
+            # The backend sends each prompt as [system, user]: 2 messages per prompt.
+            plain_usage = {
+                "prompt_tokens": fake.PROMPT_TOKENS_PER_MESSAGE * 2 * prompts_per_task,
+                "output_tokens": fake.OUTPUT_TOKENS * prompts_per_task,
+                "cached_prompt_tokens": fake.CACHED_PROMPT_TOKENS * prompts_per_task,
+                "partial": False,
+            }
+            for task in plain:
+                assert_done(task)
+                assert task["response"] == [f"answer:{p}|users=1" for p in task["prompt"]]
+                assert task["usage"] == plain_usage
+        finally:
+            for backend in reversed(backends):
+                await backend.shutdown()
+
+        report = llm.inference_pipeline.process.report
+        assert report is not None, "the fake pipeline did not report when stopped"
+        assert report["mode"] == fake.STREAMING
+        assert report["rejected"] == [], report["rejected"]
+        calls = len(turns) + ai_tasks * prompts_per_task
+        assert report["handled"] == report["accepted"] == calls
+        assert (report["cancelled"], report["late_cancels"]) == ([], 0)
+        turn_usage = [task["usage"] for task in turns.values()] + [t["usage"] for t in plain]
+        assert report["usage"] == {
+            key: sum(usage[key] for usage in turn_usage)
+            for key in ("prompt_tokens", "output_tokens", "cached_prompt_tokens")
+        }
+        first_prompts = {turns[(i, 0)]["prompt"] for i in agent_ids}
+        first_prompts |= {p for task in plain for p in task["prompt"]}
+        assert set(report["first_prompt_nodes"]) == first_prompts
+
+    await bounded(body(), "I9 agents and plain AITasks on a streaming backend")

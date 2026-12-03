@@ -15,10 +15,13 @@ starts.
 from rhapsody.api import AITask, Session
 from rhapsody.backends import DragonAgentBackend, DragonExecutionBackend, DragonVllmInferenceBackend
 from rhapsody.backends.agents import AgentSpec
-from rhapsody.backends.ai.config import BatchingConfig
+from rhapsody.backends.ai.config import BatchingConfig, ModelConfig
 
 hpc = await DragonExecutionBackend()
-llm = await DragonVllmInferenceBackend(model=..., batching=BatchingConfig(batch_type="dynamic"))
+llm = await DragonVllmInferenceBackend(
+    model=ModelConfig(model_name=..., use_async_streaming=True),  # async streaming
+    batching=BatchingConfig(enabled=False),
+)
 agents = await DragonAgentBackend(execution_backend=hpc, inference_backend=llm)
 
 failed = await agents.start_agents([AgentSpec(agent_id=f"analyst-{i}", role="...") for i in range(8)])
@@ -112,9 +115,14 @@ every host of the Batch runtime. By default an agent gets the backend's `inferen
 give it another map, set `DragonAgentOptions(inference_queues=...)`.
 
 - With the default model client, every host gets the inference backend's `input_queue()`. The
-  inference backend must accept single requests through `input_queue()` (today:
-  `DragonVllmInferenceBackend` with `batch_type='dynamic'`); otherwise `await
-  DragonAgentBackend(...)` raises `BackendError` with that backend's reason.
+  inference backend must accept single requests through `input_queue()`; otherwise `await
+  DragonAgentBackend(...)` raises `BackendError` with that backend's reason. Use
+  `DragonVllmInferenceBackend` in async streaming: `ModelConfig(use_async_streaming=True)` with
+  `BatchingConfig(enabled=False)`. Dragon's `AsyncLLM` loop then runs the agents' model calls
+  concurrently, next to any plain `AITask`s sent to the same backend, and cancels on the worker a
+  call that a `turn_timeout` ends. Dynamic batching (`BatchingConfig(batch_type="dynamic")`) also
+  works, but it cannot cancel a call on the worker: a call that a `turn_timeout` ends still runs
+  to its end there. See [Inference Modes](../ai/index.md#inference-modes).
 - With another client (for example the fleet client), every host gets a placeholder the client
   does not read. The fleet client's `options["hosts"]` defaults to the Batch runtime's hosts.
 
