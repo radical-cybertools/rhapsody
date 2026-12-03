@@ -52,10 +52,11 @@ from rhapsody.api import Session  # noqa: E402
 from rhapsody.api.errors import TaskExecutionError  # noqa: E402
 from rhapsody.backends.agents._experimental import ModelClientConfig  # noqa: E402
 from rhapsody.backends.agents.config import AgentSpec  # noqa: E402
-from rhapsody.backends.agents.config import RuntimeOptions  # noqa: E402
 from rhapsody.backends.agents.config import TurnResult  # noqa: E402
 from rhapsody.backends.agents.dragon import AgentState  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentBackend  # noqa: E402
+from rhapsody.backends.agents.dragon import DragonAgentOptions  # noqa: E402
+from rhapsody.backends.agents.dragon import RuntimeOptions  # noqa: E402
 from rhapsody.backends.execution.dragon import DragonExecutionBackend  # noqa: E402
 
 TEST_TIMEOUT = float(os.environ.get("RHAPSODY_AGENTS_IT_TIMEOUT", "180"))
@@ -93,15 +94,12 @@ async def bounded(coro, what: str, timeout: float = TEST_TIMEOUT):
     pytest.fail(f"{what} did not finish within {timeout} s (thread stacks are in stderr)")
 
 
-def agent_spec(agent_id: str, queues: dict, **overrides) -> AgentSpec:
-    kwargs = {
-        "agent_id": agent_id,
-        "inference_queues": queues,
-        "runtime": RuntimeOptions(max_concurrent_llm_requests=8),
-        "turn_timeout": TURN_TIMEOUT,
-    }
-    kwargs.update(overrides)
-    return AgentSpec(**kwargs)
+def agent_spec(agent_id: str, queues: dict, runtime=None) -> AgentSpec:
+    """RHAPSODY's spec; the backend maps it to Dragon's ``AgentSpec`` when the agent starts."""
+    if runtime is None:
+        runtime = RuntimeOptions(max_concurrent_llm_requests=8)
+    options = DragonAgentOptions(inference_queues=queues, runtime=runtime)
+    return AgentSpec(agent_id=agent_id, turn_timeout=TURN_TIMEOUT, options=options)
 
 
 async def start_all(agents: DragonAgentBackend, specs: list[AgentSpec]) -> None:

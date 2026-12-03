@@ -354,13 +354,48 @@ class FakeInferenceBackend:
 # --------------------------------------------------------------------------- Dragon agent seam
 
 
+@dataclass(frozen=True)
+class FakeRuntimeOptions:
+    """Stands in for Dragon's ``RuntimeOptions``; the default marks "Dragon's own default"."""
+
+    max_concurrent_llm_requests: int = 512
+
+
 @dataclass
-class FakeSpec:
-    """The ``AgentSpec`` fields the backend and the fake agent session read."""
+class FakeMCPServerConfig:
+    """Dragon's ``MCPServerConfig`` (``dragon.ai.agent.config``), field for field."""
+
+    url: str
+    alias: str
+    token: str | None = None
+    max_retries: int = 3
+    retry_delay: float = 0.5
+    timeout: float = 5.0
+
+
+@dataclass
+class FakeDragonSpec:
+    """Dragon's ``AgentSpec`` (``dragon/ai/agent/batch/spec.py``), field for field and default for
+    default; the backend builds it from RHAPSODY's spec through ``_dragon_types()``."""
 
     agent_id: str
     inference_queues: dict
-    fail_start: bool = False
+    role: str = ""
+    tools: str | None = None
+    mcp_servers: list = field(default_factory=list)
+    pipeline: str = "default"
+    max_tool_call_iterations: int = 20
+    memory: Any = None
+    max_history_messages: int | None = None
+    turn_timeout: float | None = 600.0
+    runtime: Any = field(default_factory=FakeRuntimeOptions)
+    tool_context: Any = None
+
+    def __post_init__(self) -> None:  # two of Dragon's checks (spec.py), as Dragon words them
+        if not self.inference_queues:
+            raise ValueError(f"AgentSpec {self.agent_id!r} needs a non-empty inference_queues")
+        if self.max_history_messages is not None and self.max_history_messages < 1:
+            raise ValueError(f"AgentSpec {self.agent_id!r}: max_history_messages must be >= 1")
 
 
 @dataclass
@@ -410,6 +445,7 @@ class TurnHooks:
 
     def __init__(self):
         self.gates: dict[str, threading.Event] = {}
+        self.fail_start: set[str] = set()  # agent ids whose session raises while starting
         self.errors: dict[str, str] = {}
         self.inner_death: set[str] = set()
         self.started_turns: list[tuple[str, str]] = []
@@ -425,7 +461,7 @@ def fake_agent_session(hooks: TurnHooks):
     """Dragon's ``agent_session`` in miniature: one turn per message, numbered from 0."""
 
     def agent_session(spec):
-        if getattr(spec, "fail_start", False):
+        if spec.agent_id in hooks.fail_start:
             raise RuntimeError(f"agent {spec.agent_id} cannot start")
         FakeAgentRuntime.acquire()
         recorder = UsageRecorder.get()

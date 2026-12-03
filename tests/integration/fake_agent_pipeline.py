@@ -12,7 +12,8 @@ Dragon.
   another shape gets a ``ValueError`` reply and is counted as rejected.
 - :func:`fatal_on_mark_client`: a model client factory whose client raises a ``BaseException`` on
   a marked prompt, which ends the agent's generator in the middle of a turn.
-- :class:`UnusableRuntimeOptions`: ``AgentSpec.runtime`` that makes the agent fail while it starts.
+- :class:`UnusableRuntimeOptions`: ``DragonAgentOptions.runtime`` that makes the agent fail while it
+  starts.
 """
 
 from __future__ import annotations
@@ -199,7 +200,8 @@ def fatal_on_mark_client(options: Any, input_queue: Any, max_requests: int) -> F
 
 
 class UnusableRuntimeOptions:
-    """``AgentSpec.runtime`` that ``AgentRuntime.acquire`` cannot use, so the agent cannot start.
+    """``DragonAgentOptions.runtime`` that ``AgentRuntime.acquire`` cannot use, so the agent cannot
+    start.
 
     Acquiring a new runtime reads its limits (there are none), and acquiring the process's existing
     runtime checks ``options != runtime.options`` (refused here): either way the priming of the

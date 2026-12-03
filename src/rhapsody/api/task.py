@@ -438,7 +438,7 @@ class AITask(BaseTask):
     """
 
     #: Per-request fields a turn of an agent cannot set: the agent's model, role and sampling
-    #: are fixed when it starts, and Dragon's agent loop takes no per-turn sampling.
+    #: are fixed when it starts, so a turn carries only its message.
     _NOT_FOR_AGENT_TURNS = (
         "model",
         "inference_endpoint",

@@ -1,9 +1,16 @@
 """Dragon agent backend: Dragon batch agents whose turns are RHAPSODY tasks (experimental).
 
-Each agent is one generator session of Dragon's Batch (``dragon.ai.agent.batch``), opened on a
-cloned handle of a :class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch,
-so agents share the allocation with that backend's functions and MPI jobs. A turn is an
-``AITask`` with ``agent_id`` set; its ``prompt`` is the one message sent to the agent.
+The first engine of the agent contract (:mod:`rhapsody.backends.agents.contract`). Each agent is
+one generator session of Dragon's Batch (``dragon.ai.agent.batch``), opened on a cloned handle of
+a :class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch, so agents share the
+allocation with that backend's functions and MPI jobs. A turn is an ``AITask`` with ``agent_id``
+set; its ``prompt`` is the one message sent to the agent.
+
+The backend takes RHAPSODY's ``AgentSpec`` and returns RHAPSODY's ``TurnResult``. It builds
+Dragon's own ``AgentSpec`` in the client when an agent starts, and only that spec goes to the Batch
+workers. Settings only Dragon has go in :class:`DragonAgentOptions`. ``RuntimeOptions`` and
+``MemoryConfig``, the types two of those settings take, are re-exported here from Dragon (``None``
+without Dragon's agent package).
 
 See ``docs/execution/dragon-agents.md`` for the user guide.
 """
@@ -12,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import enum
 import inspect
 import itertools
 import logging
@@ -20,18 +26,16 @@ import math
 import os
 import shutil
 import time
-from collections import Counter
 from collections import deque
 from collections.abc import Iterable
+from collections.abc import Mapping
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from typing import Callable
 
 from rhapsody.api.errors import BackendError
 from rhapsody.api.errors import TaskExecutionError
 
-from ..base import BaseBackend
-from ..constants import StateMapper
 from ..execution._batch_monitor import BatchMonitor
 from ._experimental import DEFAULT_FACTORY
 from ._experimental import FLEET_FACTORY
@@ -39,26 +43,69 @@ from ._experimental import ModelClientConfig
 from ._experimental import TurnUsage
 from ._experimental import client_agent_session
 from ._experimental import placeholder_queues
+from .config import AgentSpec
+from .config import TurnResult
+from .contract import USAGE_KEYS
+from .contract import AgentBackend
+from .contract import AgentState
 
 try:
     import dragon.ai.agent.batch as _dragon_agents
+    from dragon.ai.agent.batch import RuntimeOptions
+    from dragon.ai.agent.config import MemoryConfig
 except ImportError:  # pragma: no cover - environment without Dragon's agent package
     _dragon_agents = None
+    RuntimeOptions = None
+    MemoryConfig = None
+
+__all__ = [
+    "AgentState",
+    "DragonAgentBackend",
+    "DragonAgentOptions",
+    "MemoryConfig",
+    "RuntimeOptions",
+]
 
 logger = logging.getLogger(__name__)
 
-
-class AgentState(enum.Enum):
-    """Lifecycle of one agent on a :class:`DragonAgentBackend`."""
-
-    STARTING = "STARTING"  # session made, priming in flight
-    ALIVE = "ALIVE"  # primed; takes turns
-    STOPPING = "STOPPING"  # stop_agents() or shutdown() is closing it
-    STOPPED = "STOPPED"  # closed by stop_agents() or shutdown()
-    DEAD = "DEAD"  # failed to start, or its session ended; ``cause`` says why
-
-
 _LIVE = (AgentState.STARTING, AgentState.ALIVE, AgentState.STOPPING)
+
+
+@dataclasses.dataclass(frozen=True)
+class DragonAgentOptions:
+    """Settings of one agent that only Dragon has: ``AgentSpec.options`` on this backend.
+
+    Each field maps to the field of the same name of Dragon's ``AgentSpec``. Picklable; specs
+    may share one instance.
+
+    Args:
+        inference_queues: Hostname -> input queue of the inference pipeline on that node, for
+            every Batch host; ``None`` means the backend's :meth:`DragonAgentBackend.
+            inference_queues`.
+        pipeline: Name of the inference pipeline mapping; agents with one name share one model
+            client per process.
+        memory: Dragon's ``MemoryConfig``, a memory strategy applied within each turn.
+        runtime: Dragon's ``RuntimeOptions`` for the agent runtime of the process; ``None`` means
+            Dragon's defaults.
+        max_history_messages: Most conversation messages kept between turns, the system prompt
+            not counted; ``None`` keeps all.
+        tool_context: A picklable value the agent's tools can read during its turns.
+    """
+
+    inference_queues: Mapping[str, Any] | None = None
+    pipeline: str = "default"
+    memory: Any = None
+    runtime: Any = None
+    max_history_messages: int | None = None
+    tool_context: Any = None
+
+
+def _dragon_types() -> SimpleNamespace:
+    """Dragon's ``AgentSpec`` and ``MCPServerConfig``, imported on use (tests replace this)."""
+    from dragon.ai.agent.batch import AgentSpec as DragonAgentSpec
+    from dragon.ai.agent.config import MCPServerConfig
+
+    return SimpleNamespace(AgentSpec=DragonAgentSpec, MCPServerConfig=MCPServerConfig)
 
 
 class _Agent:
@@ -84,16 +131,10 @@ def _clone_batch(batch: Any) -> Any:
 
 
 def _usage(usage: TurnUsage | None) -> dict[str, Any] | None:
-    """A turn's usage under the keys the inference backend uses, plus ``model_calls``."""
+    """A turn's usage as the contract's ``usage`` dict (:data:`USAGE_KEYS`)."""
     if usage is None:
         return None
-    return {
-        "prompt_tokens": usage.prompt_tokens,
-        "output_tokens": usage.output_tokens,
-        "cached_prompt_tokens": usage.cached_prompt_tokens,
-        "model_calls": usage.model_calls,
-        "partial": usage.partial,
-    }
+    return {key: getattr(usage, key) for key in USAGE_KEYS}
 
 
 def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
@@ -103,10 +144,12 @@ def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{label} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
 
 
-class DragonAgentBackend(BaseBackend):
+class DragonAgentBackend(AgentBackend):
     """Runs the turns of Dragon batch agents as RHAPSODY tasks (experimental).
 
-    The backend clones the Batch handle of ``execution_backend`` and registers itself as that
+    It implements the agent contract (:mod:`rhapsody.backends.agents.contract`): it takes
+    RHAPSODY's ``AgentSpec``, with Dragon-only settings in :class:`DragonAgentOptions`, and a turn
+    it ran returns RHAPSODY's ``TurnResult`` as ``return_value``. The backend clones the Batch handle of ``execution_backend`` and registers itself as that
     backend's dependent, so the owner shuts it down before it closes its Batch. Each agent is one
     Batch generator session running :func:`~rhapsody.backends.agents._experimental.
     client_agent_session`, with its output sent to ``os.devnull``. A turn is an ``AITask`` with
@@ -124,9 +167,7 @@ class DragonAgentBackend(BaseBackend):
     Construct it, then ``await`` it::
 
         agents = await DragonAgentBackend(execution_backend=hpc, inference_backend=llm)
-        failed = await agents.start_agents(
-            [AgentSpec(agent_id="analyst-0", inference_queues=agents.inference_queues())]
-        )
+        failed = await agents.start_agents([AgentSpec(agent_id="analyst-0", role="...")])
 
     Args:
         name: The backend's name; turns name it in ``backend``.
@@ -174,7 +215,7 @@ class DragonAgentBackend(BaseBackend):
         stop_timeout: float = 30.0,
         join_timeout: float = 30.0,
     ) -> None:
-        super().__init__(name=name)
+        super().__init__(name)
         if not hasattr(execution_backend, "batch") or not callable(
             getattr(execution_backend, "add_dependent", None)
         ):
@@ -201,15 +242,15 @@ class DragonAgentBackend(BaseBackend):
         self.stop_timeout = stop_timeout
         self.join_timeout = join_timeout
 
-        StateMapper.register_backend_tasks_states_with_defaults(self.name)
-
         self._state = "initialized"
-        self._callback_func: Callable[[dict, str], None] = lambda task, state: None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._batch: Any = None  # the cloned handle; kept even if its join fails
         self._client_dir: Path | None = None
         self._hosts: tuple[str, ...] = ()
         self._input_queue: Any = None
+        # The inference_queues() map, made once and shared by every spec that has no map of its
+        # own: one map per backend, not one per agent.
+        self._default_queues: dict[str, Any] | None = None
         self._monitor: BatchMonitor | None = None
         self._join_failed = False
 
@@ -322,7 +363,7 @@ class DragonAgentBackend(BaseBackend):
         return None if agent is None else agent.state
 
     def inference_queues(self) -> dict[str, Any]:
-        """The map to pass as ``AgentSpec.inference_queues``: one entry per Batch host.
+        """The default ``DragonAgentOptions.inference_queues``: one entry per Batch host.
 
         With the default client, every host gets the inference backend's ``input_queue()``; Dragon's
         queues can be reached from every node. With any other client, every host gets a placeholder
@@ -332,14 +373,21 @@ class DragonAgentBackend(BaseBackend):
             return dict.fromkeys(self._hosts, self._input_queue)
         return placeholder_queues(list(self._hosts))
 
-    async def start_agents(self, specs: Iterable[Any]) -> dict[str, BaseException]:
+    async def start_agents(self, specs: Iterable[AgentSpec]) -> dict[str, BaseException]:
         """Start one session per spec and wait until each has started or failed.
 
-        An agent fails to start when its id belongs to an agent that is not DEAD or STOPPED
-        (``ValueError``), when its ``inference_queues`` miss a Batch host (``LookupError``), when
-        Dragon refuses the session or the session raises while starting, and when it has not
-        started within ``start_timeout`` (``TimeoutError``; it is then stopped). A DEAD or
-        STOPPED agent's id may start again.
+        Each spec is mapped to Dragon's ``AgentSpec`` here, in the client. An agent fails to
+        start when:
+
+        - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
+        - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
+        - it has ``initial_messages``, which Dragon cannot take yet (``NotImplementedError``, D5);
+        - its inference queues miss a Batch host (``LookupError``);
+        - Dragon's ``AgentSpec`` refuses a value (``ValueError``), Dragon refuses the session, or
+          the session raises while starting;
+        - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
+
+        A DEAD or STOPPED agent's id may start again.
 
         Args:
             specs: The ``AgentSpec`` of each agent.
@@ -349,16 +397,14 @@ class DragonAgentBackend(BaseBackend):
 
         Raises:
             RuntimeError: If the backend is not running.
+            TypeError: If a spec is not an ``AgentSpec``; then no agent is started.
             ValueError: If two specs share an ``agent_id``; then no agent is started.
         """
         if self._state != "running":
             raise RuntimeError(
                 f"start_agents needs a running backend; {self.name!r} is {self._state}"
             )
-        specs = list(specs)
-        twice = sorted(i for i, n in Counter(s.agent_id for s in specs).items() if n > 1)
-        if twice:
-            raise ValueError(f"duplicate agent_id in one start_agents call: {twice}")
+        specs = self._check_specs(specs)
 
         failures: dict[str, BaseException] = {}
         starting: list[_Agent] = []
@@ -516,27 +562,68 @@ class DragonAgentBackend(BaseBackend):
         """One of ``"initialized"``, ``"running"``, ``"shutting_down"``, ``"shutdown"``."""
         return self._state
 
-    def task_state_cb(self, task: dict, state: str) -> None:
-        self._callback_func(task, state)
-
-    def get_task_states_map(self) -> StateMapper:
-        return StateMapper(self.name)
-
-    def build_task(self, task: dict) -> None:
-        """No-op: a turn needs no building."""
-
     # ------------------------------------------------------------------ start
 
-    def _start_one(self, spec: Any) -> _Agent:
+    def _to_dragon_spec(self, spec: AgentSpec) -> Any:
+        """Dragon's ``AgentSpec`` for ``spec``; raise, for this agent, what Dragon cannot take."""
+        agent_id = spec.agent_id
+        options = spec.options if spec.options is not None else DragonAgentOptions()
+        if not isinstance(options, DragonAgentOptions):
+            raise TypeError(
+                f"agent {agent_id!r}: AgentSpec.options must be DragonAgentOptions or None on a "
+                f"DragonAgentBackend, got {type(options).__name__}"
+            )
+        if spec.initial_messages:
+            raise NotImplementedError(
+                f"agent {agent_id!r}: DragonAgentBackend cannot start an agent from "
+                "initial_messages yet: Dragon's AgentSpec takes no starting history (upstream "
+                "request U11). A backend refuses what it cannot honour (contract decision D5)."
+            )
+        queues = options.inference_queues
+        if queues is None:
+            if self._default_queues is None:
+                self._default_queues = self.inference_queues()
+            queues = self._default_queues
+        missing = [host for host in self._hosts if queues.get(host) is None]
+        if missing:
+            raise LookupError(f"agent {agent_id!r} has no inference queue for hosts {missing}")
+
+        dragon = _dragon_types()
+        kwargs: dict[str, Any] = {}
+        if options.runtime is not None:  # else Dragon's own default RuntimeOptions()
+            kwargs["runtime"] = options.runtime
+        return dragon.AgentSpec(
+            agent_id=agent_id,
+            inference_queues=queues,
+            role=spec.role,
+            tools=spec.tools,
+            mcp_servers=[
+                dragon.MCPServerConfig(
+                    url=server.url,
+                    alias=server.alias,
+                    token=server.token,
+                    max_retries=server.max_retries,
+                    retry_delay=server.retry_delay,
+                    timeout=server.timeout,
+                )
+                for server in spec.mcp_servers
+            ],
+            pipeline=options.pipeline,
+            max_tool_call_iterations=spec.max_tool_call_iterations,
+            memory=options.memory,
+            max_history_messages=options.max_history_messages,
+            turn_timeout=spec.turn_timeout,
+            tool_context=options.tool_context,
+            **kwargs,
+        )
+
+    def _start_one(self, spec: AgentSpec) -> _Agent:
         """Open one agent's session and send its priming; raise if it cannot."""
         agent_id = spec.agent_id
         old = self._agents.get(agent_id)
         if old is not None and old.state in _LIVE:
             raise ValueError(f"duplicate agent_id {agent_id!r}: that agent is {old.state.value}")
-        queues = spec.inference_queues
-        missing = [host for host in self._hosts if queues.get(host) is None]
-        if missing:
-            raise LookupError(f"agent {agent_id!r} has no inference queue for hosts {missing}")
+        dragon_spec = self._to_dragon_spec(spec)
 
         agent = _Agent(agent_id)
         self._agents[agent_id] = agent  # replaces a DEAD or STOPPED record
@@ -546,7 +633,7 @@ class DragonAgentBackend(BaseBackend):
                 io_bound=self.io_bound,
                 stdout=os.devnull,
                 stderr=os.devnull,
-            ).generator(client_agent_session, spec, self._model_client)
+            ).generator(client_agent_session, dragon_spec, self._model_client)
             priming = session.send(None)
         except Exception as exc:
             agent.state = AgentState.DEAD
@@ -651,22 +738,31 @@ class DragonAgentBackend(BaseBackend):
                 self._agent_died(agent, f"session ended: {text}", message, result)
             return
 
-        # Read every field first: a result of another shape raises here, with the turn still
+        # Build the whole result first: a result of another shape raises here, with the turn still
         # tracked, and _deliver then fails it.
-        turn_result = result.result
-        answer, turn_error = turn_result.answer, turn_result.error
-        usage = _usage(result.usage)
+        dragon_result = result.result
+        turn_result = TurnResult(
+            agent_id=agent.agent_id,
+            turn=dragon_result.turn,
+            answer=dragon_result.answer,
+            error=dragon_result.error,
+            new_messages=list(dragon_result.new_messages),
+            elapsed=dragon_result.elapsed,
+            usage=_usage(result.usage),
+            session_ended=result.session_ended,
+        )
+        turn_error = turn_result.error
         del self._turns[uid]
         task["return_value"] = turn_result
-        task["response"] = answer
-        task["usage"] = usage
+        task["response"] = turn_result.answer
+        task["usage"] = turn_result.usage
         if turn_error is None:
             self._callback_func(task, "DONE")
             return
         task["exception"] = TaskExecutionError(uid, turn_error)
         task["stderr"] = turn_error
         self._callback_func(task, "FAILED")
-        if getattr(result, "session_ended", False) and agent.state is AgentState.ALIVE:
+        if turn_result.session_ended and agent.state is AgentState.ALIVE:
             self._agent_died(
                 agent,
                 f"session ended: {turn_error}",
