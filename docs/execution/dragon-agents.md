@@ -142,8 +142,9 @@ compete for the same pools.
   order, and each is sent when the previous one ends. Agents run in parallel with each other. A
   queued turn is already reported RUNNING.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
-  False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
-  by `AgentSpec.turn_timeout`.
+  False and logs why. To end an agent, call `stop_agents([agent_id])`; until U11 that also loses
+  its conversation (see [Starting and stopping](#starting-and-stopping)). A running turn is
+  bounded by `AgentSpec.turn_timeout`.
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
@@ -188,6 +189,13 @@ until shutdown, and their id may start again.
   execution backend's handle is attached) and removes the handle's log directory. If the join
   fails, the handle is kept and the failure logged; it is never terminated, which would end the
   runtime for every client. Calling it again is a no-op.
+- **A stop loses the conversation, until U11.** A stopped agent's id may start again, but only
+  with a new, empty conversation: Dragon's `AgentSpec` takes no starting history yet (upstream
+  request U11), so the backend refuses `initial_messages`. The same holds after `shutdown()` and
+  for an agent whose session ended (DEAD). An owner that wants to rebuild an agent later keeps the
+  conversation as the turns end (each turn's prompt, then its `TurnResult.new_messages`), and
+  starts the agent again with it as `AgentSpec.initial_messages` once Dragon takes a starting
+  history.
 
 ## Experimental model client
 
