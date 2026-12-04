@@ -807,6 +807,32 @@ async def test_turn_result_carries_the_dragon_turns_messages_and_elapsed(agents)
     assert result.usage == agents.callbacks.tasks["t0"]["usage"]
 
 
+@pytest.mark.parametrize("with_prompt", [True, False], ids=["prompt-first", "after-prompt"])
+async def test_new_messages_start_after_the_prompt(agents, hooks, with_prompt):
+    """The contract's ``new_messages`` hold what the turn added after its prompt, whether or not
+    Dragon's own result starts with the prompt."""
+    await start(agents, "a0")
+    added = [{"role": "assistant", "content": "a0 re: hello"}]
+    hooks.new_messages["hello"] = [{"role": "user", "content": "hello"}] * with_prompt + added
+
+    await agents.submit_tasks([turn("t0", "a0", "hello")])
+    await wait_until(lambda: agents.callbacks.terminal_count() == 1)
+
+    assert agents.callbacks.tasks["t0"]["return_value"].new_messages == added
+
+
+async def test_new_messages_keep_a_later_user_message(agents, hooks):
+    """Only a first message that is the prompt is dropped."""
+    await start(agents, "a0")
+    messages = [{"role": "user", "content": "another"}, {"role": "assistant", "content": "x"}]
+    hooks.new_messages["hello"] = messages
+
+    await agents.submit_tasks([turn("t0", "a0", "hello")])
+    await wait_until(lambda: agents.callbacks.terminal_count() == 1)
+
+    assert agents.callbacks.tasks["t0"]["return_value"].new_messages == messages
+
+
 async def test_session_end_sets_turn_result_session_ended(agents, hooks):
     await start(agents, "a0")
     hooks.inner_death.add("m0")

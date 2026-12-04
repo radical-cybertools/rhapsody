@@ -244,6 +244,9 @@ class AgentBackendConformance:
         assert task["response"] == result.answer == engine.answer("a0", "hello")
         assert tuple(task["usage"]) == USAGE_KEYS
         assert result.usage == task["usage"]
+        # new_messages start after the prompt: an owner keeps the prompt itself.
+        prompt = {"role": "user", "content": "hello"}
+        assert prompt not in [{k: m.get(k) for k in prompt} for m in result.new_messages]
 
     async def test_turn_of_an_unknown_agent_fails_without_a_return_value(self, engine, session):
         task = turn("t0", "nobody")
@@ -344,16 +347,14 @@ class AgentBackendConformance:
         assert set(failures) == {"a0"}
         assert isinstance(failures["a0"], NotImplementedError)
 
-    async def test_start_from_another_engines_history_keeps_it_as_given(self, engine, session):
-        """Tool-call ids from another engine are kept, and turns count again from 0 (D4)."""
+    async def test_start_from_another_engines_history(self, engine, session):
+        """A history with another engine's tool-call ids starts; turns count again from 0 (D4)."""
         skip_unless_implemented(engine, "initial_messages")
         backend = engine.backend
         spec = AgentSpec("a0", initial_messages=copy.deepcopy(FOREIGN_HISTORY))
 
         assert await backend.start_agents([spec]) == {}
         assert backend.agent_state("a0") is AgentState.ALIVE
-        if hasattr(engine, "history"):
-            assert engine.history("a0") == FOREIGN_HISTORY
         task = turn("t0", "a0", "And run 13?")
         await settle(await session.submit_tasks([task]))
 
@@ -361,7 +362,7 @@ class AgentBackendConformance:
         assert task["return_value"].turn == 0
 
     async def test_start_from_a_history_that_ends_with_tool_calls_pending(self, engine):
-        """A conversation saved while a turn waited for tool results starts as given.
+        """A conversation saved while a turn waited for tool results starts.
 
         What its next turn sends back is the suspended-turn outcome D3 reserves; not checked here.
         """
@@ -371,8 +372,19 @@ class AgentBackendConformance:
 
         assert await backend.start_agents([AgentSpec("a0", initial_messages=history)]) == {}
         assert backend.agent_state("a0") is AgentState.ALIVE
-        if hasattr(engine, "history"):
-            assert engine.history("a0") == [*FOREIGN_HISTORY, *PENDING_TOOL_CALLS]
+
+    @pytest.mark.parametrize("pending", [False, True], ids=["answered", "tool-calls-pending"])
+    async def test_a_starting_history_is_kept_as_given(self, engine, pending):
+        """Tool-call ids from another engine, and calls with no results yet, stay as they are."""
+        skip_unless_implemented(engine, "initial_messages")
+        if not hasattr(engine, "history"):
+            pytest.skip("the engine gives no history(agent_id)")
+        given = [*FOREIGN_HISTORY, *PENDING_TOOL_CALLS] if pending else FOREIGN_HISTORY
+        spec = AgentSpec("a0", initial_messages=copy.deepcopy(given))
+
+        assert await engine.backend.start_agents([spec]) == {}
+
+        assert engine.history("a0") == given
 
     async def test_prompts_and_new_messages_rebuild_the_conversation(self, engine, session):
         """The round trip an owner relies on: each turn's prompt, then its ``new_messages``,

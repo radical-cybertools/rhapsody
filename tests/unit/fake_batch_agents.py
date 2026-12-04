@@ -451,6 +451,7 @@ class TurnHooks:
         self.gates: dict[str, threading.Event] = {}
         self.fail_start: set[str] = set()  # agent ids whose session raises while starting
         self.errors: dict[str, str] = {}
+        self.new_messages: dict[str, list] = {}  # what Dragon's TurnResult holds for a message
         self.inner_death: set[str] = set()
         self.started_turns: list[tuple[str, str]] = []
         self.lock = threading.Lock()
@@ -487,7 +488,8 @@ def fake_agent_session(hooks: TurnHooks):
                 recorder.record(spec.agent_id, 10, 5, 2)
                 error = hooks.errors.get(message)
                 answer = None if error else f"{spec.agent_id} re: {message}"
-                result = FakeTurnResult(spec.agent_id, turn, answer, error)
+                new = list(hooks.new_messages.get(message, ()))
+                result = FakeTurnResult(spec.agent_id, turn, answer, error, new)
                 turn += 1
                 message = yield result
         finally:

@@ -16,7 +16,10 @@
     the conversation. An engine skips them by naming `"initial_messages"` in its optional
     `unsupported` handle; they compare conversations through an optional `history` handle.
   - `TurnResult.new_messages` holds what a turn added after its prompt, not the prompt, as
-    `agent-backends.md` already said; `EchoAgentBackend` now follows it.
+    `agent-backends.md` already said; `EchoAgentBackend` now follows it, and
+    `DragonAgentBackend` leaves out a prompt that Dragon's own result starts with.
+  - `AgentSpec` refuses a history whose tool calls lack an `id` or a function name, or whose
+    tool messages lack a `tool_call_id`.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a

@@ -45,7 +45,8 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, TurnResult
 - `agent_id` is a non-empty string;
 - every message of `initial_messages` is a dict whose `role` is `user`, `assistant` or `tool`. A
   system message is refused: the system prompt is `role`. An assistant message may have
-  `content: None`, or no `content`, with `tool_calls`, and a tool message may carry `name`.
+  `content: None`, or no `content`, with `tool_calls`; each call has an `id` and a function
+  name. A tool message has a `tool_call_id` and may carry `name`.
 
 A turn's `TurnResult.new_messages` are the messages it added after its prompt: the assistant's tool
 calls, the tools' results and the final answer. So an owner saves a conversation as each turn's

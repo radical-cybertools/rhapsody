@@ -144,6 +144,35 @@ def test_agent_spec_keeps_tool_call_ids_from_another_engine(call_id):
     assert spec.initial_messages[2]["tool_call_id"] == call_id
 
 
+@pytest.mark.parametrize(
+    "message,match",
+    [
+        ({"role": "assistant", "content": None, "tool_calls": "lookup"}, "not a list"),
+        ({"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f"}}]}, "id"),
+        (
+            {"role": "assistant", "content": None, "tool_calls": [{"id": " ", "function": {}}]},
+            "id",
+        ),
+        ({"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]}, "function name"),
+        ({"role": "assistant", "content": "x", "tool_calls": ["c1"]}, "id"),
+        ({"role": "tool", "content": "{}"}, "tool_call_id"),
+        ({"role": "tool", "tool_call_id": "", "content": "{}"}, "tool_call_id"),
+    ],
+    ids=[
+        "calls-not-a-list",
+        "no-id",
+        "blank-id",
+        "no-name",
+        "call-not-a-dict",
+        "no-call-id",
+        "blank-call-id",
+    ],
+)
+def test_agent_spec_refuses_tool_calls_and_results_without_their_ids(message, match):
+    with pytest.raises(ValueError, match=match):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": "user", "content": "go"}, message])
+
+
 def test_agent_spec_names_the_bad_message_index():
     history = [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]
 
