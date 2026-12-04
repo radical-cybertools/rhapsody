@@ -98,6 +98,10 @@
   `references/diagnosis.md`. `TaskStarted` still marks when a backend accepted a task, not when
   it started, so the skill states that limit and its wait and concurrency readings print a
   warning. `rhapsody-execution` now names it.
+- **Example `examples/08-workload-ai-hpc-agents.py`** (experimental): `DragonAgentBackend` with
+  `DragonExecutionBackend` and `DragonVllmInferenceBackend` (async streaming) in one `Session`.
+  Agents analyse the results of compute tasks over two turns, using their memory of the first,
+  while a plain `AITask` shares the vLLM pipeline.
 
 ### Changed
 

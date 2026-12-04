@@ -12,6 +12,7 @@ Different examples require different launchers depending on the backend they use
 | `DaskExecutionBackend` | Standard Python (+ Dask cluster) | `python example.py` |
 | `DragonExecutionBackend` | Dragon runtime | `dragon example.py` |
 | `DragonVllmInferenceBackend` | Dragon runtime + GPU | `dragon example.py` |
+| `DragonAgentBackend` | Dragon runtime + GPU | `dragon example.py` |
 
 > **Why `dragon` instead of `python`?**
 > The Dragon backend requires its own managed runtime environment for distributed process management. The `dragon` launcher bootstraps this runtime before executing your script. Running a Dragon-based example with plain `python` will fail.
@@ -129,3 +130,17 @@ Runs `DaskExecutionBackend` against a real Slurm allocation via `dask_jobqueue.S
 **Requires:** `dask_jobqueue` installed and a Slurm scheduler reachable from this host (`sbatch` on `$PATH`). Update `queue`/`account`/`cores`/`memory`/`walltime` for your allocation.
 
 **What you'll learn:** `SLURMCluster(asynchronous=True)`, `cluster=` ownership semantics, running RHAPSODY against a real HPC batch scheduler.
+
+---
+
+### 08 — LLM Agents in an AI-HPC Workflow (Dragon + vLLM + Agents, experimental)
+
+```bash
+dragon 08-workload-ai-hpc-agents.py
+```
+
+Runs three backends in one session: `DragonExecutionBackend` (`hpc`), `DragonVllmInferenceBackend` (`vllm`, in async-streaming mode) and `DragonAgentBackend` (`agents`), whose agents run on `hpc`'s Dragon Batch runtime and send their model calls to `vllm`. `hpc` runs one simulation per agent. Each agent then takes two turns: it summarises one simulation's result, then answers a follow-up question from its memory of the first turn. A plain `AITask` shares the `vllm` pipeline with the agents at the same time.
+
+**Requires:** GPU access, `rhapsody-py[dragon,ai]`, and a Dragon build with `dragon.ai.agent.batch` (Dragon's `lux-integration` line). The default model is `Qwen/Qwen3-8B`; set `RHAPSODY_MODEL` to a local model directory on nodes without internet access (with `HF_HUB_OFFLINE=1`). See [Dragon Agent Backend](../docs/execution/dragon-agents.md).
+
+**What you'll learn:** `start_agents` with `AgentSpec`, a turn as `AITask(agent_id=..., backend="agents")`, the agent's memory across turns, `TurnResult` and per-turn token `usage`, async streaming (`ModelConfig(use_async_streaming=True)` with `BatchingConfig(enabled=False)`), `stop_agents`.

@@ -38,6 +38,8 @@ async with Session(backends=[hpc, llm, agents]) as session:
 Install it with the `dragon` extra and a Dragon that has `dragon.ai.agent.batch`, and start the
 script with the Dragon launcher: `dragon my_workflow.py`.
 `DragonAgentBackend.is_available()` reports whether the agent package imports.
+A complete script, with compute tasks, agents and a plain `AITask` in one `Session`, is
+[`examples/08-workload-ai-hpc-agents.py`](https://github.com/radical-cybertools/rhapsody/blob/main/examples/08-workload-ai-hpc-agents.py).
 
 ## How it fits
 
