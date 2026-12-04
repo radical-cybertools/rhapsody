@@ -1,24 +1,27 @@
 """Long-lived LLM agents next to HPC tasks and plain inference, in one Session (experimental).
 
-Three backends share one Dragon runtime:
+Three backends share one Dragon runtime (variable, then the name tasks route to):
 
-* ``hpc``: DragonExecutionBackend runs the compute tasks (functions, executables, MPI jobs).
-* ``vllm``: DragonVllmInferenceBackend serves the model in async-streaming mode, the mode
-  recommended for agents: ``ModelConfig(use_async_streaming=True)`` with
+* ``execution_backend`` (``"hpc"``): DragonExecutionBackend runs the compute tasks (functions,
+  executables, MPI jobs).
+* ``inference_backend`` (``"vllm"``): DragonVllmInferenceBackend serves the model in async-streaming
+  mode, the mode recommended for agents: ``ModelConfig(use_async_streaming=True)`` with
   ``BatchingConfig(enabled=False)``.
-* ``agents``: DragonAgentBackend runs Dragon's batch agents (``dragon.ai.agent.batch``) as
-  sessions on hpc's Dragon Batch runtime, and sends their model calls to vllm.
+* ``agent_backend`` (``"agents"``): DragonAgentBackend runs Dragon's batch agents
+  (``dragon.ai.agent.batch``) as sessions on the execution backend's Dragon Batch runtime, and
+  sends their model calls to the inference backend.
 
 An agent is started with ``start_agents`` and keeps its conversation between turns. One turn is
 an ``AITask`` with ``agent_id`` set: its ``prompt`` is the message to the agent and its
-``response`` the agent's answer.
+``response`` the agent's answer. Leaving the Session stops the agents.
 
 The workflow:
 
-1. ``hpc`` runs one "simulation" per agent (a Python function).
+1. The execution backend runs one "simulation" per agent (a Python function).
 2. Each agent reads one simulation's result (turn 0), then answers a follow-up question about
    what it read (turn 1), which it can only answer from its memory of turn 0.
-3. A plain ``AITask`` goes to ``vllm`` at the same time and shares its pipeline with the agents.
+3. A plain ``AITask`` goes to the inference backend at the same time and shares its pipeline
+   with the agents.
 
 Requires: GPU access, ``rhapsody-py[dragon,ai]``, and a Dragon build that has
 ``dragon.ai.agent.batch`` (Dragon's ``lux-integration`` line). Run it with ``dragon
@@ -67,9 +70,9 @@ def answer_text(answer: str) -> str:
 
 
 async def main():
-    hpc = await DragonExecutionBackend(name="hpc")
+    execution_backend = await DragonExecutionBackend(name="hpc")
 
-    vllm = await DragonVllmInferenceBackend(
+    inference_backend = await DragonVllmInferenceBackend(
         name="vllm",
         model=ModelConfig(
             model_name=MODEL,
@@ -82,20 +85,23 @@ async def main():
         batching=BatchingConfig(enabled=False),
     )
 
-    # The agents run on hpc's Dragon Batch runtime and send their model calls to vllm.
-    agents = await DragonAgentBackend(name="agents", execution_backend=hpc, inference_backend=vllm)
+    # The agents run on the execution backend's Dragon Batch runtime and send their model calls
+    # to the inference backend.
+    agent_backend = await DragonAgentBackend(
+        name="agents", execution_backend=execution_backend, inference_backend=inference_backend
+    )
 
-    async with Session(backends=[hpc, vllm, agents]) as session:
+    async with Session(backends=[execution_backend, inference_backend, agent_backend]) as session:
         # Agents are resources of the backend, not tasks: start them before sending turns.
         agent_ids = [f"analyst-{i}" for i in range(NUM_AGENTS)]
-        failed = await agents.start_agents(
+        failed = await agent_backend.start_agents(
             [AgentSpec(agent_id=agent_id, role=ROLE, turn_timeout=300.0) for agent_id in agent_ids]
         )
         if failed:  # {agent_id: exception} for each agent that did not start
             raise RuntimeError(f"agents not started: {failed}")
-        print(f"Started agents: {agents.agents}", flush=True)
+        print(f"Started agents: {agent_backend.agents}", flush=True)
 
-        # 1. HPC: one simulation per agent.
+        # 1. Compute: one simulation per agent.
         sims = [
             ComputeTask(function=simulate, args=(seed,), backend="hpc")
             for seed in range(NUM_AGENTS)
@@ -107,7 +113,7 @@ async def main():
 
         # 2. Agents: two turns each. Turns of one agent run in submit order, one at a time, and
         #    different agents run in parallel, so all turns can be submitted together.
-        # 3. Plain inference: an AITask without agent_id, served by the same vllm pipeline.
+        # 3. Plain inference: an AITask without agent_id, served by the same vLLM pipeline.
         turns = {}
         for agent_id, sim in zip(agent_ids, sims):
             data = sim.return_value
@@ -151,11 +157,9 @@ async def main():
         else:
             print(f"[vllm] {plain.state}: {plain.get('exception')}", flush=True)
 
-        # Stop the agents: turns still running get up to 60 s to finish.
-        not_closed = await agents.stop_agents(timeout=60.0)
-        print(f"Agents stopped: {agents.agents} (not closed: {not_closed or 'none'})", flush=True)
-
-    # Leaving the Session shuts the backends down; hpc shuts the agent backend down first.
+    # Leaving the Session shuts the backends down, the agent backend before the execution
+    # backend. It stops its agents: running turns get up to its stop_timeout (30 s by default). To stop some agents during a
+    # run, call agent_backend.stop_agents([...]).
 
 
 if __name__ == "__main__":
