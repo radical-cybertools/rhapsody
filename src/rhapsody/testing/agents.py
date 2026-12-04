@@ -2,11 +2,24 @@
 
 An engine's test module subclasses :class:`AgentBackendConformance` and gives it an ``engine``
 fixture: an :class:`AgentEngine` holding a running backend named ``"agents"`` and the few handles of
-its engine that the checks need. The turns go through a real ``Session``.
+its engine that the checks need. The turns go through a real ``Session``. In an engine's own
+package::
 
-It runs against the Dragon backend on a fake Batch (``test_backend_agents_dragon.py``) and against
-``EchoAgentBackend``, a test-only engine with no Dragon (``test_backend_agents_echo.py``). A
-Flowgentic backend, in Flowgentic's own package, can run the same suite.
+    import pytest
+
+    from rhapsody.testing.agents import AgentBackendConformance
+
+
+    class TestMyAgentBackend(AgentBackendConformance):
+        @pytest.fixture  # @pytest_asyncio.fixture in pytest-asyncio's strict mode
+        async def engine(self):
+            backend = MyAgentBackend(name="agents")
+            yield MyEngineHandles(backend)  # an AgentEngine
+            await backend.shutdown()
+
+RHAPSODY runs it against the Dragon backend on a fake Batch and against
+:class:`rhapsody.testing.echo_agent.EchoAgentBackend`, a small engine with no Dragon. It needs
+pytest and pytest-asyncio: ``pip install 'rhapsody-py[testing]'``.
 """
 
 from __future__ import annotations
@@ -17,7 +30,13 @@ from types import SimpleNamespace
 from typing import Callable
 from typing import Protocol
 
-import pytest
+try:
+    import pytest
+except ImportError as exc:  # pragma: no cover - depends on the environment
+    raise ImportError(
+        "rhapsody.testing.agents needs pytest and pytest-asyncio: "
+        "pip install 'rhapsody-py[testing]'"
+    ) from exc
 
 from rhapsody.api import AITask
 from rhapsody.api import Session
@@ -69,6 +88,9 @@ async def settle(futures: list) -> None:
 
 class AgentBackendConformance:
     """The contract's checks; subclass it and provide the ``engine`` fixture."""
+
+    # Every check is async: run them under pytest-asyncio in its auto and strict modes alike.
+    pytestmark = pytest.mark.asyncio
 
     @pytest.fixture
     def session(self, engine, tmp_path):
@@ -168,7 +190,8 @@ class AgentBackendConformance:
         await settle(await session.submit_tasks([task]))
 
         assert task["state"] == "FAILED"
-        assert task["exception"] is not None and "nobody" in str(task["exception"])
+        assert task["exception"] is not None
+        assert "nobody" in str(task["exception"])
         assert task.get("return_value") is None
 
     async def test_turn_without_agent_id_fails(self, engine, session):
@@ -199,7 +222,8 @@ class AgentBackendConformance:
         assert failures == {}
         assert running["state"] == "DONE"
         for task in queued:
-            assert task["state"] == "FAILED" and "agent stopped" in str(task["exception"])
+            assert task["state"] == "FAILED"
+            assert "agent stopped" in str(task["exception"])
             assert task.get("return_value") is None
         assert backend.agents == {"a0": AgentState.STOPPED, "a1": AgentState.ALIVE}
 
@@ -210,7 +234,8 @@ class AgentBackendConformance:
 
         await settle(await session.submit_tasks([task]))
 
-        assert task["state"] == "FAILED" and "stopped" in str(task["exception"])
+        assert task["state"] == "FAILED"
+        assert "stopped" in str(task["exception"])
 
     async def test_stop_of_an_unknown_id_raises(self, engine):
         with pytest.raises(ValueError, match="nobody"):

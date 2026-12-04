@@ -52,6 +52,9 @@ ai = [
     "dragonhpc[ai]"
 ] # For the ai backend
 
+# Test suites that other packages run against their own backends (rhapsody.testing)
+testing = ["pytest>=7.0.0", "pytest-asyncio>=0.21.0"]
+
 # Development and testing
 dev = [
     "aiohttp",

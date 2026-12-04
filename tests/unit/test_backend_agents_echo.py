@@ -3,11 +3,11 @@
 from types import SimpleNamespace
 
 import pytest
-from agent_backend_conformance import AgentBackendConformance
-from echo_agent_backend import EchoAgentBackend
 
 from rhapsody.backends.agents.config import AgentSpec
 from rhapsody.backends.agents.config import MCPServer
+from rhapsody.testing.agents import AgentBackendConformance
+from rhapsody.testing.echo_agent import EchoAgentBackend
 
 
 @pytest.fixture

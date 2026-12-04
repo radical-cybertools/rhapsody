@@ -4,6 +4,13 @@
 
 ### Added
 
+- **`rhapsody.testing.agents`: the agent-backend conformance suite ships with RHAPSODY**
+  (experimental). An engine's own package (Flowgentic, for example) subclasses
+  `AgentBackendConformance` in its tests and gives it an `engine` fixture; the checks run in
+  pytest-asyncio's auto and strict modes. `rhapsody.testing.echo_agent.EchoAgentBackend` is a
+  small engine that passes it, the template for a new one. Both moved from `tests/unit/`. The new
+  `testing` extra installs pytest and pytest-asyncio; `import rhapsody` does not import
+  `rhapsody.testing`. See `docs/execution/agent-backends.md`.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a

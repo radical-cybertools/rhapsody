@@ -1,4 +1,7 @@
-"""EchoAgentBackend: a test-only agent engine with no Dragon, and the template for a new engine.
+"""EchoAgentBackend: an agent engine for tests, with no Dragon, and the template for a new engine.
+
+It passes :class:`rhapsody.testing.agents.AgentBackendConformance`; RHAPSODY's
+``tests/unit/test_backend_agents_echo.py`` shows its ``engine`` fixture.
 
 Each turn answers ``"<agent_id> re: <prompt>"``. The agent keeps its conversation, starting from
 ``AgentSpec.initial_messages``. It honours every engine-neutral field except tools: a spec with

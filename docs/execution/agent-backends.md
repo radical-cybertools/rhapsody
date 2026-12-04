@@ -108,12 +108,30 @@ Subclass `AgentBackend` and implement:
 `AgentBackend` already registers the default task states and provides `task_state_cb`,
 `get_task_states_map` and a no-op `build_task`.
 
-**The conformance suite.** `tests/unit/agent_backend_conformance.py` holds one test suite that
-every engine passes. Subclass `AgentBackendConformance` and give it an `engine` fixture: the
-running backend (named `"agents"`) plus a few handles (hold a turn, the most turns in flight, the
-answer, a spec the engine cannot honour). It runs today against the Dragon backend on a fake
-Dragon Batch runtime and against `EchoAgentBackend` (`tests/unit/echo_agent_backend.py`), a
-test-only engine of about 150 lines with no Dragon: start from it.
+**The conformance suite.** `rhapsody.testing.agents.AgentBackendConformance` holds one test suite
+that every engine passes. It ships with RHAPSODY, so an engine's own package runs it from its own
+tests; it needs pytest and pytest-asyncio (`pip install 'rhapsody-py[testing]'`). Subclass it and
+give it an `engine` fixture: the running backend (named `"agents"`) plus a few handles (hold a
+turn, the most turns in flight, the answer, a spec the engine cannot honour), as described by
+`rhapsody.testing.agents.AgentEngine`:
+
+```python
+import pytest
+
+from rhapsody.testing.agents import AgentBackendConformance
+
+
+class TestMyAgentBackend(AgentBackendConformance):
+    @pytest.fixture  # @pytest_asyncio.fixture in pytest-asyncio's strict mode
+    async def engine(self):
+        backend = MyAgentBackend(name="agents")
+        yield MyEngineHandles(backend)  # hold, running, max_in_flight, answer, unsupported_spec
+        await backend.shutdown()
+```
+
+The suite runs today against the Dragon backend on a fake Dragon Batch runtime and against
+`rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 150 lines with no Dragon: start
+from it. RHAPSODY's `tests/unit/test_backend_agents_echo.py` shows its `engine` fixture.
 
 ## How a Flowgentic backend would plug in
 
