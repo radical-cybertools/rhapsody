@@ -149,15 +149,17 @@ compete for the same pools.
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
   that failed before it reached Dragon (refused, or queued when its agent stopped or died) has
   no `return_value`. `TurnResult.turn` counts from 0 at each start of the agent.
-- **Uids and resent turns.** A uid names one turn. The backend refuses a turn whose uid is still
-  queued or running in it; a `Session` attaches such a repeat to the first turn instead of sending
-  it. A `Session` remembers the last `retained_tasks` ended tasks (100,000 by default), each with
-  its `TurnResult` or its failure, and a repeat of one of them gets that outcome: to run a turn
-  again on purpose, give it a new uid. Anywhere else a turn sent again runs again, as a new turn of
-  the agent, model calls and tools included: a uid the `Session` no longer keeps, or a turn sent
-  again through a new `Session`, for example after the owner restarts. Dragon's `send` takes no
+- **Uids.** A uid names one turn. The backend refuses a turn whose uid is still queued or running
+  in it; a `Session` attaches such a repeat to the first turn instead of sending it. A `Session`
+  remembers the last `retained_tasks` ended tasks (100,000 by default), and a repeat of one of
+  them gets its outcome: its state, `TurnResult` and `response`, or its failure. (Not
+  `task["usage"]`, which stays None on a repeat: read `return_value.usage`.) To run a turn again
+  on purpose, give it a new uid, for example a turn that failed because its agent stopped. Lower
+  `retained_tasks` for long agent runs whose results are large.
+- **Resent turns.** A turn sent again runs again, as a new turn of the agent, model calls and
+  tools included, when the `Session` no longer keeps its uid, or when it goes through a new
+  `Session`, for example in a new process after the owner restarts. Dragon's `send` takes no
   key, so neither the backend nor Dragon can tell a resent turn from a new one (contract D4).
-  Lower `retained_tasks` for long agent runs whose results are large.
 
 What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the reason):
 

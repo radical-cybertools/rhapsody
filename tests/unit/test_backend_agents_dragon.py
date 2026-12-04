@@ -682,20 +682,26 @@ async def test_session_repeat_of_an_ended_turn_gets_its_result_and_never_reaches
     repeat = turn("t0", "a0", "hello")
     await asyncio.wait_for(asyncio.gather(*await session.submit_tasks([repeat])), 10.0)
 
+    assert repeat["state"] == "DONE"
     assert repeat["return_value"] is first["return_value"]
+    assert repeat["response"] == first["response"] == "a0 re: hello"
     assert generator_of(agents, "a0").sent_values == [None, "hello"]
 
 
-@pytest.mark.parametrize("retained", [0, 100_000])
-async def test_a_turn_resent_where_no_session_keeps_its_uid_runs_again(agents, tmp_path, retained):
-    """Through a Session that keeps no ended turn, or a new Session (an owner that restarted)."""
+@pytest.mark.parametrize("new_session", [False, True], ids=["session-keeps-none", "new-session"])
+async def test_a_turn_resent_where_no_session_keeps_its_uid_runs_again(
+    agents, tmp_path, new_session
+):
+    """Through a Session that keeps no ended turn, or a new Session, as an owner that restarted
+    would use."""
     await start(agents, "a0")
     first = turn("t0", "a0", "hello")
-    session = Session([agents], work_dir=str(tmp_path), retained_tasks=retained)
+    session = Session([agents], work_dir=str(tmp_path), retained_tasks=None if new_session else 0)
     await asyncio.wait_for(asyncio.gather(*await session.submit_tasks([first])), 10.0)
 
     resent = turn("t0", "a0", "hello")
-    if retained:
+    if new_session:
+        # It takes the backend's callbacks; that is safe here only because no turn is running.
         session = Session([agents], work_dir=str(tmp_path))
     await asyncio.wait_for(asyncio.gather(*await session.submit_tasks([resent])), 10.0)
 

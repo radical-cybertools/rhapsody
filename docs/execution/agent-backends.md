@@ -77,14 +77,17 @@ each ID as given and never rewrites it.
 - `stop_agents` with an ID that names no agent raises `ValueError`.
 - `TurnResult.turn` counts turns since this start of the agent; a restarted or resumed agent
   begins again at 0. Key turns by the task's `uid`.
-- A turn sent again runs again, model calls and tools included, unless its `Session` catches it.
-  A `Session` attaches a turn with the uid of a turn it holds (running, or one of its last
-  `retained_tasks` ended turns) to that turn and does not send it. Anywhere else, for example
-  through a new `Session` after the owner restarts, the turn reaches the engine and runs as a new
-  turn: the engines keep no record of the turns they ran (Dragon's `send` takes no key). An owner
-  that must not run a turn twice checks its own record before it sends the turn again.
-- Reserved: a key the owner chooses for each turn, honoured by every engine, so that a turn sent
-  again gets the first run's result instead of running again.
+- A turn sent again runs again, model calls and tools included, unless a `Session` catches it.
+  A `Session` attaches a turn whose uid it holds (a running turn, or one of the ended turns it
+  keeps, the last `retained_tasks`, failed ones included) to that turn and does not send it.
+  Elsewhere, for example through a new `Session` in a new process after the owner restarts, the
+  turn reaches the engine. The contract gives an engine no key to recognise it, so today's
+  engines run it as a new turn; the Dragon backend refuses it while the first is still queued or
+  running there. An owner that must not run a turn twice checks its own record before it sends
+  the turn again.
+- Reserved: a key the owner chooses for each turn (it may be the uid), honoured by every engine
+  across restarts of the agent, so that a turn sent again gets the first run's result instead of
+  running again.
 
 **D5 Fields a backend cannot honour.** For any field, a backend refuses a non-default value it
 cannot honour: `start_agents` reports that agent as not started, with a `NotImplementedError`
