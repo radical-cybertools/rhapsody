@@ -191,11 +191,12 @@ until shutdown, and their id may start again.
   runtime for every client. Calling it again is a no-op.
 - **A stop loses the conversation, until U11.** A stopped agent's id may start again, but only
   with a new, empty conversation: Dragon's `AgentSpec` takes no starting history yet (upstream
-  request U11), so the backend refuses `initial_messages`. The same holds after `shutdown()` and
-  for an agent whose session ended (DEAD). An owner that wants to rebuild an agent later keeps the
-  conversation as the turns end (each turn's prompt, then its `TurnResult.new_messages`), and
-  starts the agent again with it as `AgentSpec.initial_messages` once Dragon takes a starting
-  history.
+  request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)
+  loses its conversation too, and `shutdown()` loses every agent's. An owner that wants to
+  rebuild an agent later keeps its conversation as its turns end DONE (Dragon drops the input of
+  a failed turn), built from their `TurnResult.new_messages` in the form
+  `AgentSpec.initial_messages` takes, and starts the agent again with it once Dragon takes a
+  starting history.
 
 ## Experimental model client
 
