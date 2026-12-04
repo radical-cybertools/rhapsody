@@ -11,6 +11,7 @@ import pytest
 from rhapsody.backends.agents import config
 from rhapsody.backends.agents.config import AgentSpec
 from rhapsody.backends.agents.config import MCPServer
+from rhapsody.backends.agents.config import ToolCall
 from rhapsody.backends.agents.config import TurnResult
 
 # A turn with one tool call, in the shape Dragon's agent loop records it
@@ -37,7 +38,7 @@ TOOL_CALL_TURN = [
 
 
 def test_config_exports_only_rhapsody_types():
-    assert sorted(config.__all__) == ["AgentSpec", "MCPServer", "TurnResult"]
+    assert sorted(config.__all__) == ["AgentSpec", "MCPServer", "ToolCall", "TurnResult"]
     for name in config.__all__:
         assert getattr(config, name).__module__ == "rhapsody.backends.agents.config", name
 
@@ -210,6 +211,7 @@ def test_turn_result_ok_without_error():
         None,
         False,
     )
+    assert (result.pending_tool_calls, result.suspended) == ([], False)
 
 
 def test_turn_result_not_ok_with_error():
@@ -217,7 +219,8 @@ def test_turn_result_not_ok_with_error():
 
 
 def test_turn_result_has_no_status_field():
-    """D3: a turn's status is its task's final state; ``ok`` is derived from ``error``."""
+    """D3: a turn's status is its task's final state; ``ok`` is derived from ``error``, and
+    ``suspended`` from ``pending_tool_calls``."""
     names = {f.name for f in dataclasses.fields(TurnResult)}
 
     assert names == {
@@ -229,7 +232,42 @@ def test_turn_result_has_no_status_field():
         "elapsed",
         "usage",
         "session_ended",
+        "pending_tool_calls",
     }
+
+
+def test_a_turn_with_pending_tool_calls_is_suspended_and_ok():
+    """D3: a suspended turn ended normally: no answer, no error, the calls the owner runs."""
+    call = ToolCall(id="call00001", name="lookup", arguments={"run": 12})
+    result = TurnResult(
+        agent_id="a0",
+        turn=0,
+        answer=None,
+        error=None,
+        new_messages=TOOL_CALL_TURN[:1],
+        pending_tool_calls=[call],
+    )
+
+    assert (result.suspended, result.ok) == (True, True)
+    assert result.pending_tool_calls[0].arguments == {"run": 12}
+
+
+def test_tool_call_arguments_default_to_none_given():
+    assert ToolCall(id="c1", name="ping").arguments == {}
+
+
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"id": "", "name": "f"}, "id"),
+        ({"id": None, "name": "f"}, "id"),
+        ({"id": "c1", "name": "  "}, "name"),
+        ({"id": "c1", "name": "f", "arguments": '{"run": 12}'}, "arguments"),
+    ],
+)
+def test_tool_call_checks_its_fields(fields, match):
+    with pytest.raises(ValueError, match=match):
+        ToolCall(**fields)
 
 
 # --------------------------------------------------------------------------- MCPServer

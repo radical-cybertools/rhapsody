@@ -31,13 +31,14 @@ D1–D7 are also in the docstring of `rhapsody.backends.agents.contract`.
 ## The types
 
 ```python
-from rhapsody.backends.agents import AgentSpec, MCPServer, TurnResult
+from rhapsody.backends.agents import AgentSpec, MCPServer, ToolCall, TurnResult
 ```
 
 | Type | Fields |
 |---|---|
 | `AgentSpec` | `agent_id`, `role` (the system prompt), `tools`, `mcp_servers`, `max_tool_call_iterations` (20), `turn_timeout` (600 s; `None` is no limit), `initial_messages` (a starting history), `options` (engine-only settings) |
-| `TurnResult` | `agent_id`, `turn`, `answer`, `error`, `new_messages`, `elapsed`, `usage`, `session_ended`; the property `ok` |
+| `TurnResult` | `agent_id`, `turn`, `answer`, `error`, `new_messages`, `elapsed`, `usage`, `session_ended`, `pending_tool_calls`; the properties `ok` and `suspended` |
+| `ToolCall` | `id`, `name`, `arguments` (a dict): a call a suspended turn waits on (D3) |
 | `MCPServer` | `url`, `alias`, `token`, `max_retries`, `retry_delay`, `timeout` |
 
 `AgentSpec` checks, when it is built, what every engine relies on:
@@ -72,8 +73,40 @@ object of that backend, passed as `AgentSpec.options` (for Dragon, `DragonAgentO
   for a turn refused, or failed before or outside the engine.
 
 **D3 Status.** A turn's status is its task's final state. `TurnResult` has no status field;
-`ok` is `error is None`. Reserved for the long-tools work: a third outcome, "suspended, a tool
-call pending", as Flowgentic's `Suspended` and `Interrupted`.
+`ok` is `error is None`. A turn the engine ran ends answered, failed, or suspended on tool calls
+for the owner to run (as Flowgentic's `Suspended`).
+
+- A suspended turn ends DONE with `TurnResult.pending_tool_calls` set, so `suspended` is True:
+  one `ToolCall` (`id`, `name`, `arguments`) per call. Its `answer`, `error` and
+  `task["response"]` are `None`. Its `new_messages` end with the assistant's message that made
+  the calls, with the same ids.
+- The agent then waits for the results. Its next turn hands them back: an `AITask` with
+  `prompt=None` and `tool_results`, one tool message per pending call, in any order. The engine
+  adds them to the conversation and goes on in that turn, which ends answered, failed or
+  suspended again; its `new_messages` start after the results.
+- A turn that does not fit ends FAILED without a `TurnResult`, and the agent waits as before: a
+  prompt while the agent waits, results while it waits for none, or results that miss a pending
+  call or name another.
+- An engine that takes `initial_messages` and suspends turns starts an agent whose history ends
+  with tool calls that have no results waiting for those results.
+- Which calls suspend a turn, instead of running in it, is the engine's choice. An engine that
+  never suspends a turn fails every turn with `tool_results`. The Dragon backend never suspends
+  one: Dragon runs an agent's tools inside its turn.
+
+```python
+from rhapsody.api import AITask
+
+turn = await session.submit_tasks([AITask(prompt="Run case 7", agent_id="a0", backend="agents")])
+result = (await turn[0])["return_value"]
+if result.suspended:  # the owner runs the calls, however long they take
+    results = [
+        {"role": "tool", "tool_call_id": call.id, "content": await run_tool(call)}  # your code
+        for call in result.pending_tool_calls
+    ]
+    await session.submit_tasks(
+        [AITask(prompt=None, tool_results=results, agent_id="a0", backend="agents")]
+    )
+```
 
 **D4 IDs.** The owner of the agents (AUTONMI, or a Flowgentic campaign) names them. RHAPSODY uses
 each ID as given and never rewrites it.
@@ -109,7 +142,7 @@ Subclass `AgentBackend` and implement:
 | `start_agents(specs)` | Call `self._check_specs(specs)` first (D4: types and duplicate IDs). Map each spec to the engine; refuse what it cannot honour (D5). Return `{agent_id: exception}` for the agents that did not start. |
 | `stop_agents(agent_ids=None, timeout=None)` | Fail the queued turns with "agent stopped", let running ones finish until `timeout`, and leave every turn ended when it returns. Raise `ValueError` for an unknown ID. |
 | `agent_state(agent_id)`, `agents` | Report `AgentState`: `STARTING`, `ALIVE`, `STOPPING`, `STOPPED`, `DEAD`. |
-| `submit_tasks(tasks)` | Accept turns (`AITask` with `agent_id`), one in flight per agent; report each through `self._callback_func(task, state)`. |
+| `submit_tasks(tasks)` | Accept turns (`AITask` with `agent_id`: a `prompt`, or `tool_results` for an agent that waits, D3), one in flight per agent; report each through `self._callback_func(task, state)`. |
 | `cancel_task(uid)`, `shutdown()`, `state()` | As for every RHAPSODY backend; see D6 for cancel. |
 
 `AgentBackend` already registers the default task states and provides `task_state_cb`,
@@ -136,11 +169,12 @@ class TestMyAgentBackend(AgentBackendConformance):
         await backend.shutdown()
 ```
 
-Two handles are optional. `unsupported` names the optional parts of the contract the engine does
-not implement, and the suite skips their checks: today only `"initial_messages"` (the Dragon
-backend names it until U11). `history(agent_id)` returns the conversation the engine holds for an
-agent; the checks that compare conversations (a starting history kept as given, the round trip of
-`new_messages`) skip without it.
+Some handles are optional. `unsupported` names the optional parts of the contract the engine
+does not implement, and the suite skips their checks: `"initial_messages"` (a starting history)
+and `"suspend"` (suspended turns, D3). The Dragon backend names both. `history(agent_id)` returns
+the conversation the engine holds for an agent; the checks that compare conversations (a starting
+history kept as given, the round trip of `new_messages`) skip without it. An engine that suspends
+turns gives `suspend(prompt)`, which makes the turn with that prompt stop on tool calls.
 
 The suite runs today against the Dragon backend on a fake Dragon Batch runtime and against
 `rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 150 lines with no Dragon: start

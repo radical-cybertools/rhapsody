@@ -6,7 +6,9 @@ engine-only settings go in ``AgentSpec.options``, as a typed options object of t
 example ``DragonAgentOptions``). They import nothing from any engine.
 
 - :class:`AgentSpec`: one agent (id, role, tools, MCP servers, limits, starting history).
-- :class:`TurnResult`: the outcome of one turn (answer, error, messages added, usage).
+- :class:`TurnResult`: the outcome of one turn (answer, error, messages added, usage, and the
+  tool calls a suspended turn waits on).
+- :class:`ToolCall`: a tool call the engine did not run, for the owner to run (D3).
 - :class:`MCPServer`: an MCP server whose tools an agent can call.
 """
 
@@ -16,7 +18,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
 
-__all__ = ["AgentSpec", "MCPServer", "TurnResult"]
+__all__ = ["AgentSpec", "MCPServer", "ToolCall", "TurnResult"]
 
 # Roles a starting history may hold. The system prompt is ``AgentSpec.role``, never a message.
 _HISTORY_ROLES = ("user", "assistant", "tool")
@@ -150,11 +152,46 @@ def _is_name(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+@dataclass(frozen=True)
+class ToolCall:
+    """A tool call the engine did not run: a suspended turn waits for its result (D3).
+
+    The assistant's message that made the call, the last of the turn's ``new_messages``, holds
+    the same call with the same id. The owner runs it and hands its result back in the agent's
+    next turn, as a tool message whose ``tool_call_id`` is ``id``.
+
+    Args:
+        id: The call's id, as the model gave it.
+        name: The tool's name.
+        arguments: The call's arguments, parsed from the model's JSON.
+
+    Raises:
+        ValueError: If ``id`` or ``name`` is not a non-empty string, or ``arguments`` is not a
+            dict.
+    """
+
+    id: str
+    name: str
+    arguments: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for name in ("id", "name"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"ToolCall.{name} must be a non-empty string, got {value!r}")
+        if not isinstance(self.arguments, dict):
+            raise ValueError(
+                f"ToolCall {self.id!r}: arguments must be a dict, got "
+                f"{type(self.arguments).__name__}"
+            )
+
+
 @dataclass
 class TurnResult:
     """The outcome of one turn that the engine ran; the turn task's ``return_value`` (D2).
 
-    A turn's status is its task's final state (D3); ``ok`` says whether ``error`` is unset.
+    A turn's status is its task's final state (D3); ``ok`` says whether ``error`` is unset, and
+    ``suspended`` whether the turn stopped on tool calls for the owner to run.
 
     Args:
         agent_id: The agent that ran the turn.
@@ -167,6 +204,8 @@ class TurnResult:
         elapsed: Seconds the turn took in the engine.
         usage: Token usage under the contract's ``USAGE_KEYS``, or ``None``.
         session_ended: True if the agent's session ended with this turn: no later turn can run.
+        pending_tool_calls: The tool calls the turn stopped on, for the owner to run; empty
+            unless the turn is suspended (D3). The agent's next turn hands back their results.
     """
 
     agent_id: str
@@ -177,8 +216,14 @@ class TurnResult:
     elapsed: float = 0.0
     usage: dict[str, Any] | None = None
     session_ended: bool = False
+    pending_tool_calls: list[ToolCall] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         """True if the turn succeeded (no ``error``)."""
         return self.error is None
+
+    @property
+    def suspended(self) -> bool:
+        """True if the turn stopped on tool calls for the owner to run (D3)."""
+        return bool(self.pending_tool_calls)

@@ -144,6 +144,9 @@ compete for the same pools.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
   False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
   by `AgentSpec.turn_timeout`.
+- **No suspended turns.** Dragon runs an agent's tools inside its turn, so a long tool holds the
+  agent's session until it ends. A turn never ends suspended on tool calls (contract D3), and a
+  turn with `tool_results` is refused.
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
@@ -166,7 +169,7 @@ What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the 
 | The agent's session on the Dragon Batch runtime raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
 | The session was already closed when the turn was sent | `agent '<id>' session ended: <reason>` | DEAD; same |
 | The agent was stopped with the turn queued, or still running at the stop deadline | `agent stopped` | STOPPED |
-| No `agent_id`; a uid still queued or running; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
+| No `agent_id`; a uid still queued or running; `tool_results`; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
 
 A turn submitted while the backend is not running fails with `BackendError`. An agent is in one
 of the `AgentState`s `STARTING`, `ALIVE`, `STOPPING`, `STOPPED` or `DEAD`

@@ -513,6 +513,60 @@ class TestAITaskForAnAgent:
         assert isinstance(reconstructed, AITask)
         assert reconstructed.agent_id == "analyst-0"
 
+    # A turn that hands back tool results (contract D3): no prompt, ``tool_results`` instead.
+
+    RESULTS = [{"role": "tool", "tool_call_id": "call-1", "name": "lookup", "content": "{}"}]
+
+    def test_turn_hands_back_tool_results_instead_of_a_prompt(self):
+        task = AITask(
+            prompt=None, agent_id="analyst-0", backend="agents", tool_results=self.RESULTS
+        )
+
+        assert (task["prompt"], task["tool_results"]) == (None, self.RESULTS)
+
+    def test_a_turn_with_a_prompt_has_no_tool_results(self):
+        assert AITask(prompt="hi", agent_id="analyst-0", backend="agents")["tool_results"] is None
+
+    def test_turn_with_a_prompt_and_tool_results_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="not both"):
+            AITask(prompt="hi", agent_id="analyst-0", backend="agents", tool_results=self.RESULTS)
+
+    def test_turn_with_neither_a_prompt_nor_tool_results_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="prompt is required"):
+            AITask(prompt=None, agent_id="analyst-0", backend="agents")
+
+    def test_tool_results_need_an_agent(self):
+        with pytest.raises(TaskValidationError, match="agent_id"):
+            AITask(prompt=None, backend="llm", tool_results=self.RESULTS)
+
+    @pytest.mark.parametrize(
+        "results",
+        [
+            [],
+            "results",
+            [{"role": "user", "content": "x"}],
+            [{"role": "tool", "content": "x"}],
+            [{"role": "tool", "tool_call_id": "", "content": "x"}],
+            [{"role": "tool", "tool_call_id": "c1", "content": None}],
+            [
+                {"role": "tool", "tool_call_id": "c1", "content": "x"},
+                {"role": "tool", "tool_call_id": "c1", "content": "y"},
+            ],
+        ],
+        ids=["empty", "not-a-list", "not-a-tool", "no-id", "empty-id", "no-content", "id-twice"],
+    )
+    def test_malformed_tool_results_are_rejected(self, results):
+        with pytest.raises(TaskValidationError, match="tool_results"):
+            AITask(prompt=None, agent_id="analyst-0", backend="agents", tool_results=results)
+
+    def test_from_dict_keeps_tool_results(self):
+        original = AITask(
+            prompt=None, agent_id="analyst-0", backend="agents", tool_results=self.RESULTS
+        )
+        reconstructed = rhapsody.BaseTask.from_dict(dict(original))
+        assert isinstance(reconstructed, AITask)
+        assert reconstructed["tool_results"] == self.RESULTS
+
     def test_turn_survives_pickling(self):
         import pickle
 

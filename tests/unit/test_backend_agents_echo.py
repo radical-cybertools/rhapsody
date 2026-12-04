@@ -27,6 +27,7 @@ async def echo_engine():
         max_in_flight=max_in_flight,
         answer=lambda agent_id, prompt: f"{agent_id} re: {prompt}",
         history=backend.history,
+        suspend=backend.suspend,
         unsupported_spec=lambda agent_id: AgentSpec(
             agent_id, mcp_servers=[MCPServer(url="http://localhost:1/mcp", alias="sim")]
         ),

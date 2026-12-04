@@ -693,6 +693,12 @@ class DragonAgentBackend(AgentBackend):
             )
         if uid in self._turns:
             raise TaskExecutionError(uid, "duplicate uid: a turn with this uid is still running")
+        if task.get("tool_results") is not None:
+            raise TaskExecutionError(
+                uid,
+                "no agent on the Dragon backend waits for tool results: Dragon runs an agent's "
+                "tools inside its turn and never suspends one (contract D3)",
+            )
         if not isinstance(task.get("prompt"), str):
             raise TaskExecutionError(uid, "a turn takes one string prompt")
         agent = self._agents.get(agent_id)

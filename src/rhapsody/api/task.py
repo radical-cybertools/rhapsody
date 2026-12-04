@@ -248,7 +248,7 @@ class BaseTask(dict, ABC):
         # None`` (not truthiness) so a present-but-falsy value — e.g. an empty
         # prompt list ``[]`` or empty string — still routes to the right class
         # instead of being treated as absent.
-        if data.get("prompt") is not None:
+        if data.get("prompt") is not None or data.get("tool_results") is not None:
             return AITask(**data)
         elif data.get("executable") is not None or data.get("function") is not None:
             return ComputeTask(**data)
@@ -420,6 +420,8 @@ class AITask(BaseTask):
         top_k: Top-k sampling parameter
         stop_sequences: List of sequences that stop generation
         agent_id: The running agent this task is one turn of, or None for a plain request
+        tool_results: For a turn of an agent, the results of the tool calls its last turn
+            stopped on, in place of a prompt (contract D3)
         response: AI model response (populated after execution)
         usage: Token usage reported by the backend, or None (populated after execution)
 
@@ -430,6 +432,11 @@ class AITask(BaseTask):
         and sampling are fixed when it starts, so ``model``, ``inference_endpoint``,
         ``system_prompt``, ``temperature``, ``max_tokens``, ``top_p``, ``top_k`` and
         ``stop_sequences`` must be unset, and ``backend`` must name the agent backend.
+
+        A turn that ended suspended on tool calls (``TurnResult.pending_tool_calls``) leaves its
+        agent waiting for their results. The agent's next turn hands them back: ``prompt`` is
+        None and ``tool_results`` holds one tool message per call, ``{"role": "tool",
+        "tool_call_id": <the call's id>, "content": <a string>}``.
 
     Note:
         Resource requirements (GPU count, CPU threads, memory, ranks) are backend-specific
@@ -452,7 +459,7 @@ class AITask(BaseTask):
 
     def __init__(
         self,
-        prompt: str,
+        prompt: str | None,
         model: str | None = None,
         inference_endpoint: str | None = None,
         system_prompt: str | None = None,
@@ -464,12 +471,13 @@ class AITask(BaseTask):
         uid: str | None = None,
         backend: str | None = None,
         agent_id: str | None = None,
+        tool_results: list[dict[str, Any]] | None = None,
         **extra_kwargs: Any,
     ):
         """Initialize AI task.
 
         Args:
-            prompt: Input prompt for the model (required)
+            prompt: Input prompt for the model (required; None only with ``tool_results``)
             model: Model identifier (required if inference_endpoint not set)
             inference_endpoint: Direct endpoint URL (alternative to model)
             system_prompt: System-level instructions
@@ -481,6 +489,8 @@ class AITask(BaseTask):
             uid: Unique identifier for the task (auto-generated if not provided)
             backend: Backend to use for task execution (optional; required with agent_id)
             agent_id: The running agent this task is one turn of (see the class docstring)
+            tool_results: For a turn of an agent, tool messages that hand back the results of
+                the tool calls its last turn stopped on, in place of a prompt
             **extra_kwargs: Additional custom fields
 
         Raises:
@@ -498,6 +508,7 @@ class AITask(BaseTask):
             "top_k": top_k,
             "stop_sequences": stop_sequences,
             "agent_id": agent_id,
+            "tool_results": tool_results,
         }
 
         # Initialize base with all fields
@@ -518,12 +529,15 @@ class AITask(BaseTask):
         """
         uid = self.get("uid")
         prompt = self.get("prompt")
+        agent_id = self.get("agent_id")
 
-        # Prompt is required
-        if not prompt:
+        if agent_id is None and self.get("tool_results") is not None:
+            raise TaskValidationError(uid, "tool_results are for a turn of an agent: set agent_id")
+
+        # Prompt is required, except for a turn of an agent that hands back tool results
+        if not prompt and (agent_id is None or self.get("tool_results") is None):
             raise TaskValidationError(uid, "prompt is required")
 
-        agent_id = self.get("agent_id")
         if agent_id is not None:
             self._validate_agent_turn(uid, agent_id, prompt)
             return
@@ -595,13 +609,25 @@ class AITask(BaseTask):
         """Validate an AITask that is one turn of an agent (``agent_id`` set).
 
         Raises:
-            TaskValidationError: If ``agent_id`` is not a non-empty string, ``prompt`` is not
-                one non-empty string, ``backend`` is missing, or a per-request model or
-                sampling field is set.
+            TaskValidationError: If ``agent_id`` is not a non-empty string, the turn has both or
+                neither of ``prompt`` (one non-empty string) and ``tool_results`` (tool messages
+                with distinct ids), ``backend`` is missing, or a per-request model or sampling
+                field is set.
         """
         if not isinstance(agent_id, str) or not agent_id.strip():
             raise TaskValidationError(uid, f"agent_id must be a non-empty string, got {agent_id!r}")
-        if not isinstance(prompt, str):
+        tool_results = self.get("tool_results")
+        if tool_results is not None:
+            if prompt is not None:
+                raise TaskValidationError(
+                    uid,
+                    f"a turn of agent {agent_id!r} sends a prompt or hands back tool_results, "
+                    "not both",
+                )
+            problem = _tool_results_problem(tool_results)
+            if problem is not None:
+                raise TaskValidationError(uid, f"tool_results of agent {agent_id!r}: {problem}")
+        elif not isinstance(prompt, str):
             raise TaskValidationError(
                 uid,
                 f"an AITask for agent {agent_id!r} takes one message: prompt must be a string, "
@@ -624,3 +650,22 @@ class AITask(BaseTask):
         items = [f"{key}={repr(value)}" for key, value in self.items()]
         items_str = ", ".join(items)
         return f"AITask({items_str})"
+
+
+def _tool_results_problem(results: Any) -> str | None:
+    """Why ``results`` cannot hand back tool results, or None if they can (contract D3)."""
+    if not isinstance(results, list) or not results:
+        return "must be a non-empty list of tool messages"
+    seen: set[str] = set()
+    for index, message in enumerate(results):
+        if not isinstance(message, dict) or message.get("role") != "tool":
+            return f"[{index}] is not a tool message (a dict with role 'tool')"
+        call_id = message.get("tool_call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            return f"[{index}] has no tool_call_id"
+        if not isinstance(message.get("content"), str):
+            return f"[{index}] has no string content"
+        if call_id in seen:
+            return f"[{index}] answers tool call {call_id!r} a second time"
+        seen.add(call_id)
+    return None

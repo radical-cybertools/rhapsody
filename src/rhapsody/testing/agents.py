@@ -46,6 +46,7 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
 from rhapsody.api import AITask
 from rhapsody.api import Session
 from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents.config import ToolCall
 from rhapsody.backends.agents.config import TurnResult
 from rhapsody.backends.agents.contract import USAGE_KEYS
 from rhapsody.backends.agents.contract import AgentBackend
@@ -92,18 +93,23 @@ PENDING_TOOL_CALLS = [
 class AgentEngine(Protocol):
     """What the suite needs from one engine besides the backend.
 
-    ``unsupported`` and ``history`` are optional: an engine without ``unsupported`` implements
-    every optional part, and the checks that need ``history`` skip without it.
+    ``unsupported``, ``history`` and ``suspend`` are optional: an engine without ``unsupported``
+    implements every optional part, the checks that need ``history`` skip without it, and an
+    engine that implements ``"suspend"`` gives ``suspend``.
     """
 
     backend: AgentBackend  # running, named "agents"
 
     #: The optional parts of the contract the engine does not implement; the suite skips their
-    #: checks. ``"initial_messages"``: it refuses a starting history (D5).
+    #: checks. ``"initial_messages"``: it refuses a starting history (D5). ``"suspend"``: it never
+    #: ends a turn suspended on tool calls (D3).
     unsupported: frozenset[str]
 
     def history(self, agent_id: str) -> list[dict]:
         """The conversation the engine holds for the agent: chat messages, no system prompt."""
+
+    def suspend(self, prompt: str) -> None:
+        """Make the turn with ``prompt`` stop on tool calls for the owner to run (D3)."""
 
     def hold(self, prompt: str) -> Callable[[], None]:
         """Make the turn with ``prompt`` wait once it is running; return what releases it."""
@@ -130,6 +136,19 @@ async def wait_until(condition, timeout: float = 10.0) -> None:
 
 def turn(uid: str, agent_id: str, prompt: str | None = None) -> AITask:
     return AITask(prompt=prompt or uid, uid=uid, backend="agents", agent_id=agent_id)
+
+
+def results_turn(uid: str, agent_id: str, results: list[dict]) -> AITask:
+    """A turn that hands back tool results instead of a prompt (D3)."""
+    return AITask(prompt=None, uid=uid, backend="agents", agent_id=agent_id, tool_results=results)
+
+
+def results_for(calls: list[ToolCall]) -> list[dict]:
+    """One tool message per call, as an owner that ran them sends them back."""
+    return [
+        {"role": "tool", "tool_call_id": c.id, "name": c.name, "content": f"ran {c.id}"}
+        for c in calls
+    ]
 
 
 async def settle(futures: list) -> None:
@@ -364,7 +383,7 @@ class AgentBackendConformance:
     async def test_start_from_a_history_that_ends_with_tool_calls_pending(self, engine):
         """A conversation saved while a turn waited for tool results starts.
 
-        What its next turn sends back is the suspended-turn outcome D3 reserves; not checked here.
+        How its next turn hands back the results (D3) is checked with the suspended turns.
         """
         skip_unless_implemented(engine, "initial_messages")
         backend = engine.backend
@@ -406,3 +425,101 @@ class AgentBackendConformance:
 
         assert engine.history("a0") == saved
         assert engine.history("a1") == saved
+
+    # ----------------------------------------------------------------------- suspended turns (D3)
+
+    async def test_a_turn_suspends_and_the_next_hands_back_the_results(self, engine, session):
+        skip_unless_implemented(engine, "suspend")
+        await engine.backend.start_agents([AgentSpec("a0")])
+        engine.suspend("needs a tool")
+        first = turn("t0", "a0", "needs a tool")
+        await settle(await session.submit_tasks([first]))
+
+        result = first["return_value"]
+        assert first["state"] == "DONE"
+        assert first["response"] is None
+        assert tuple(first["usage"]) == USAGE_KEYS
+        assert result.suspended
+        assert result.ok
+        assert (result.answer, result.error) == (None, None)
+        calls = result.pending_tool_calls
+        assert calls
+        assert all(type(call) is ToolCall for call in calls)
+        assert len({call.id for call in calls}) == len(calls)
+        made = result.new_messages[-1]  # the assistant's message that made the calls
+        assert made["role"] == "assistant"
+        assert [(c["id"], c["function"]["name"]) for c in made["tool_calls"]] == [
+            (call.id, call.name) for call in calls
+        ]
+
+        second = results_turn("t1", "a0", results_for(calls))
+        await settle(await session.submit_tasks([second]))
+
+        resumed = second["return_value"]
+        assert second["state"] == "DONE"
+        assert (resumed.turn, resumed.suspended, resumed.ok) == (1, False, True)
+        assert isinstance(resumed.answer, str)
+        assert second["response"] == resumed.answer
+
+    async def test_a_waiting_agent_fails_turns_that_do_not_hand_back_each_result(
+        self, engine, session
+    ):
+        """A prompt, an unknown id or an extra result fails; the agent keeps waiting."""
+        skip_unless_implemented(engine, "suspend")
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        engine.suspend("needs a tool")
+        first = turn("t0", "a0", "needs a tool")
+        await settle(await session.submit_tasks([first]))
+        calls = first["return_value"].pending_tool_calls
+        results = results_for(calls)
+        extra = {"role": "tool", "tool_call_id": "not-a-pending-call", "content": "x"}
+        wrong = [
+            turn("t1", "a0", "a new question"),
+            results_turn("t2", "a0", [extra, *results[1:]]),
+            results_turn("t3", "a0", [*results, extra]),
+        ]
+        right = results_turn("t4", "a0", results)
+
+        await settle(await session.submit_tasks([*wrong, right]))
+
+        for task in wrong:
+            assert task["state"] == "FAILED"
+            assert task.get("return_value") is None
+        assert right["state"] == "DONE"
+        assert right["return_value"].turn == 1
+        assert backend.agent_state("a0") is AgentState.ALIVE
+
+    async def test_tool_results_for_an_agent_that_waits_for_none_fail(self, engine, session):
+        """Every engine: an engine that never suspends has no agent waiting for results."""
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        results = [{"role": "tool", "tool_call_id": "call-1", "content": "x"}]
+        stray = results_turn("t0", "a0", results)
+        after = turn("t1", "a0", "hello")
+
+        await settle(await session.submit_tasks([stray, after]))
+
+        assert stray["state"] == "FAILED"
+        assert stray.get("return_value") is None
+        assert after["state"] == "DONE"
+        assert after["return_value"].turn == 0
+        assert backend.agent_state("a0") is AgentState.ALIVE
+
+    async def test_an_agent_started_from_tool_calls_pending_waits_for_their_results(
+        self, engine, session
+    ):
+        skip_unless_implemented(engine, "initial_messages")
+        skip_unless_implemented(engine, "suspend")
+        history = copy.deepcopy([*FOREIGN_HISTORY, *PENDING_TOOL_CALLS])
+        await engine.backend.start_agents([AgentSpec("a0", initial_messages=history)])
+        pending = history[-1]["tool_calls"][0]
+        prompt = turn("t0", "a0", "a new question")
+        results = [{"role": "tool", "tool_call_id": pending["id"], "content": "converged"}]
+        resumed = results_turn("t1", "a0", results)
+
+        await settle(await session.submit_tasks([prompt, resumed]))
+
+        assert prompt["state"] == "FAILED"
+        assert resumed["state"] == "DONE"
+        assert (resumed["return_value"].turn, resumed["return_value"].suspended) == (0, False)

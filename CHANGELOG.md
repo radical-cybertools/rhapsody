@@ -20,6 +20,12 @@
     `DragonAgentBackend` leaves out a prompt that Dragon's own result starts with.
   - `AgentSpec` refuses a history whose tool calls lack an `id` or a function name, or whose
     tool messages lack a `tool_call_id`.
+- **Suspended turns in the agent contract (D3)** (experimental; new public API:
+  `rhapsody.backends.agents.ToolCall`, `TurnResult.pending_tool_calls` and `suspended`,
+  `AITask(tool_results=...)`). A turn may end DONE suspended on tool calls for the owner to run;
+  the agent's next turn hands back their results as `tool_results`, with `prompt=None`.
+  `EchoAgentBackend` implements it, and the conformance suite checks it for engines that do. The
+  Dragon backend never suspends a turn and refuses a turn with `tool_results`.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a
