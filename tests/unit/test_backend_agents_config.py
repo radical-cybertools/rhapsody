@@ -252,6 +252,26 @@ def test_a_turn_with_pending_tool_calls_is_suspended_and_ok():
     assert result.pending_tool_calls[0].arguments == {"run": 12}
 
 
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"answer": "done"}, "no answer"),
+        ({"error": "model error"}, "no answer"),
+        ({"session_ended": True}, "session"),
+        ({"pending_tool_calls": [ToolCall("c1", "f"), ToolCall("c1", "g")]}, "repeat"),
+        ({"pending_tool_calls": [{"id": "c1", "name": "f"}]}, "ToolCall"),
+    ],
+    ids=["answer", "error", "session-ended", "repeated-id", "not-a-tool-call"],
+)
+def test_a_suspended_turn_result_has_no_answer_and_distinct_calls(fields, match):
+    """D3: a turn with pending tool calls ended neither answered nor failed, and its agent waits."""
+    suspended = {"agent_id": "a0", "turn": 0, "answer": None, "error": None}
+    suspended["pending_tool_calls"] = [ToolCall("c1", "f"), ToolCall("c2", "f")]
+
+    with pytest.raises(ValueError, match=match):
+        TurnResult(**{**suspended, **fields})
+
+
 def test_tool_call_arguments_default_to_none_given():
     assert ToolCall(id="c1", name="ping").arguments == {}
 

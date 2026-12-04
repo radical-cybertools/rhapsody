@@ -69,11 +69,13 @@ class AgentSpec:
         turn_timeout: Seconds one turn may take; ``None`` means no limit.
         initial_messages: The conversation the agent starts from, for example a saved one: user,
             assistant and tool messages, in order, as chat-message dicts. A saved conversation is
-            each turn's prompt, as a user message, then its ``TurnResult.new_messages``, fed back
-            in as they are. The backend keeps the messages as given, tool-call ids included, even
-            those of another engine, and the last assistant message may have tool calls with no
-            results yet. Empty means a new conversation. A backend that cannot start from a
-            history refuses a non-empty one (D5).
+            each turn's input (its prompt as a user message, or the tool results it handed back,
+            D3), then its ``TurnResult.new_messages``, fed back in as they are. The backend keeps
+            the messages as given, tool-call ids included, even those of another engine. The
+            last assistant message may have tool calls with no results yet: an engine that
+            suspends turns then waits for them, and one that never does refuses the history
+            (D3). Empty means a new conversation. A backend that cannot start from a history
+            refuses a non-empty one (D5).
         options: Settings only one engine has, as that backend's options type; ``None`` means
             the backend's defaults.
 
@@ -152,7 +154,7 @@ def _is_name(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-@dataclass(frozen=True)
+@dataclass
 class ToolCall:
     """A tool call the engine did not run: a suspended turn waits for its result (D3).
 
@@ -163,7 +165,7 @@ class ToolCall:
     Args:
         id: The call's id, as the model gave it.
         name: The tool's name.
-        arguments: The call's arguments, parsed from the model's JSON.
+        arguments: The call's arguments: the model's JSON, parsed as an object.
 
     Raises:
         ValueError: If ``id`` or ``name`` is not a non-empty string, or ``arguments`` is not a
@@ -196,16 +198,20 @@ class TurnResult:
     Args:
         agent_id: The agent that ran the turn.
         turn: The turn's index since this start of the agent, from 0 (D4).
-        answer: The final answer, or ``None`` if the turn failed.
+        answer: The final answer, or ``None`` if the turn failed or is suspended.
         error: Why the turn failed, or ``None``.
-        new_messages: The messages the turn added to the conversation after its prompt: the
-            assistant's tool calls, the tools' results and the final answer. The prompt is not
-            one of them.
+        new_messages: The messages the turn added to the conversation after its input, its
+            prompt or the tool results it handed back (D3): the assistant's tool calls, the
+            results of the tools it ran and the final answer. The input is not one of them.
         elapsed: Seconds the turn took in the engine.
         usage: Token usage under the contract's ``USAGE_KEYS``, or ``None``.
         session_ended: True if the agent's session ended with this turn: no later turn can run.
         pending_tool_calls: The tool calls the turn stopped on, for the owner to run; empty
             unless the turn is suspended (D3). The agent's next turn hands back their results.
+
+    Raises:
+        ValueError: If ``pending_tool_calls`` are set and are not ``ToolCall`` objects with
+            distinct ids, or the turn also has an answer, an error or ``session_ended`` (D3).
     """
 
     agent_id: str
@@ -217,6 +223,20 @@ class TurnResult:
     usage: dict[str, Any] | None = None
     session_ended: bool = False
     pending_tool_calls: list[ToolCall] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        calls = self.pending_tool_calls
+        if not calls:
+            return
+        if not all(isinstance(call, ToolCall) for call in calls):
+            raise ValueError("TurnResult.pending_tool_calls must hold ToolCall objects")
+        ids = [call.id for call in calls]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"TurnResult.pending_tool_calls repeat an id: {ids}")
+        if self.answer is not None or self.error is not None:
+            raise ValueError("a suspended turn has no answer and no error (D3)")
+        if self.session_ended:
+            raise ValueError("a suspended turn waits for results, so its session goes on (D3)")
 
     @property
     def ok(self) -> bool:

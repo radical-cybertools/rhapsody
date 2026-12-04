@@ -49,12 +49,14 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, ToolCall, TurnResult
   `content: None`, or no `content`, with `tool_calls`; each call has an `id` and a function
   name. A tool message has a `tool_call_id` and may carry `name`.
 
-A turn's `TurnResult.new_messages` are the messages it added after its prompt: the assistant's tool
-calls, the tools' results and the final answer. So an owner saves a conversation as each turn's
-prompt, as a user message, then its `new_messages`, and an agent started with that as
-`initial_messages` holds the same conversation. A backend keeps the messages as given: tool-call
-ids from another engine stay as they are, and the last assistant message may have tool calls
-whose results have not come yet.
+A turn's `TurnResult.new_messages` are the messages it added after its input: its prompt, or the
+tool results it handed back (D3). They hold the assistant's tool calls, the results of the tools
+it ran and the final answer. So an owner saves a conversation as each turn's input (its prompt
+as a user message, or its `tool_results` as given), then its `new_messages`, and an agent started
+with that as `initial_messages` holds the same conversation. A backend keeps the messages as
+given: tool-call ids from another engine stay as they are. The last assistant message may have
+tool calls whose results have not come yet: an engine that suspends turns then waits for them,
+and one that never does refuses the history (D3).
 
 ## The decisions
 
@@ -78,20 +80,30 @@ for the owner to run (as Flowgentic's `Suspended`).
 
 - A suspended turn ends DONE with `TurnResult.pending_tool_calls` set, so `suspended` is True:
   one `ToolCall` (`id`, `name`, `arguments`) per call. Its `answer`, `error` and
-  `task["response"]` are `None`. Its `new_messages` end with the assistant's message that made
-  the calls, with the same ids.
-- The agent then waits for the results. Its next turn hands them back: an `AITask` with
-  `prompt=None` and `tool_results`, one tool message per pending call, in any order. The engine
-  adds them to the conversation and goes on in that turn, which ends answered, failed or
+  `task["response"]` are `None`, and `session_ended` is False. Its `new_messages` end with the
+  assistant's message that made the calls, then the results of those the engine ran: the
+  pending calls are that message's calls with no result, with the same ids.
+- A pending call's id is unique within the agent's conversation, also after a restart from it,
+  so a result never matches a later call. `arguments` are the model's JSON, parsed as an object:
+  an engine suspends only on a call whose arguments parse as one, and never puts `{}` in their
+  place.
+- The agent then waits for the results, for as long as the owner takes: `turn_timeout` bounds a
+  turn, not the wait. Its next turn hands them back: an `AITask` with `prompt=None` and
+  `tool_results`, one tool message per pending call, in any order. It is a new task with a new
+  `uid`: a `Session` takes a task with the suspended turn's `uid` for that turn again. The engine
+  adds the results to the conversation and goes on in that turn, which ends answered, failed or
   suspended again; its `new_messages` start after the results.
 - A turn that does not fit ends FAILED without a `TurnResult`, and the agent waits as before: a
   prompt while the agent waits, results while it waits for none, or results that miss a pending
-  call or name another.
+  call or name another. Whether a turn fits is decided when it runs, after the agent's earlier
+  turns, so a prompt queued behind a turn that suspends fails.
 - An engine that takes `initial_messages` and suspends turns starts an agent whose history ends
-  with tool calls that have no results waiting for those results.
+  with tool calls that have no results waiting for those results. An engine that never suspends
+  a turn refuses such a history (D5): no turn could hand the results back.
 - Which calls suspend a turn, instead of running in it, is the engine's choice. An engine that
   never suspends a turn fails every turn with `tool_results`. The Dragon backend never suspends
   one: Dragon runs an agent's tools inside its turn.
+- Flowgentic's `Interrupted` (a stop for a person's input, not a tool call) stays reserved.
 
 ```python
 from rhapsody.api import AITask
@@ -174,11 +186,12 @@ does not implement, and the suite skips their checks: `"initial_messages"` (a st
 and `"suspend"` (suspended turns, D3). The Dragon backend names both. `history(agent_id)` returns
 the conversation the engine holds for an agent; the checks that compare conversations (a starting
 history kept as given, the round trip of `new_messages`) skip without it. An engine that suspends
-turns gives `suspend(prompt)`, which makes the turn with that prompt stop on tool calls.
+turns gives `suspend(prompt)`, which makes the turn with that prompt stop on two tool calls or
+more; an engine that does not names `"suspend"`.
 
 The suite runs today against the Dragon backend on a fake Dragon Batch runtime and against
-`rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 150 lines with no Dragon: start
-from it. RHAPSODY's `tests/unit/test_backend_agents_echo.py` shows its `engine` fixture.
+`rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 280 lines with no Dragon:
+start from it. `EchoAgentBackend(suspends=False)` is an engine that never suspends a turn. RHAPSODY's `tests/unit/test_backend_agents_echo.py` shows its `engine` fixture.
 
 ## How a Flowgentic backend would plug in
 
@@ -186,8 +199,9 @@ There are two ways to combine Flowgentic and RHAPSODY; this contract serves both
 
 - **Flowgentic as the owner above RHAPSODY**. Flowgentic keeps the agent's
   identity, state and policy, and sends each turn to RHAPSODY as `AITask(agent_id)`, on whichever
-  engine is configured. It saves `TurnResult.new_messages` and restarts or resumes an agent with
-  `AgentSpec.initial_messages`, once per start, not every turn.
+  engine is configured. It saves each turn's input and its `TurnResult.new_messages`, and
+  restarts or resumes an agent with them as `AgentSpec.initial_messages`, once per start, not
+  every turn.
 - **Flowgentic as a second agent backend.** A `FlowgenticAgentBackend(AgentBackend)` in
   Flowgentic's package runs each turn with Flowgentic's loop (`LoopRunner` or LangGraph). It maps
   `AgentSpec` to its own agent definition, `options` to a `FlowgenticAgentOptions` of its own, and

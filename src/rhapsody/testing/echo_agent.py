@@ -11,7 +11,8 @@ tools: a spec with ``tools`` or ``mcp_servers`` is refused for that agent (D5). 
 A suspending prompt (:meth:`suspend`) makes its turn stop on two tool calls for the owner to run
 (D3); the agent's next turn hands back their results and is answered
 ``"<agent_id> re: <result>; <result>"``. An agent started from a history whose last assistant
-message has tool calls with no results waits for those results.
+message has tool calls with no results waits for those results. With ``suspends=False`` it is an
+engine that never suspends a turn, and refuses such a history (D3, D5).
 """
 
 from __future__ import annotations
@@ -43,12 +44,13 @@ class _Agent:
 
 
 class EchoAgentBackend(AgentBackend):
-    def __init__(self, name: str = "agents") -> None:
+    def __init__(self, name: str = "agents", *, suspends: bool = True) -> None:
         super().__init__(name)
         self._agents: dict[str, _Agent] = {}
         self._state = "running"
         self.gates: dict[str, asyncio.Event] = {}
         self.started: set[tuple[str, str]] = set()
+        self.suspends = suspends
         self.suspending: set[str] = set()
 
     def hold(self, prompt: str) -> asyncio.Event:
@@ -57,6 +59,8 @@ class EchoAgentBackend(AgentBackend):
 
     def suspend(self, prompt: str) -> None:
         """Make the turn with ``prompt`` stop on two tool calls for the owner to run (D3)."""
+        if not self.suspends:
+            raise RuntimeError(f"agent backend {self.name!r} never suspends a turn")
         self.suspending.add(prompt)
 
     def history(self, agent_id: str) -> list[dict]:
@@ -82,7 +86,19 @@ class EchoAgentBackend(AgentBackend):
             elif spec.tools is not None or spec.mcp_servers:
                 failures[spec.agent_id] = NotImplementedError("EchoAgentBackend runs no tools (D5)")
             else:
-                self._agents[spec.agent_id] = _Agent(spec)
+                try:
+                    agent = _Agent(spec)
+                except ValueError as exc:  # a pending call it cannot hand to the owner
+                    failures[spec.agent_id] = exc
+                    continue
+                if agent.pending and not self.suspends:
+                    failures[spec.agent_id] = NotImplementedError(
+                        f"agent {spec.agent_id!r}: its history ends with tool calls that have no "
+                        "results, and this backend never suspends a turn, so no turn could hand "
+                        "them back (D3)"
+                    )
+                else:
+                    self._agents[spec.agent_id] = agent
         return failures
 
     async def stop_agents(self, agent_ids=None, timeout=None) -> dict[str, BaseException]:
@@ -145,8 +161,9 @@ class EchoAgentBackend(AgentBackend):
             pending: list[ToolCall] = []
             if results is None and prompt in self.suspending:
                 answer = None
+                # Ids unique within the conversation, also after a restart from it (D3).
                 pending = [
-                    ToolCall(f"{agent_id}-t{agent.turns}-c{k}", name, {"prompt": prompt})
+                    ToolCall(f"{agent_id}-m{sent}-c{k}", name, {"prompt": prompt})
                     for k, name in enumerate(("lookup", "simulate"))
                 ]
                 new = [{"role": "assistant", "content": None, "tool_calls": _calls_of(pending)}]
@@ -236,13 +253,19 @@ def _pending_calls(history: list[dict]) -> list[ToolCall]:
 
 
 def _arguments(call: dict) -> dict:
+    """The call's arguments as a dict; never ``{}`` in place of arguments it cannot read (D3)."""
     arguments = call["function"].get("arguments") or {}
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)
         except ValueError:
-            return {}
-    return arguments if isinstance(arguments, dict) else {}
+            arguments = None
+    if not isinstance(arguments, dict):
+        raise ValueError(
+            f"tool call {call['id']!r} has arguments that are not a JSON object, so the agent "
+            "cannot wait for its result (D3)"
+        )
+    return arguments
 
 
 def _calls_of(calls: list[ToolCall]) -> list[dict]:

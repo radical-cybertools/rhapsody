@@ -115,7 +115,10 @@ if __name__ == "__main__":
     fields (`model`, `inference_endpoint`, `system_prompt`, `temperature`, `max_tokens`,
     `top_p`, `top_k`, `stop_sequences`) unset, because the agent's model, role and sampling are
     fixed when it starts; the constructor refuses it otherwise. `DragonVllmInferenceBackend`
-    reports such a task FAILED, with the reason, without sending it to the model.
+    reports such a task FAILED, with the reason, without sending it to the model. A turn may
+    also end suspended on tool calls for the owner to run: `response` is then None, and the
+    agent's next turn hands back their results as `AITask(prompt=None, tool_results=[...],
+    agent_id=..., backend=...)` (D3 in [Agent backends](../execution/agent-backends.md)).
 
 ### Configuration
 

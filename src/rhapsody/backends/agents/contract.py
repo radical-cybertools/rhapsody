@@ -32,21 +32,32 @@ tool calls for the owner to run (as Flowgentic's ``Suspended``).
 
 - A suspended turn ends DONE with ``TurnResult.pending_tool_calls`` set, so ``suspended`` is True:
   one :class:`~rhapsody.backends.agents.config.ToolCall` (``id``, ``name``, ``arguments``) per
-  call. Its ``answer``, ``error`` and ``task["response"]`` are None. Its ``new_messages`` end with
-  the assistant's message that made the calls, with the same ids.
-- The agent then waits for the results. Its next turn hands them back: an ``AITask`` with
-  ``prompt=None`` and ``tool_results``, one tool message per pending call (``{"role": "tool",
-  "tool_call_id": <id>, "content": <str>}``), in any order. The engine adds them to the
+  call. Its ``answer``, ``error`` and ``task["response"]`` are None, and ``session_ended`` is
+  False. Its ``new_messages`` end with the assistant's message that made the calls, then the
+  results of those the engine ran: the pending calls are that message's calls with no result,
+  with the same ids.
+- A pending call's id is unique within the agent's conversation, also after a restart from it,
+  so a result never matches a later call. ``arguments`` are the model's JSON, parsed as an
+  object: an engine suspends only on a call whose arguments parse as one, and never puts ``{}``
+  in their place.
+- The agent then waits for the results, for as long as the owner takes: ``turn_timeout`` bounds
+  a turn, not the wait. Its next turn hands them back: an ``AITask`` with ``prompt=None`` and
+  ``tool_results``, one tool message per pending call (``{"role": "tool", "tool_call_id": <id>,
+  "content": <str>}``), in any order. It is a new task with a new ``uid``: a ``Session`` takes a
+  task with the suspended turn's ``uid`` for that turn again. The engine adds the results to the
   conversation and goes on in that turn, which ends answered, failed or suspended again; its
   ``new_messages`` start after the results.
 - A turn that does not fit ends FAILED without a ``TurnResult``, and the agent waits as before: a
   prompt while the agent waits, results while it waits for none, or results that miss a pending
-  call or name another.
+  call or name another. Whether a turn fits is decided when it runs, after the agent's earlier
+  turns, so a prompt queued behind a turn that suspends fails.
 - An engine that takes ``initial_messages`` and suspends turns starts an agent whose history ends
-  with tool calls that have no results waiting for those results.
+  with tool calls that have no results waiting for those results. An engine that never suspends a
+  turn refuses such a history (D5): no turn could hand the results back.
 - Which calls suspend a turn, instead of running in it, is the engine's choice. An engine that
   never suspends a turn fails every turn with ``tool_results``. The Dragon backend never suspends
   one: Dragon runs an agent's tools inside its turn.
+- Flowgentic's ``Interrupted`` (a stop for a person's input, not a tool call) stays reserved.
 
 **D4 IDs.** The owner of the agents (AUTONMI, or a Flowgentic campaign) names them, and RHAPSODY
 uses each ID as given. It never rewrites or salts an ID: an ID must stay the same across

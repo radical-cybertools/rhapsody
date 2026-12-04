@@ -470,8 +470,9 @@ class DragonVllmInferenceBackend(BaseBackend):
     async def submit_tasks(self, tasks: list[dict]) -> None:
         """Submit AITask objects for inference.
 
-        Each task is decomposed into prompts and added to the batching queue. An ``AITask`` always
-        has a prompt (its constructor refuses an empty one); a plain dict task is not validated.
+        Each task is decomposed into prompts and added to the batching queue. An ``AITask``
+        without ``agent_id`` always has a prompt (its constructor refuses an empty one); a plain
+        dict task is not validated.
         A task with ``agent_id`` is one turn of an agent and belongs to an agent backend: it is
         reported FAILED, with the reason, and never reaches the model.
         """

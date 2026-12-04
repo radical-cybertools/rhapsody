@@ -26,6 +26,13 @@
   the agent's next turn hands back their results as `tool_results`, with `prompt=None`.
   `EchoAgentBackend` implements it, and the conformance suite checks it for engines that do. The
   Dragon backend never suspends a turn and refuses a turn with `tool_results`.
+  - An owner saves a conversation as each turn's input, its prompt or its `tool_results`, then its
+    `new_messages`.
+  - An engine's conformance fixture names `"suspend"` in `unsupported`, or gives
+    `suspend(prompt)`. An engine that takes a starting history but never suspends a turn refuses
+    a history that ends with tool calls pending; `EchoAgentBackend(suspends=False)` is one.
+  - `TurnResult` refuses pending tool calls with an answer, an error, `session_ended` or a
+    repeated id.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a

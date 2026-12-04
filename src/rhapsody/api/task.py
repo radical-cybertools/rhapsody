@@ -255,7 +255,8 @@ class BaseTask(dict, ABC):
         else:
             raise TaskValidationError(
                 data.get("uid"),
-                "Cannot determine task type: must have 'prompt' (AITask) or 'executable'/'function' (ComputeTask)",
+                "Cannot determine task type: must have 'prompt' or 'tool_results' (AITask) or "
+                "'executable'/'function' (ComputeTask)",
             )
 
     def __repr__(self) -> str:
@@ -436,7 +437,9 @@ class AITask(BaseTask):
         A turn that ended suspended on tool calls (``TurnResult.pending_tool_calls``) leaves its
         agent waiting for their results. The agent's next turn hands them back: ``prompt`` is
         None and ``tool_results`` holds one tool message per call, ``{"role": "tool",
-        "tool_call_id": <the call's id>, "content": <a string>}``.
+        "tool_call_id": <the call's id>, "content": <a string>}``. It is a new task, with a new
+        ``uid``: a ``Session`` takes a task with the suspended turn's ``uid`` for that turn
+        again.
 
     Note:
         Resource requirements (GPU count, CPU threads, memory, ranks) are backend-specific
@@ -459,7 +462,7 @@ class AITask(BaseTask):
 
     def __init__(
         self,
-        prompt: str | None,
+        prompt: str | list[str] | None,
         model: str | None = None,
         inference_endpoint: str | None = None,
         system_prompt: str | None = None,

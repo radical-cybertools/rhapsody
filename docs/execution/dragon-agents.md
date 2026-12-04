@@ -141,12 +141,12 @@ compete for the same pools.
 - **One turn per agent in Dragon.** Later turns of the same agent wait in the backend, in submit
   order, and each is sent when the previous one ends. Agents run in parallel with each other. A
   queued turn is already reported RUNNING.
-- **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
-  False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
-  by `AgentSpec.turn_timeout`.
 - **No suspended turns.** Dragon runs an agent's tools inside its turn, so a long tool holds the
   agent's session until it ends. A turn never ends suspended on tool calls (contract D3), and a
   turn with `tool_results` is refused.
+- **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
+  False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
+  by `AgentSpec.turn_timeout`.
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn

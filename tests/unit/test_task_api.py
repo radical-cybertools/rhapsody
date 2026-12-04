@@ -567,6 +567,10 @@ class TestAITaskForAnAgent:
         assert isinstance(reconstructed, AITask)
         assert reconstructed["tool_results"] == self.RESULTS
 
+    def test_from_dict_names_tool_results_when_it_cannot_tell_the_type(self):
+        with pytest.raises(TaskValidationError, match="tool_results"):
+            rhapsody.BaseTask.from_dict({"uid": "t0", "agent_id": "analyst-0"})
+
     def test_turn_survives_pickling(self):
         import pickle
 
