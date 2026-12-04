@@ -17,6 +17,10 @@ package::
             yield MyEngineHandles(backend)  # an AgentEngine
             await backend.shutdown()
 
+Some parts of the contract are optional: an engine names those it does not implement in
+``AgentEngine.unsupported``, and the suite skips their checks. Checks that compare conversations
+need ``AgentEngine.history``, and skip without it.
+
 RHAPSODY runs it against the Dragon backend on a fake Batch and against
 :class:`rhapsody.testing.echo_agent.EchoAgentBackend`, a small engine with no Dragon. It needs
 pytest and pytest-asyncio: ``pip install 'rhapsody-py[testing]'``.
@@ -25,6 +29,7 @@ pytest and pytest-asyncio: ``pip install 'rhapsody-py[testing]'``.
 from __future__ import annotations
 
 import asyncio
+import copy
 import time
 from types import SimpleNamespace
 from typing import Callable
@@ -48,11 +53,57 @@ from rhapsody.backends.agents.contract import AgentState
 
 TURN_TIMEOUT = 30.0
 
+# A conversation another engine recorded: its tool-call ids are not this engine's, and its first
+# assistant message has tool calls and no content.
+FOREIGN_HISTORY = [
+    {"role": "user", "content": "Did run 12 converge?"},
+    {
+        "role": "assistant",
+        "content": None,
+        "tool_calls": [
+            {
+                "id": "toolu_01XyZ9",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": '{"run": 12}'},
+            }
+        ],
+    },
+    {"role": "tool", "tool_call_id": "toolu_01XyZ9", "name": "lookup", "content": '{"ok": true}'},
+    {"role": "assistant", "content": "Run 12 converged."},
+]
+
+# The end of a conversation whose last turn stopped on a tool call: the call has no result yet,
+# and the assistant's message has no "content" key at all.
+PENDING_TOOL_CALLS = [
+    {"role": "user", "content": "Now run 13."},
+    {
+        "role": "assistant",
+        "tool_calls": [
+            {
+                "id": "call-7f3a",
+                "type": "function",
+                "function": {"name": "simulate", "arguments": '{"run": 13}'},
+            }
+        ],
+    },
+]
+
 
 class AgentEngine(Protocol):
-    """What the suite needs from one engine besides the backend."""
+    """What the suite needs from one engine besides the backend.
+
+    ``unsupported`` and ``history`` are optional: an engine without ``unsupported`` implements
+    every optional part, and the checks that need ``history`` skip without it.
+    """
 
     backend: AgentBackend  # running, named "agents"
+
+    #: The optional parts of the contract the engine does not implement; the suite skips their
+    #: checks. ``"initial_messages"``: it refuses a starting history (D5).
+    unsupported: frozenset[str]
+
+    def history(self, agent_id: str) -> list[dict]:
+        """The conversation the engine holds for the agent: chat messages, no system prompt."""
 
     def hold(self, prompt: str) -> Callable[[], None]:
         """Make the turn with ``prompt`` wait once it is running; return what releases it."""
@@ -84,6 +135,16 @@ def turn(uid: str, agent_id: str, prompt: str | None = None) -> AITask:
 async def settle(futures: list) -> None:
     """Wait for every turn; failures stay on the tasks (``state``, ``exception``)."""
     await asyncio.wait_for(asyncio.gather(*futures, return_exceptions=True), TURN_TIMEOUT)
+
+
+def implements(engine, part: str) -> bool:
+    """False if the engine names ``part`` in its ``unsupported`` set."""
+    return part not in getattr(engine, "unsupported", frozenset())
+
+
+def skip_unless_implemented(engine, part: str) -> None:
+    if not implements(engine, part):
+        pytest.skip(f"the engine does not implement {part}")
 
 
 class AgentBackendConformance:
@@ -269,3 +330,67 @@ class AgentBackendConformance:
 
         assert cancelled in (True, False)
         assert task["state"] == ("CANCELED" if cancelled else "DONE")
+
+    # ----------------------------------------------------------------------- starting history
+
+    async def test_an_engine_without_initial_messages_refuses_them(self, engine):
+        """D5: an engine that does not implement ``initial_messages`` refuses them at start."""
+        if implements(engine, "initial_messages"):
+            pytest.skip("the engine takes a starting history")
+        spec = AgentSpec("a0", initial_messages=copy.deepcopy(FOREIGN_HISTORY))
+
+        failures = await engine.backend.start_agents([spec])
+
+        assert set(failures) == {"a0"}
+        assert isinstance(failures["a0"], NotImplementedError)
+
+    async def test_start_from_another_engines_history_keeps_it_as_given(self, engine, session):
+        """Tool-call ids from another engine are kept, and turns count again from 0 (D4)."""
+        skip_unless_implemented(engine, "initial_messages")
+        backend = engine.backend
+        spec = AgentSpec("a0", initial_messages=copy.deepcopy(FOREIGN_HISTORY))
+
+        assert await backend.start_agents([spec]) == {}
+        assert backend.agent_state("a0") is AgentState.ALIVE
+        if hasattr(engine, "history"):
+            assert engine.history("a0") == FOREIGN_HISTORY
+        task = turn("t0", "a0", "And run 13?")
+        await settle(await session.submit_tasks([task]))
+
+        assert task["state"] == "DONE"
+        assert task["return_value"].turn == 0
+
+    async def test_start_from_a_history_that_ends_with_tool_calls_pending(self, engine):
+        """A conversation saved while a turn waited for tool results starts as given.
+
+        What its next turn sends back is the suspended-turn outcome D3 reserves; not checked here.
+        """
+        skip_unless_implemented(engine, "initial_messages")
+        backend = engine.backend
+        history = copy.deepcopy([*FOREIGN_HISTORY, *PENDING_TOOL_CALLS])
+
+        assert await backend.start_agents([AgentSpec("a0", initial_messages=history)]) == {}
+        assert backend.agent_state("a0") is AgentState.ALIVE
+        if hasattr(engine, "history"):
+            assert engine.history("a0") == [*FOREIGN_HISTORY, *PENDING_TOOL_CALLS]
+
+    async def test_prompts_and_new_messages_rebuild_the_conversation(self, engine, session):
+        """The round trip an owner relies on: each turn's prompt, then its ``new_messages``,
+        started as ``initial_messages``, give a new agent the conversation of the first."""
+        skip_unless_implemented(engine, "initial_messages")
+        if not hasattr(engine, "history"):
+            pytest.skip("the engine gives no history(agent_id)")
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        prompts = ["first", "second", "third"]
+        tasks = [turn(f"t{k}", "a0", prompt) for k, prompt in enumerate(prompts)]
+        await settle(await session.submit_tasks(tasks))
+        saved = []
+        for prompt, task in zip(prompts, tasks):
+            assert task["state"] == "DONE"
+            saved += [{"role": "user", "content": prompt}, *task["return_value"].new_messages]
+
+        assert await backend.start_agents([AgentSpec("a1", initial_messages=saved)]) == {}
+
+        assert engine.history("a0") == saved
+        assert engine.history("a1") == saved

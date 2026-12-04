@@ -111,6 +111,39 @@ def test_agent_spec_refuses_an_assistant_message_with_neither_content_nor_tool_c
         AgentSpec(agent_id="a0", initial_messages=[{"role": "assistant", "content": None}])
 
 
+def test_agent_spec_takes_an_assistant_message_with_tool_calls_and_no_content_key():
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    history = [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [call]}]
+
+    assert AgentSpec(agent_id="a0", initial_messages=history).initial_messages == history
+
+
+def test_agent_spec_takes_a_history_that_ends_with_tool_calls_pending():
+    """A conversation saved while a turn waited for its tool results: the last assistant
+    message has tool calls and no tool message answers them."""
+    history = [{"role": "user", "content": "Did run 12 converge?"}, TOOL_CALL_TURN[0]]
+
+    assert AgentSpec(agent_id="a0", initial_messages=history).initial_messages == history
+
+
+@pytest.mark.parametrize("call_id", ["toolu_01XyZ9", "call-7f3a", "0", "chatcmpl-tool-9:1"])
+def test_agent_spec_keeps_tool_call_ids_from_another_engine(call_id):
+    history = [
+        {"role": "user", "content": "Did run 12 converge?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**TOOL_CALL_TURN[0]["tool_calls"][0], "id": call_id}],
+        },
+        {**TOOL_CALL_TURN[1], "tool_call_id": call_id},
+    ]
+
+    spec = AgentSpec(agent_id="a0", initial_messages=history)
+
+    assert spec.initial_messages[1]["tool_calls"][0]["id"] == call_id
+    assert spec.initial_messages[2]["tool_call_id"] == call_id
+
+
 def test_agent_spec_names_the_bad_message_index():
     history = [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]
 

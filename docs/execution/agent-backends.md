@@ -45,8 +45,14 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, TurnResult
 - `agent_id` is a non-empty string;
 - every message of `initial_messages` is a dict whose `role` is `user`, `assistant` or `tool`. A
   system message is refused: the system prompt is `role`. An assistant message may have
-  `content: None` with `tool_calls`, and a tool message may carry `name`. So a turn's
-  `new_messages`, after the user's message, can be fed back in as they are.
+  `content: None`, or no `content`, with `tool_calls`, and a tool message may carry `name`.
+
+A turn's `TurnResult.new_messages` are the messages it added after its prompt: the assistant's tool
+calls, the tools' results and the final answer. So an owner saves a conversation as each turn's
+prompt, as a user message, then its `new_messages`, and an agent started with that as
+`initial_messages` holds the same conversation. A backend keeps the messages as given: tool-call
+ids from another engine stay as they are, and the last assistant message may have tool calls
+whose results have not come yet.
 
 ## The decisions
 
@@ -128,6 +134,12 @@ class TestMyAgentBackend(AgentBackendConformance):
         yield MyEngineHandles(backend)  # hold, running, max_in_flight, answer, unsupported_spec
         await backend.shutdown()
 ```
+
+Two handles are optional. `unsupported` names the optional parts of the contract the engine does
+not implement, and the suite skips their checks: today only `"initial_messages"` (the Dragon
+backend names it until U11). `history(agent_id)` returns the conversation the engine holds for an
+agent; the checks that compare conversations (a starting history kept as given, the round trip of
+`new_messages`) skip without it.
 
 The suite runs today against the Dragon backend on a fake Dragon Batch runtime and against
 `rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 150 lines with no Dragon: start

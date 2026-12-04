@@ -66,10 +66,12 @@ class AgentSpec:
         max_tool_call_iterations: Most model and tool rounds in one turn.
         turn_timeout: Seconds one turn may take; ``None`` means no limit.
         initial_messages: The conversation the agent starts from, for example a saved one: user,
-            assistant and tool messages, in order, as chat-message dicts. A turn's
-            ``TurnResult.new_messages`` can be fed back in as they are. Empty means a new
-            conversation. A backend that cannot start from a history refuses a non-empty one
-            (D5).
+            assistant and tool messages, in order, as chat-message dicts. A saved conversation is
+            each turn's prompt, as a user message, then its ``TurnResult.new_messages``, fed back
+            in as they are. The backend keeps the messages as given, tool-call ids included, even
+            those of another engine, and the last assistant message may have tool calls with no
+            results yet. Empty means a new conversation. A backend that cannot start from a
+            history refuses a non-empty one (D5).
         options: Settings only one engine has, as that backend's options type; ``None`` means
             the backend's defaults.
 
@@ -135,8 +137,9 @@ class TurnResult:
         turn: The turn's index since this start of the agent, from 0 (D4).
         answer: The final answer, or ``None`` if the turn failed.
         error: Why the turn failed, or ``None``.
-        new_messages: The messages the turn added to the conversation, tool calls and tool
-            results included.
+        new_messages: The messages the turn added to the conversation after its prompt: the
+            assistant's tool calls, the tools' results and the final answer. The prompt is not
+            one of them.
         elapsed: Seconds the turn took in the engine.
         usage: Token usage under the contract's ``USAGE_KEYS``, or ``None``.
         session_ended: True if the agent's session ended with this turn: no later turn can run.

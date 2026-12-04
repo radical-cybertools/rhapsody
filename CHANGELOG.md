@@ -11,6 +11,12 @@
   small engine that passes it, the template for a new one. Both moved from `tests/unit/`. The new
   `testing` extra installs pytest and pytest-asyncio; `import rhapsody` does not import
   `rhapsody.testing`. See `docs/execution/agent-backends.md`.
+  - Checks for `AgentSpec.initial_messages`: a history from another engine, and one that ends
+    with tool calls still pending, start as given; each turn's prompt and `new_messages` rebuild
+    the conversation. An engine skips them by naming `"initial_messages"` in its optional
+    `unsupported` handle; they compare conversations through an optional `history` handle.
+  - `TurnResult.new_messages` holds what a turn added after its prompt, not the prompt, as
+    `agent-backends.md` already said; `EchoAgentBackend` now follows it.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a

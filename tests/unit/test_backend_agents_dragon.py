@@ -879,4 +879,5 @@ class TestDragonAgentBackendConformance(AgentBackendConformance):
             unsupported_spec=lambda agent_id: AgentSpec(
                 agent_id, initial_messages=[{"role": "user", "content": "earlier"}]
             ),
+            unsupported=frozenset({"initial_messages"}),  # until Dragon takes a history (U11)
         )
