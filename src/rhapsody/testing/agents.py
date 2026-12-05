@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import time
 from types import SimpleNamespace
 from typing import Callable
@@ -49,6 +50,7 @@ except ImportError as exc:  # pragma: no cover - depends on the environment
 from rhapsody.api import AITask
 from rhapsody.api import Session
 from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents.config import ToolCall
 from rhapsody.backends.agents.config import TurnResult
 from rhapsody.backends.agents.contract import USAGE_KEYS
 from rhapsody.backends.agents.contract import AgentBackend
@@ -98,18 +100,24 @@ PENDING_TOOL_CALLS = [
 class AgentEngine(Protocol):
     """What the suite needs from one engine besides the backend.
 
-    ``unsupported`` and ``history`` are optional: an engine without ``unsupported`` implements
-    every optional part, and the checks that need ``history`` skip without it.
+    ``unsupported``, ``history`` and ``suspend`` are optional: an engine without ``unsupported``
+    implements every optional part, and the checks that need ``history`` or ``suspend`` skip
+    without them.
     """
 
     backend: AgentBackend  # running, named "agents"
 
     #: The optional parts of the contract the engine does not implement; the suite skips their
-    #: checks. ``"initial_messages"``: it refuses a starting history (D5).
+    #: checks. ``"initial_messages"``: it refuses a starting history (D5). ``"suspend"``: it never
+    #: ends a turn suspended on tool calls (D3).
     unsupported: frozenset[str]
 
     def history(self, agent_id: str) -> list[dict]:
         """The conversation the engine holds for the agent: chat messages, no system prompt."""
+
+    def suspend(self, prompt: str) -> None:
+        """Make the turn with ``prompt`` stop on two tool calls or more for the owner to run
+        (D3)."""
 
     def hold(self, prompt: str) -> Callable[[], None]:
         """Make the turn with ``prompt`` wait once it is running; return what releases it."""
@@ -138,6 +146,42 @@ def turn(uid: str, agent_id: str, prompt: str | None = None) -> AITask:
     return AITask(prompt=prompt or uid, uid=uid, backend="agents", agent_id=agent_id)
 
 
+def results_turn(uid: str, agent_id: str, results: list[dict]) -> AITask:
+    """A turn that hands back tool results instead of a prompt (D3)."""
+    return AITask(prompt=None, uid=uid, backend="agents", agent_id=agent_id, tool_results=results)
+
+
+def results_for(calls: list[ToolCall]) -> list[dict]:
+    """One tool message per call, as an owner that ran them sends them back."""
+    return [
+        {"role": "tool", "tool_call_id": c.id, "name": c.name, "content": f"ran {c.id}"}
+        for c in calls
+    ]
+
+
+def unanswered_calls(messages: list[dict]) -> list[tuple[str, str, dict]]:
+    """Each call of the last assistant message that no later tool message answers.
+
+    Returns ``(id, name, arguments)`` per call. Only tool messages may follow that message.
+    """
+    made = [k for k, message in enumerate(messages) if message.get("role") == "assistant"]
+    assert made, "no assistant message made the calls"
+    ran = messages[made[-1] + 1 :]
+    assert all(message.get("role") == "tool" for message in ran), "only tool results follow"
+    answered = {message.get("tool_call_id") for message in ran}
+    return [
+        (call["id"], call["function"]["name"], _parsed(call["function"].get("arguments")))
+        for call in messages[made[-1]].get("tool_calls") or ()
+        if call["id"] not in answered
+    ]
+
+
+def _parsed(arguments) -> dict:
+    """A call's arguments as a chat message holds them: a JSON string, or already a dict."""
+    arguments = arguments or {}
+    return json.loads(arguments) if isinstance(arguments, str) else arguments
+
+
 async def settle(futures: list, timeout: float = TURN_TIMEOUT) -> None:
     """Wait for every turn; failures stay on the tasks (``state``, ``exception``)."""
     await asyncio.wait_for(asyncio.gather(*futures, return_exceptions=True), timeout)
@@ -151,6 +195,18 @@ def implements(engine, part: str) -> bool:
 def skip_unless_implemented(engine, part: str) -> None:
     if not implements(engine, part):
         pytest.skip(f"the engine does not implement {part}")
+
+
+def can_suspend(engine) -> bool:
+    """True if the engine suspends turns and its fixture gives ``suspend(prompt)``."""
+    return implements(engine, "suspend") and hasattr(engine, "suspend")
+
+
+def skip_unless_it_can_suspend(engine) -> None:
+    """Skip a check that makes a turn suspend, as the checks that need ``history`` skip."""
+    skip_unless_implemented(engine, "suspend")
+    if not hasattr(engine, "suspend"):
+        pytest.skip("the engine gives no suspend(prompt)")
 
 
 class AgentBackendConformance:
@@ -392,22 +448,33 @@ class AgentBackendConformance:
 
     @pytest.mark.asyncio
     async def test_start_from_a_history_that_ends_with_tool_calls_pending(self, engine):
-        """A conversation saved while a turn waited for tool results starts.
+        """A conversation saved while a turn waited for tool results starts on an engine that
+        suspends turns. An engine that never does refuses it (D3, D5): no turn could hand the
+        results back.
 
-        What its next turn sends back is the suspended-turn outcome D3 reserves; not checked here.
+        How the next turn hands back the results is checked with the suspended turns.
         """
         skip_unless_implemented(engine, "initial_messages")
         backend = engine.backend
         history = copy.deepcopy([*FOREIGN_HISTORY, *PENDING_TOOL_CALLS])
 
-        assert await backend.start_agents([AgentSpec("a0", initial_messages=history)]) == {}
-        assert backend.agent_state("a0") is AgentState.ALIVE
+        failures = await backend.start_agents([AgentSpec("a0", initial_messages=history)])
+
+        if implements(engine, "suspend"):
+            assert failures == {}
+            assert backend.agent_state("a0") is AgentState.ALIVE
+        else:
+            assert set(failures) == {"a0"}
+            assert isinstance(failures["a0"], NotImplementedError)
+            assert backend.agent_state("a0") in (None, AgentState.DEAD)
 
     @pytest.mark.parametrize("pending", [False, True], ids=["answered", "tool-calls-pending"])
     @pytest.mark.asyncio
     async def test_a_starting_history_is_kept_as_given(self, engine, pending):
         """Tool-call ids from another engine, and calls with no results yet, stay as they are."""
         skip_unless_implemented(engine, "initial_messages")
+        if pending:
+            skip_unless_implemented(engine, "suspend")
         if not hasattr(engine, "history"):
             pytest.skip("the engine gives no history(agent_id)")
         given = [*FOREIGN_HISTORY, *PENDING_TOOL_CALLS] if pending else FOREIGN_HISTORY
@@ -418,9 +485,10 @@ class AgentBackendConformance:
         assert engine.history("a0") == given
 
     @pytest.mark.asyncio
-    async def test_prompts_and_new_messages_rebuild_the_conversation(self, engine, session):
-        """The round trip an owner relies on: each turn's prompt, then its ``new_messages``,
-        started as ``initial_messages``, give a new agent the conversation of the first."""
+    async def test_inputs_and_new_messages_rebuild_the_conversation(self, engine, session):
+        """The round trip an owner relies on: each turn's input (its prompt as a user message, or
+        the tool results it handed back), then its ``new_messages``, started as
+        ``initial_messages``, give a new agent the conversation of the first."""
         skip_unless_implemented(engine, "initial_messages")
         if not hasattr(engine, "history"):
             pytest.skip("the engine gives no history(agent_id)")
@@ -433,8 +501,204 @@ class AgentBackendConformance:
         for prompt, task in zip(prompts, tasks):
             assert task["state"] == "DONE"
             saved += [{"role": "user", "content": prompt}, *task["return_value"].new_messages]
+        if can_suspend(engine):
+            engine.suspend("needs a tool")
+            asked = turn("t3", "a0", "needs a tool")
+            await settle(await session.submit_tasks([asked]), self.turn_timeout)
+            results = results_for(asked["return_value"].pending_tool_calls)
+            resumed = results_turn("t4", "a0", results)
+            await settle(await session.submit_tasks([resumed]), self.turn_timeout)
+            assert resumed["state"] == "DONE"
+            saved += [{"role": "user", "content": "needs a tool"}]
+            saved += [*asked["return_value"].new_messages, *results]
+            saved += resumed["return_value"].new_messages
 
         assert await backend.start_agents([AgentSpec("a1", initial_messages=saved)]) == {}
 
         assert engine.history("a0") == saved
         assert engine.history("a1") == saved
+
+    # ----------------------------------------------------------------------- suspended turns (D3)
+
+    @pytest.mark.asyncio
+    async def test_a_turn_suspends_and_the_next_hands_back_the_results(self, engine, session):
+        skip_unless_it_can_suspend(engine)
+        await engine.backend.start_agents([AgentSpec("a0")])
+        engine.suspend("needs a tool")
+        first = turn("t0", "a0", "needs a tool")
+        await settle(await session.submit_tasks([first]), self.turn_timeout)
+
+        result = first["return_value"]
+        assert first["state"] == "DONE"
+        assert first["response"] is None
+        assert tuple(first["usage"]) == USAGE_KEYS
+        assert (result.suspended, result.ok, result.session_ended) == (True, True, False)
+        assert (result.answer, result.error) == (None, None)
+        calls = result.pending_tool_calls
+        assert len(calls) >= 2, "suspend(prompt) must stop a turn on two tool calls or more"
+        assert all(type(call) is ToolCall for call in calls)
+        assert len({call.id for call in calls}) == len(calls)
+        # new_messages end with the assistant's message that made the calls, then the results of
+        # those the engine ran: the pending calls are that message's calls with no result.
+        # In any order: D3 does not order them.
+        pending = sorted((call.id, call.name, call.arguments) for call in calls)
+        assert sorted(unanswered_calls(result.new_messages)) == pending
+
+        second = results_turn("t1", "a0", results_for(calls))
+        after = turn("t2", "a0", "and then?")
+        await settle(await session.submit_tasks([second, after]), self.turn_timeout)
+
+        resumed = second["return_value"]
+        assert second["state"] == "DONE"
+        assert (resumed.turn, resumed.suspended, resumed.ok) == (1, False, True)
+        assert isinstance(resumed.answer, str)
+        assert second["response"] == resumed.answer
+        # new_messages start after the results handed back: the owner keeps those itself.
+        handed_back = {call.id for call in calls}
+        assert not [m for m in resumed.new_messages if m.get("tool_call_id") in handed_back]
+        assert after["state"] == "DONE"  # the agent no longer waits
+        assert after["return_value"].turn == 2
+
+    @pytest.mark.asyncio
+    async def test_a_waiting_agent_fails_turns_that_do_not_hand_back_each_result(
+        self, engine, session
+    ):
+        """A prompt, a missing result, an unknown id or an extra result fails; the agent keeps
+        waiting."""
+        skip_unless_it_can_suspend(engine)
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        engine.suspend("needs a tool")
+        first = turn("t0", "a0", "needs a tool")
+        await settle(await session.submit_tasks([first]), self.turn_timeout)
+        calls = first["return_value"].pending_tool_calls
+        results = results_for(calls)
+        extra = {"role": "tool", "tool_call_id": "not-a-pending-call", "content": "x"}
+        wrong = [
+            turn("t1", "a0", "a new question"),
+            results_turn("t2", "a0", results[:-1]),
+            results_turn("t3", "a0", [extra, *results[1:]]),
+            results_turn("t4", "a0", [*results, extra]),
+        ]
+        right = results_turn("t5", "a0", results)
+
+        await settle(await session.submit_tasks([*wrong, right]), self.turn_timeout)
+
+        for task in wrong:
+            assert task["state"] == "FAILED"
+            assert task.get("return_value") is None
+        assert right["state"] == "DONE"
+        assert right["return_value"].turn == 1
+        assert backend.agent_state("a0") is AgentState.ALIVE
+
+    @pytest.mark.asyncio
+    async def test_tool_results_for_an_agent_that_waits_for_none_fail(self, engine, session):
+        """Every engine: an engine that never suspends has no agent waiting for results."""
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        results = [{"role": "tool", "tool_call_id": "call-1", "content": "x"}]
+        stray = results_turn("t0", "a0", results)
+        after = turn("t1", "a0", "hello")
+
+        await settle(await session.submit_tasks([stray, after]), self.turn_timeout)
+
+        assert stray["state"] == "FAILED"
+        assert stray.get("return_value") is None
+        assert after["state"] == "DONE"
+        assert after["return_value"].turn == 0
+        assert backend.agent_state("a0") is AgentState.ALIVE
+
+    @pytest.mark.asyncio
+    async def test_an_agent_started_from_tool_calls_pending_waits_for_their_results(
+        self, engine, session
+    ):
+        skip_unless_implemented(engine, "initial_messages")
+        skip_unless_implemented(engine, "suspend")
+        history = copy.deepcopy([*FOREIGN_HISTORY, *PENDING_TOOL_CALLS])
+        await engine.backend.start_agents([AgentSpec("a0", initial_messages=history)])
+        pending = history[-1]["tool_calls"][0]
+        prompt = turn("t0", "a0", "a new question")
+        results = [{"role": "tool", "tool_call_id": pending["id"], "content": "converged"}]
+        resumed = results_turn("t1", "a0", results)
+
+        await settle(await session.submit_tasks([prompt, resumed]), self.turn_timeout)
+
+        assert prompt["state"] == "FAILED"
+        assert resumed["state"] == "DONE"
+        assert (resumed["return_value"].turn, resumed["return_value"].suspended) == (0, False)
+
+    @pytest.mark.asyncio
+    async def test_an_agent_started_from_partly_answered_tool_calls_waits_for_the_rest(
+        self, engine, session
+    ):
+        skip_unless_implemented(engine, "initial_messages")
+        skip_unless_implemented(engine, "suspend")
+        made = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": f"call-{name}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": '{"run": 13}'},
+                }
+                for name in ("lookup", "simulate")
+            ],
+        }
+        history = [
+            {"role": "user", "content": "Look run 13 up, and simulate it."},
+            made,
+            {"role": "tool", "tool_call_id": "call-lookup", "content": "not found"},
+        ]
+        await engine.backend.start_agents([AgentSpec("a0", initial_messages=history)])
+        simulated = {"role": "tool", "tool_call_id": "call-simulate", "content": "converged"}
+        both = results_turn("t0", "a0", [dict(history[-1]), simulated])
+        rest = results_turn("t1", "a0", [simulated])
+
+        await settle(await session.submit_tasks([both, rest]), self.turn_timeout)
+
+        assert both["state"] == "FAILED"
+        assert rest["state"] == "DONE"
+        assert (rest["return_value"].turn, rest["return_value"].suspended) == (0, False)
+
+    @pytest.mark.asyncio
+    async def test_a_waiting_agent_stops_and_restarts_waiting_for_the_same_calls(
+        self, engine, session
+    ):
+        """D3, D6: a waiting agent has no turn in flight, so it stops at once.
+
+        Started again from its saved conversation, it waits for the same calls. A call it makes
+        later has a new id, so the first results, sent again, fail.
+        """
+        skip_unless_implemented(engine, "initial_messages")
+        skip_unless_it_can_suspend(engine)
+        backend = engine.backend
+        await backend.start_agents([AgentSpec("a0")])
+        engine.suspend("needs a tool")
+        hello, asked = turn("t0", "a0", "hello"), turn("t1", "a0", "needs a tool")
+        await settle(await session.submit_tasks([hello, asked]), self.turn_timeout)
+        calls = asked["return_value"].pending_tool_calls
+        saved = []
+        for task in (hello, asked):
+            saved += [{"role": "user", "content": task["prompt"]}]
+            saved += task["return_value"].new_messages
+
+        assert await asyncio.wait_for(backend.stop_agents(["a0"]), 5.0) == {}
+        assert backend.agent_state("a0") is AgentState.STOPPED
+        assert await backend.start_agents([AgentSpec("a0", initial_messages=saved)]) == {}
+        first = results_for(calls)
+        resumed = results_turn("t2", "a0", first)
+        engine.suspend("needs another")
+        again = turn("t3", "a0", "needs another")
+        await settle(await session.submit_tasks([resumed, again]), self.turn_timeout)
+        stale = results_turn("t4", "a0", first)  # the first results, sent again with a new uid
+        await settle(await session.submit_tasks([stale]), self.turn_timeout)
+
+        assert resumed["state"] == "DONE"
+        assert resumed["return_value"].turn == 0  # D4: turns count again from 0
+        assert again["state"] == "DONE"
+        new_ids = {call.id for call in again["return_value"].pending_tool_calls}
+        assert new_ids
+        assert not new_ids & {call.id for call in calls}
+        assert stale["state"] == "FAILED"
+        assert backend.agent_state("a0") is AgentState.ALIVE

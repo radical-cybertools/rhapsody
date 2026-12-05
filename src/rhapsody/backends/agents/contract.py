@@ -27,8 +27,42 @@ object of the backend's own (``AgentSpec.options``), for example ``DragonAgentOp
   a turn queued when its agent stopped, a session that died before the turn reached it).
 
 **D3 Status.** A turn's status is its task's final state. ``TurnResult`` has no status field; its
-``ok`` property is ``error is None``. Reserved for the long-tools work: a third outcome,
-"suspended, a tool call pending", as Flowgentic's ``Suspended`` and ``Interrupted``.
+``ok`` property is ``error is None``. A turn the engine ran ends answered, failed, or suspended on
+tool calls for the owner to run (as Flowgentic's ``Suspended``).
+
+- A suspended turn ends DONE with ``TurnResult.pending_tool_calls`` set, so ``suspended`` is True:
+  one :class:`~rhapsody.backends.agents.config.ToolCall` (``id``, ``name``, ``arguments``) per
+  call. Its ``answer``, ``error`` and ``task["response"]`` are None, and ``session_ended`` is
+  False. Its ``new_messages`` end with the assistant's message that made the calls, then the
+  results of those the engine ran: the pending calls are that message's calls with no result,
+  with the same ids.
+- A pending call's id is unique within the agent's conversation, also after a restart from it,
+  so a result never matches a later call. ``arguments`` are the model's JSON, parsed as an object.
+  An engine never suspends on a call whose arguments are not a JSON object: it sends the error
+  back to the model, or fails the turn.
+- The agent then waits for the results, for as long as the owner takes. The suspended turn has
+  ended, so a waiting agent holds no turn slot and costs only memory: ``turn_timeout`` bounds a
+  turn, not the wait, and the owner ends a wait with ``stop_agents``. The agent's next turn hands
+  the results back: an ``AITask`` with ``prompt=None`` and ``tool_results``, one tool message per
+  pending call (``{"role": "tool", "tool_call_id": <id>, "content": <str>}``), in any order. It is
+  a new task with a new ``uid``: a ``Session`` takes a task with the suspended turn's ``uid`` for
+  that turn again. The engine adds the results to the conversation and goes on in that turn, which
+  ends answered, failed or suspended again; its ``new_messages`` start after the results.
+- A turn that does not fit ends FAILED without a ``TurnResult``, and the agent waits as before: a
+  prompt while the agent waits, results while it waits for none, or results that miss a pending
+  call or name another. Whether a turn fits is decided when it runs, after the agent's earlier
+  turns, so a prompt queued behind a turn that suspends fails. Send results again, with a new
+  ``uid``, only after a results turn ended FAILED: the agent still waits for the same calls. After
+  one ended DONE, it waits for none of them.
+- An engine that takes ``initial_messages`` and suspends turns starts an agent whose history ends
+  with tool calls that have no results waiting for those results. An engine that never suspends
+  a turn refuses such a history (D5): no turn could hand the results back.
+- Which calls suspend a turn, instead of running in it, is the engine's choice until the owner
+  can name the tools it runs, with an ``AgentSpec`` field (planned). An engine that never suspends
+  a turn fails every turn with ``tool_results``. The Dragon backend never suspends one: Dragon runs
+  an agent's tools inside its turn.
+- Flowgentic's ``Interrupted`` (a stop for a person's input, not a tool call) is outside D3 and
+  stays reserved.
 
 **D4 IDs.** The owner of the agents (AUTONMI, or a Flowgentic campaign) names them, and RHAPSODY
 uses each ID as given. It never rewrites or salts an ID: an ID must stay the same across
@@ -66,8 +100,9 @@ why, and the turn goes on. ``stop_agents`` is the guaranteed way to end an agent
 
 - An agent started again begins from its ``AgentSpec.initial_messages``, never from the
   conversation it had before the stop. To go on from that conversation, the owner keeps it as
-  the agent's turns end DONE, built from their ``TurnResult.new_messages`` in the form
-  ``initial_messages`` takes, and starts the agent again with it.
+  the agent's turns end DONE: each turn's input (its prompt as a user message, or its
+  ``tool_results``, D3), then its ``TurnResult.new_messages``. It starts the agent again with that
+  as ``initial_messages``.
 - On Dragon, until U11, that conversation cannot be restored: the Dragon backend refuses
   ``initial_messages`` (D5), so the agent starts again with an empty one. An owner keeps the
   conversation anyway, to rebuild the agent once Dragon takes a starting history.

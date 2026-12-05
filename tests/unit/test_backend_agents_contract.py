@@ -108,6 +108,7 @@ def test_package_exports_the_contract_unconditionally():
         "AgentSpec",
         "AgentState",
         "MCPServer",
+        "ToolCall",
         "TurnResult",
         "USAGE_KEYS",
     ):

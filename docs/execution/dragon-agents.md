@@ -141,6 +141,9 @@ compete for the same pools.
 - **One turn per agent in Dragon.** Later turns of the same agent wait in the backend, in submit
   order, and each is sent when the previous one ends. Agents run in parallel with each other. A
   queued turn is already reported RUNNING.
+- **No suspended turns.** Dragon runs an agent's tools inside its turn, so a long tool holds the
+  agent's session until it ends. A turn never ends suspended on tool calls (contract D3), and a
+  turn with `tool_results` is refused.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
   False and logs why. To end an agent, call `stop_agents([agent_id])`; until U11 that also loses
   its conversation (see [Starting and stopping](#starting-and-stopping)). A running turn is
@@ -173,7 +176,7 @@ What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the 
 | The agent's session on the Dragon Batch runtime raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
 | The session was already closed when the turn was sent | `agent '<id>' session ended: <reason>` | DEAD; same |
 | The agent was stopped with the turn queued, or still running at the stop deadline | `agent stopped` | STOPPED |
-| No `agent_id`; a uid still queued or running; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
+| No `agent_id`; a uid still queued or running; `tool_results`; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
 
 A turn submitted while the backend is not running fails with `BackendError`. An agent is in one
 of the `AgentState`s `STARTING`, `ALIVE`, `STOPPING`, `STOPPED` or `DEAD`
@@ -202,9 +205,9 @@ until shutdown, and their id may start again.
   request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)
   loses its conversation too, and `shutdown()` loses every agent's. An owner that wants to
   rebuild an agent later keeps its conversation as its turns end DONE (Dragon drops the input of
-  a failed turn), built from their `TurnResult.new_messages` in the form
-  `AgentSpec.initial_messages` takes, and starts the agent again with it once Dragon takes a
-  starting history.
+  a failed turn): each turn's prompt, as a user message, then its `TurnResult.new_messages`. It
+  starts the agent again with that as `AgentSpec.initial_messages` once Dragon takes a starting
+  history.
 
 ## Experimental model client
 

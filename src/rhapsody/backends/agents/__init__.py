@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from .config import AgentSpec
 from .config import MCPServer
+from .config import ToolCall
 from .config import TurnResult
 from .contract import USAGE_KEYS
 from .contract import AgentBackend
@@ -22,6 +23,7 @@ __all__: list[str] = [
     "AgentSpec",
     "AgentState",
     "MCPServer",
+    "ToolCall",
     "TurnResult",
 ]
 

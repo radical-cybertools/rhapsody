@@ -46,7 +46,7 @@ def run_suite(pytester, mode, fixture="pytest_asyncio.fixture", engine="EchoEngi
 
 # The echo engine takes a starting history, so the check that an engine without one refuses it
 # skips.
-OUTCOMES = {"passed": 20, "skipped": 1}
+OUTCOMES = {"passed": 26, "skipped": 1}
 
 
 def test_the_suite_passes_in_strict_mode(pytester):

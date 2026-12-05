@@ -424,6 +424,19 @@ async def test_task_without_agent_id_fails(agents):
     assert "set agent_id" in str(plain["exception"])
 
 
+async def test_a_turn_that_hands_back_tool_results_is_refused(agents):
+    """D3: Dragon never suspends a turn, so no agent waits for tool results."""
+    await start(agents, "a0")
+    results = [{"role": "tool", "tool_call_id": "call-1", "content": "x"}]
+    task = AITask(prompt=None, uid="t0", backend="agents", agent_id="a0", tool_results=results)
+
+    await agents.submit_tasks([task])
+
+    assert agents.callbacks.terminal() == {"t0": "FAILED"}
+    assert "never suspends" in str(task["exception"])
+    assert generator_of(agents, "a0").sent_values == [None]
+
+
 async def test_duplicate_uid_rejected_not_overwritten(agents, hooks):
     await start(agents, "a0")
     gate = hooks.gate("first")
@@ -948,5 +961,6 @@ class TestDragonAgentBackendConformance(AgentBackendConformance):
             unsupported_spec=lambda agent_id: AgentSpec(
                 agent_id, initial_messages=[{"role": "user", "content": "earlier"}]
             ),
-            unsupported=frozenset({"initial_messages"}),  # until Dragon takes a history (U11)
+            # Until Dragon takes a starting history (U11) and returns pending tool calls.
+            unsupported=frozenset({"initial_messages", "suspend"}),
         )

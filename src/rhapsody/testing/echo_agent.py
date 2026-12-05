@@ -11,14 +11,21 @@ It passes :class:`rhapsody.testing.agents.AgentBackendConformance`. :class:`Echo
             await backend.shutdown()
 
 Each turn answers ``"<agent_id> re: <prompt>"``. The agent keeps its conversation, starting from
-``AgentSpec.initial_messages``. It honours every engine-neutral field except tools: a spec with
-``tools`` or ``mcp_servers`` is refused for that agent (D5). A held prompt (:meth:`hold`) makes its
-turn wait, so tests can catch a turn in flight. Neither class needs pytest.
+``AgentSpec.initial_messages`` (:meth:`history`). It honours every engine-neutral field except
+tools: a spec with ``tools`` or ``mcp_servers`` is refused for that agent (D5). A held prompt
+(:meth:`hold`) makes its turn wait, so tests can catch a turn in flight.
+
+A suspending prompt (:meth:`suspend`) makes its turn stop on two tool calls for the owner to run
+(D3); the agent's next turn hands back their results and is answered
+``"<agent_id> re: <result>; <result>"``. An agent started from a history whose last assistant
+message has tool calls with no results waits for those results. With ``suspends=False`` it is an
+engine that never suspends a turn, and refuses such a history (D3, D5). Neither class needs pytest.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import deque
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -26,6 +33,7 @@ from collections.abc import Iterable
 from rhapsody.api.errors import TaskExecutionError
 from rhapsody.backends.agents.config import AgentSpec
 from rhapsody.backends.agents.config import MCPServer
+from rhapsody.backends.agents.config import ToolCall
 from rhapsody.backends.agents.config import TurnResult
 from rhapsody.backends.agents.contract import AgentBackend
 from rhapsody.backends.agents.contract import AgentState
@@ -38,6 +46,7 @@ class _Agent:
         self.spec = spec
         self.state = AgentState.ALIVE
         self.history = list(spec.initial_messages)
+        self.pending = _pending_calls(self.history)  # the calls the agent waits on (D3)
         self.queue: deque[dict] = deque()
         self.running: asyncio.Task | None = None
         self.turns = 0
@@ -46,12 +55,14 @@ class _Agent:
 
 
 class EchoAgentBackend(AgentBackend):
-    def __init__(self, name: str = "agents") -> None:
+    def __init__(self, name: str = "agents", *, suspends: bool = True) -> None:
         super().__init__(name)
         self._agents: dict[str, _Agent] = {}
         self._state = "running"
         self.gates: dict[str, asyncio.Event] = {}
         self.started: set[tuple[str, str]] = set()
+        self.suspends = suspends
+        self.suspending: set[str] = set()
 
     def hold(self, prompt: str) -> asyncio.Event:
         """Make the turn with ``prompt`` wait until the returned event is set.
@@ -60,6 +71,12 @@ class EchoAgentBackend(AgentBackend):
         """
         self.gates[prompt] = asyncio.Event()
         return self.gates[prompt]
+
+    def suspend(self, prompt: str) -> None:
+        """Make the turn with ``prompt`` stop on two tool calls for the owner to run (D3)."""
+        if not self.suspends:
+            raise RuntimeError(f"agent backend {self.name!r} never suspends a turn")
+        self.suspending.add(prompt)
 
     def history(self, agent_id: str) -> list[dict]:
         """A copy of the conversation the agent holds: its starting history, then its turns'."""
@@ -88,7 +105,19 @@ class EchoAgentBackend(AgentBackend):
             elif spec.tools is not None or spec.mcp_servers:
                 failures[spec.agent_id] = NotImplementedError("EchoAgentBackend runs no tools (D5)")
             else:
-                self._agents[spec.agent_id] = _Agent(spec)
+                try:
+                    agent = _Agent(spec)
+                except ValueError as exc:  # a pending call it cannot hand to the owner
+                    failures[spec.agent_id] = exc
+                    continue
+                if agent.pending and not self.suspends:
+                    failures[spec.agent_id] = NotImplementedError(
+                        f"agent {spec.agent_id!r}: its history ends with tool calls that have no "
+                        "results, and this backend never suspends a turn, so no turn could hand "
+                        "them back (D3)"
+                    )
+                else:
+                    self._agents[spec.agent_id] = agent
         return failures
 
     async def stop_agents(self, agent_ids=None, timeout=None) -> dict[str, BaseException]:
@@ -130,21 +159,50 @@ class EchoAgentBackend(AgentBackend):
             agent.running = asyncio.ensure_future(self._turn(agent, agent.queue.popleft()))
 
     async def _turn(self, agent: _Agent, task: dict) -> None:
-        agent_id, prompt = agent.spec.agent_id, task["prompt"]
+        agent_id, prompt, results = agent.spec.agent_id, task["prompt"], task.get("tool_results")
         agent.in_flight += 1
         agent.max_in_flight = max(agent.max_in_flight, agent.in_flight)
         self.started.add((agent_id, prompt))
         try:
             if prompt in self.gates:
                 await self.gates[prompt].wait()
-            answer = f"{agent_id} re: {prompt}"
-            agent.history.append({"role": "user", "content": prompt})
+            refusal = _refusal(agent, results)
+            if refusal is not None:
+                self._fail(task, refusal)  # the agent keeps waiting, or not, as it did
+                return
+            if results is None:
+                agent.history.append({"role": "user", "content": prompt})
+                said = prompt
+            else:
+                agent.history.extend(results)
+                said = "; ".join(result["content"] for result in results)
             sent = len(agent.history)
-            new = [{"role": "assistant", "content": answer}]  # what the turn added after its prompt
+            pending: list[ToolCall] = []
+            if results is None and prompt in self.suspending:
+                answer = None
+                # Ids unique within the conversation, also after a restart from it (D3).
+                pending = [
+                    ToolCall(f"{agent_id}-m{sent}-c{k}", name, {"prompt": prompt})
+                    for k, name in enumerate(("lookup", "simulate"))
+                ]
+                new = [{"role": "assistant", "content": None, "tool_calls": _calls_of(pending)}]
+            else:
+                answer = f"{agent_id} re: {said}"
+                new = [{"role": "assistant", "content": answer}]  # added after the turn's input
             agent.history.extend(new)
+            agent.pending = pending
             usage = {"prompt_tokens": sent, "output_tokens": 1, "cached_prompt_tokens": 0}
             usage.update(model_calls=1, partial=False)
-            task["return_value"] = TurnResult(agent_id, agent.turns, answer, None, new, 0.0, usage)
+            task["return_value"] = TurnResult(
+                agent_id,
+                agent.turns,
+                answer,
+                None,
+                new,
+                elapsed=0.0,
+                usage=usage,
+                pending_tool_calls=pending,
+            )
             task["response"], task["usage"] = answer, usage
             agent.turns += 1
             self._callback_func(task, "DONE")
@@ -174,11 +232,80 @@ class EchoAgentBackend(AgentBackend):
         return self._state
 
 
+def _refusal(agent: _Agent, results: list[dict] | None) -> str | None:
+    """Why the agent cannot take this turn (D3), or None: a waiting agent takes only the result of
+    each call it waits on, and an agent that waits on none takes no results."""
+    waiting = [call.id for call in agent.pending]
+    agent_id = agent.spec.agent_id
+    if results is None:
+        if waiting:
+            return (
+                f"agent {agent_id!r} waits for the results of tool calls {waiting}: hand them "
+                "back with tool_results"
+            )
+        return None
+    if not waiting:
+        return f"agent {agent_id!r} waits for no tool results"
+    given = [result["tool_call_id"] for result in results]
+    if sorted(given) != sorted(waiting):
+        return f"agent {agent_id!r} waits for the results of tool calls {waiting}, got {given}"
+    return None
+
+
+def _pending_calls(history: list[dict]) -> list[ToolCall]:
+    """The tool calls of the history's last assistant message that no tool message answers, if only
+    tool messages follow it."""
+    for index in range(len(history) - 1, -1, -1):
+        if history[index]["role"] != "tool":
+            break
+    else:
+        return []
+    message = history[index]
+    if message["role"] != "assistant":
+        return []
+    answered = {later.get("tool_call_id") for later in history[index + 1 :]}
+    return [
+        ToolCall(call["id"], call["function"]["name"], _arguments(call))
+        for call in message.get("tool_calls") or ()
+        if call["id"] not in answered
+    ]
+
+
+def _arguments(call: dict) -> dict:
+    """The call's arguments as a dict; never ``{}`` in place of arguments it cannot read (D3)."""
+    arguments = call["function"].get("arguments") or {}
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            arguments = None
+    if not isinstance(arguments, dict):
+        raise ValueError(
+            f"tool call {call['id']!r} has arguments that are not a JSON object, so the agent "
+            "cannot wait for its result (D3)"
+        )
+    return arguments
+
+
+def _calls_of(calls: list[ToolCall]) -> list[dict]:
+    """The calls as the assistant's message holds them, in the chat-message shape."""
+    return [
+        {
+            "id": call.id,
+            "type": "function",
+            "function": {"name": call.name, "arguments": json.dumps(call.arguments)},
+        }
+        for call in calls
+    ]
+
+
 class EchoEngine:
     """The :class:`rhapsody.testing.agents.AgentEngine` of an :class:`EchoAgentBackend`."""
 
     def __init__(self, backend: EchoAgentBackend) -> None:
         self.backend = backend
+        # The optional parts of the contract the engine does not implement (AgentEngine).
+        self.unsupported = frozenset() if backend.suspends else frozenset({"suspend"})
 
     def hold(self, prompt: str) -> Callable[[], None]:
         return self.backend.hold(prompt).set
@@ -194,6 +321,9 @@ class EchoEngine:
 
     def history(self, agent_id: str) -> list[dict]:
         return self.backend.history(agent_id)
+
+    def suspend(self, prompt: str) -> None:
+        self.backend.suspend(prompt)
 
     def unsupported_spec(self, agent_id: str) -> AgentSpec:
         # EchoAgentBackend runs no tools, so an MCP server is a field it cannot honour (D5).
