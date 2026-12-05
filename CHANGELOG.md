@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A vLLM start that was cancelled or failed no longer leaves vLLM running.**
+  `DragonVllmInferenceBackend.initialize()` builds Dragon's `Inference` pipeline in a thread, which
+  a cancel cannot stop, and `shutdown()` did nothing unless the start had finished. So a start
+  cancelled while vLLM loaded, or one that failed after the pipeline was up (the HTTP server could
+  not bind its port, say), left the pipeline, vLLM and the input queue behind. Now a start that
+  fails or is cancelled cleans up by itself: it waits for the pipeline thread to end, then
+  destroys the pipeline and stops the batch processor and the HTTP server. A cancelled
+  `initialize()` therefore returns only after that cleanup, which can take as long as vLLM takes
+  to load; cancelling it again ends the wait but not the cleanup. `shutdown()` during a start
+  stops the start, waits for its cleanup and makes `initialize()` raise `RuntimeError`. A second
+  `initialize()` during a start (`submit_tasks()` starts the backend too) waits for that start
+  instead of building a second pipeline.
 
 ## [0.8.0] 2026-11-29
 
