@@ -53,6 +53,14 @@ with a ``NotImplementedError`` that says why. A backend never ignores such a val
 **D6 Cancel.** A backend may refuse to cancel one turn: ``cancel_task`` then returns False, logs
 why, and the turn goes on. ``stop_agents`` is the guaranteed way to end an agent and its turns.
 
+- An agent started again begins from its ``AgentSpec.initial_messages``, never from the
+  conversation it had before the stop. To go on from that conversation, the owner keeps it as
+  the agent's turns end DONE, built from their ``TurnResult.new_messages`` in the form
+  ``initial_messages`` takes, and starts the agent again with it.
+- On Dragon, until U11, that conversation cannot be restored: the Dragon backend refuses
+  ``initial_messages`` (D5), so the agent starts again with an empty one. An owner keeps the
+  conversation anyway, to rebuild the agent once Dragon takes a starting history.
+
 **D7 Dependencies.** A new engine's backend lives in its own package and subclasses
 :class:`AgentBackend`; RHAPSODY never imports it. It passes the shared test suite
 ``tests/unit/agent_backend_conformance.py``. See ``docs/execution/agent-backends.md``.
