@@ -97,9 +97,10 @@ spec = AgentSpec(
 | `tool_context` | `None` | `tool_context` |
 
 The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
-Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
-`rhapsody.backends.agents.dragon` (`None` without Dragon's agent package). Only Dragon's spec, built
-in the client, goes to the Dragon Batch runtime's workers.
+Dragon's `MCPServerConfig`, with one change for `timeout` (see [MCP servers](#mcp-servers)).
+`RuntimeOptions` and `MemoryConfig` are re-exported from `rhapsody.backends.agents.dragon` (`None`
+without Dragon's agent package). Only Dragon's spec, built in the client, goes to the Dragon Batch
+runtime's workers.
 
 `start_agents` reports an agent as not started, without starting its session, when:
 
@@ -108,6 +109,25 @@ in the client, goes to the Dragon Batch runtime's workers.
   history yet (upstream request U11), and the contract's D5 says a backend refuses what it cannot
   honour;
 - Dragon's `AgentSpec` refuses a value (`ValueError`), for example `max_history_messages=0`.
+
+## MCP servers
+
+Dragon hands `MCPServerConfig.timeout` to `fastmcp.Client(timeout=...)`, and fastmcp bounds every
+request on the connection with it: each request while connecting, the tool listing, and every tool
+call, since Dragon gives a call no timeout of its own. A tool call that takes longer fails. So:
+
+- `MCPServer(timeout=None)`, the default, becomes the agent's `turn_timeout` (600 s by default): a
+  tool call may take as long as its turn. With `turn_timeout=None` too, Dragon gets `None`, which
+  fastmcp reads as no bound per request; its HTTP client still ends a response that sends nothing
+  for 300 s. A `timeout` above 300 s raises that limit too.
+- A `timeout` you set goes to Dragon as it is. Set it no shorter than the longest tool call.
+- Dragon connects to a server at the first turn that needs it, before that turn's `turn_timeout`
+  starts, and tries `max_retries` times. A server that accepts the connection but never answers
+  holds that turn for about `max_retries` times `timeout`. Dragon has one bound for connecting and
+  for calls.
+- Each Dragon process opens one connection per server (`alias` and `url`), shared by the agents
+  it runs, with the settings of the agent whose turn opened it. Give agents that share a server
+  the same `timeout`, or the same `turn_timeout` if they leave `timeout` unset.
 
 ## Hosts and inference queues
 

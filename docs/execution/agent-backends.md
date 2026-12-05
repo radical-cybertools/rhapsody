@@ -39,7 +39,7 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, ToolCall, TurnResult
 | `AgentSpec` | `agent_id`, `role` (the system prompt), `tools`, `mcp_servers`, `max_tool_call_iterations` (20), `turn_timeout` (600 s; `None` is no limit), `initial_messages` (a starting history), `options` (engine-only settings) |
 | `TurnResult` | `agent_id`, `turn`, `answer`, `error`, `new_messages`, `elapsed`, `usage`, `session_ended`, `pending_tool_calls`; the properties `ok` and `suspended` |
 | `ToolCall` | `id`, `name`, `arguments` (a dict): a call a suspended turn waits on (D3) |
-| `MCPServer` | `url`, `alias`, `token`, `max_retries`, `retry_delay`, `timeout` |
+| `MCPServer` | `url`, `alias`, `token`, `max_retries` (3), `retry_delay` (0.5 s), `timeout` (seconds one request to the server may take, a tool call included; `None`, the default, leaves it to the backend, no shorter than the agent's `turn_timeout`) |
 
 `AgentSpec` checks, when it is built, what every engine relies on:
 
@@ -48,6 +48,9 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, ToolCall, TurnResult
   system message is refused: the system prompt is `role`. An assistant message may have
   `content: None`, or no `content`, with `tool_calls`; each call has an `id` and a function
   name. A tool message has a `tool_call_id` and may carry `name`.
+
+`MCPServer` checks that `alias` is not empty and that `timeout` is `None` or a finite number of
+seconds greater than 0.
 
 A turn's `TurnResult.new_messages` are the messages it added after its input: its prompt, or the
 tool results it handed back (D3). They hold the assistant's tool calls, the results of the tools
