@@ -145,8 +145,9 @@ compete for the same pools.
   agent's session until it ends. A turn never ends suspended on tool calls (contract D3), and a
   turn with `tool_results` is refused.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
-  False and logs why. To end an agent, call `stop_agents([agent_id])`. A running turn is bounded
-  by `AgentSpec.turn_timeout`.
+  False and logs why. To end an agent, call `stop_agents([agent_id])`; until U11 that also loses
+  its conversation (see [Starting and stopping](#starting-and-stopping)). A running turn is
+  bounded by `AgentSpec.turn_timeout`.
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
@@ -156,9 +157,15 @@ compete for the same pools.
   own result starts with the prompt, the backend leaves it out.
 - **Uids.** A uid names one turn. The backend refuses a turn whose uid is still queued or running
   in it; a `Session` attaches such a repeat to the first turn instead of sending it. A `Session`
-  remembers the last `retained_tasks` ended tasks (100,000 by default), each with its
-  `TurnResult`; a turn submitted again with an older uid runs again, as a new turn of the agent.
-  Lower `retained_tasks` for long agent runs whose results are large.
+  remembers the last `retained_tasks` ended tasks (100,000 by default), and a repeat of one of
+  them gets its outcome: its state, `TurnResult` and `response`, or its failure. (Not
+  `task["usage"]`, which stays None on a repeat: read `return_value.usage`.) To run a turn again
+  on purpose, give it a new uid, for example a turn that failed because its agent stopped. Lower
+  `retained_tasks` for long agent runs whose results are large.
+- **Resent turns.** A turn sent again runs again, as a new turn of the agent, model calls and
+  tools included, when the `Session` no longer keeps its uid, or when it goes through a new
+  `Session`, for example in a new process after the owner restarts. Dragon's `send` takes no
+  key, so neither the backend nor Dragon can tell a resent turn from a new one (contract D4).
 
 What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the reason):
 
@@ -193,6 +200,14 @@ until shutdown, and their id may start again.
   execution backend's handle is attached) and removes the handle's log directory. If the join
   fails, the handle is kept and the failure logged; it is never terminated, which would end the
   runtime for every client. Calling it again is a no-op.
+- **A stop loses the conversation, until U11.** A stopped agent's id may start again, but only
+  with a new, empty conversation: Dragon's `AgentSpec` takes no starting history yet (upstream
+  request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)
+  loses its conversation too, and `shutdown()` loses every agent's. An owner that wants to
+  rebuild an agent later keeps its conversation as its turns end DONE (Dragon drops the input of
+  a failed turn), built from their `TurnResult.new_messages` in the form
+  `AgentSpec.initial_messages` takes, and starts the agent again with it once Dragon takes a
+  starting history.
 
 ## Experimental model client
 
