@@ -12,6 +12,9 @@ import pytest
 
 import rhapsody
 
+# pytester runs the agent conformance suite as another package would (test_testing_package.py).
+pytest_plugins = ["pytester"]
+
 
 @pytest.fixture
 def session_instance():

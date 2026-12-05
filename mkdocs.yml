@@ -119,6 +119,8 @@ nav:
   - Execution:
       - Overview: execution/index.md
       - Dragon Native Backend: execution/dragon-native.md
+      - Agent Backends (contract): execution/agent-backends.md
+      - Dragon Agent Backend: execution/dragon-agents.md
   - Data:
       - Overview: data-backends/index.md
       - Redis Data Backend: data-backends/redis.md

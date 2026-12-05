@@ -53,6 +53,27 @@ _WARN_LATE_QUEUES = 8
 _DESTROY_TIMEOUT_S = 120
 
 
+def _answer_text(outcome: Any) -> str:
+    """The text a prompt's outcome adds to ``task["response"]``: the reply, or its error."""
+    if isinstance(outcome, BaseException):
+        return f"ERROR: {type(outcome).__name__}: {outcome}"
+    return outcome.text
+
+
+def _make_dynamic_proxy(input_queue: Any, max_requests: int) -> Any:
+    """Dragon's own per-request client on the pipeline's input queue (dynamic batching).
+
+    With ``shared_replies``, every reply comes back on one queue read by one thread and goes to
+    the call that asked, so a waiting prompt holds no thread and no queue of its own. A module
+    function so that tests can replace the proxy at Dragon's boundary.
+    """
+    from dragon.ai.inference.llm_proxy import DragonQueueLLMProxy
+
+    return DragonQueueLLMProxy(
+        input_queue, max_concurrent_requests=max_requests, shared_replies=True
+    )
+
+
 def _unwrap_assistant_response(response: Any) -> Any:
     """Extract generated text from an ``Inference.query()`` response.
 
@@ -259,6 +280,30 @@ class DragonVllmInferenceBackend(BaseBackend):
     here (the model runs inside Dragon's pipeline), so the backend translates what Dragon reports
     into plain data and the inference instrumentation
     (``rhapsody.telemetry.instrumentation.inference``) turns it into spans and metrics.
+
+    Modes: the backend runs in one of three modes, set by ``batching`` and ``model``:
+
+    - pre-batch (the default, ``BatchingConfig(enabled=True, batch_type="pre-batch")``): RHAPSODY
+      forms the batches, as described above.
+    - dynamic batching (``BatchingConfig(enabled=True, batch_type="dynamic")``): Dragon batches
+      the requests itself.
+    - async streaming (``ModelConfig(use_async_streaming=True)`` with
+      ``BatchingConfig(enabled=False)``): Dragon's ``AsyncLLM`` loop runs up to vLLM's
+      ``max_num_seqs`` requests at once. Recommended for agents and mixed traffic. It needs a
+      Dragon build that has this loop (the lux-integration branch). Only this mode cancels a
+      timed-out request on the worker.
+
+    In the two per-request modes (and whenever batching is off) the backend sends every prompt as
+    one request through Dragon's own ``DragonQueueLLMProxy`` (at most ``max_inflight_requests`` at
+    once; more wait), the way agents' model clients send theirs. Each reply goes to the call that
+    asked, so answers keep their prompts' order; ``task["usage"]`` gets the token counts. RHAPSODY
+    forms no batches in these modes, so it emits no batch telemetry events and ignores
+    ``max_batch_size`` and ``max_batch_wait_ms``. ``input_queue()`` gives the pipeline's queue to
+    other clients of the same pipeline, such as an agent backend's agents.
+
+    Raises:
+        ValueError: ``ModelConfig(use_async_streaming=True)`` with batching on or left unset, or
+            with guardrails on: Dragon runs neither with async streaming.
     """
 
     telemetry_domain = "inference"
@@ -275,6 +320,7 @@ class DragonVllmInferenceBackend(BaseBackend):
         max_batch_size: int = 1024,
         max_batch_wait_ms: int = 500,
         name: Optional[str] = "vllm",
+        max_inflight_requests: int = 1024,
     ):
         if dragon is None:
             raise ImportError("Dragon is required for DragonVllmInferenceBackend.")
@@ -295,12 +341,37 @@ class DragonVllmInferenceBackend(BaseBackend):
         self.guardrails = guardrails or GuardrailsConfig(enabled=False)
         self.dynamic_worker = dynamic_worker or DynamicWorkerConfig(enabled=False)
 
-        if self.batching.batch_type != "pre-batch":
+        if self.batching.batch_type not in ("pre-batch", "dynamic"):
             raise NotImplementedError(
-                f"DragonVllmInferenceBackend only supports batching.batch_type='pre-batch' "
-                f"today, got {self.batching.batch_type!r}. 'dynamic' batch_type requires "
-                f"per-prompt query submission and is not yet supported by this backend."
+                f"DragonVllmInferenceBackend supports batching.batch_type 'pre-batch' or "
+                f"'dynamic', got {self.batching.batch_type!r}"
             )
+        # One request per prompt through Dragon's proxy (see the class docs), unless RHAPSODY
+        # forms the batches itself. With batching off Dragon reads one prompt per request,
+        # whatever batch_type says.
+        self._dynamic = not (self.batching.enabled and self.batching.batch_type == "pre-batch")
+        if self.model.use_async_streaming:
+            # Dragon refuses both pairs only when the pipeline starts; refuse them here at once.
+            if batching is None or self.batching.enabled:
+                given = "left unset (pre-batch)" if batching is None else "on"
+                raise ValueError(
+                    "ModelConfig(use_async_streaming=True) needs batching=BatchingConfig("
+                    f"enabled=False), but batching is {given}: Dragon's async streaming and its "
+                    "batching are mutually exclusive"
+                )
+            if self.guardrails.enabled:
+                raise ValueError(
+                    "ModelConfig(use_async_streaming=True) cannot run with guardrails: Dragon's "
+                    "async streaming and its guardrails are mutually exclusive; pass "
+                    "GuardrailsConfig(enabled=False)"
+                )
+        if max_inflight_requests < 1:
+            raise ValueError(
+                f"max_inflight_requests must be at least 1, got {max_inflight_requests}"
+            )
+        self.max_inflight_requests = max_inflight_requests
+        self._proxy: Any = None  # dynamic mode: made by initialize()
+        self._dynamic_runs: set[asyncio.Task] = set()  # dynamic mode: one per task in flight
 
         self.port = port
         self.use_service = use_service
@@ -369,6 +440,29 @@ class DragonVllmInferenceBackend(BaseBackend):
         """Get input queue (lazy)"""
         return self._get_or_create_queues()["input"]
 
+    def input_queue(self) -> Any:
+        """The pipeline's input queue, for clients that send their own requests to it.
+
+        An agent backend hands it to its agents, whose ``DragonQueueLLMProxy`` clients send one
+        chat request per model call. Async streaming and dynamic batching answer such requests;
+        with pre-batch batching they would get no reply.
+
+        Returns:
+            The Dragon queue the pipeline reads.
+
+        Raises:
+            RuntimeError: In pre-batch mode (``BatchingConfig(enabled=True,
+                batch_type="pre-batch")``).
+        """
+        if not self._dynamic:
+            raise RuntimeError(
+                "input_queue() needs a per-request mode: async streaming "
+                "(ModelConfig(use_async_streaming=True) with BatchingConfig(enabled=False)) or "
+                "BatchingConfig(batch_type='dynamic'); with pre-batch batching the pipeline does "
+                "not answer a client's single requests"
+            )
+        return self._get_input_queue()
+
     def register_callback(self, func: Callable[[dict, str], None]) -> None:
         """Register a callback for task state changes."""
         self._callback_func = func
@@ -376,14 +470,26 @@ class DragonVllmInferenceBackend(BaseBackend):
     async def submit_tasks(self, tasks: list[dict]) -> None:
         """Submit AITask objects for inference.
 
-        Each task is decomposed into prompts and added to the batching queue. An ``AITask`` always
-        has a prompt (its constructor refuses an empty one); a plain dict task is not validated.
+        Each task is decomposed into prompts and added to the batching queue. An ``AITask``
+        without ``agent_id`` always has a prompt (its constructor refuses an empty one); a plain
+        dict task is not validated.
+        A task with ``agent_id`` is one turn of an agent and belongs to an agent backend: it is
+        reported FAILED, with the reason, and never reaches the model.
         """
         if not self.is_initialized:
             await self.initialize()
 
         for task in tasks:
             uid = task["uid"]
+            agent_id = task.get("agent_id")
+            if agent_id is not None:
+                task["exception"] = ValueError(
+                    f"task {uid} is a turn of agent {agent_id!r}: send it to the agent backend, "
+                    f"not to the inference backend {self.name!r}"
+                )
+                if self._callback_func:
+                    self._callback_func(task, "FAILED")
+                continue
             self._tasks_in_flight[uid] = task
 
             # Report RUNNING state
@@ -393,6 +499,12 @@ class DragonVllmInferenceBackend(BaseBackend):
             # Extract prompts (can be single str or list[str])
             prompt = task.get("prompt")
             prompts = [prompt] if isinstance(prompt, str) else prompt
+
+            if self._dynamic:
+                run = asyncio.create_task(self._run_dynamic_task(task, prompts))
+                self._dynamic_runs.add(run)
+                run.add_done_callback(self._dynamic_runs.discard)
+                continue
 
             # Create a future to track this specific task's completion in batch processor
             completion_future = asyncio.Future()
@@ -415,9 +527,20 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         mode = "service" if self.use_service else "engine"
         logger.info(f"Initializing VLLM {mode} on {self.hostname}...")
-        logger.info(
-            f"Batching: max_size={self.max_batch_size}, max_wait={self.max_batch_wait_ms}ms"
-        )
+        if self._dynamic:
+            if self.model.use_async_streaming:
+                kind = "async streaming"
+            else:
+                kind = "dynamic batching" if self.batching.enabled else "batching off"
+            logger.info(
+                f"Mode: {kind}, one request per prompt, at most "
+                f"{self.max_inflight_requests} in flight"
+            )
+        else:
+            logger.info(
+                f"Mode: pre-batch, max_size={self.max_batch_size}, "
+                f"max_wait={self.max_batch_wait_ms}ms"
+            )
 
         config = self._build_inference_config()
 
@@ -437,8 +560,12 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         logger.info("VLLM pipeline initialized!")
 
-        # Start batch processor
-        self._batch_processor_task = asyncio.create_task(self._batch_processor())
+        if self._dynamic:
+            # Each prompt goes as one request through Dragon's own proxy.
+            self._proxy = _make_dynamic_proxy(input_queue, self.max_inflight_requests)
+        else:
+            # Start batch processor
+            self._batch_processor_task = asyncio.create_task(self._batch_processor())
 
         # Start HTTP server only if use_service=True
         if self.use_service:
@@ -841,6 +968,16 @@ class DragonVllmInferenceBackend(BaseBackend):
         if not self.is_initialized:
             raise RuntimeError("Not initialized. Call await initialize() first.")
 
+        if self._dynamic:
+            try:
+                outcomes = await asyncio.wait_for(
+                    asyncio.gather(*(self._ask(p) for p in prompts), return_exceptions=True),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError:
+                raise TimeoutError(f"Request timed out after {timeout}s") from None
+            return [_answer_text(outcome) for outcome in outcomes]
+
         # Create future for this request
         future = asyncio.Future()
         request = PendingRequest(prompts=prompts, future=future)
@@ -869,6 +1006,9 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         mode = "service" if self.use_service else "engine"
         logger.info(f"Shutting down {mode}...")
+
+        if self._dynamic:
+            await self._end_dynamic_tasks()
 
         # Cancel batch processor
         if self._batch_processor_task:
@@ -904,6 +1044,84 @@ class DragonVllmInferenceBackend(BaseBackend):
             self.is_initialized = False
 
         logger.info(f"{mode.capitalize()} shutdown complete")
+
+    # ------------------------------------------------------------------ dynamic batching
+
+    def _messages(self, prompt: str) -> list[dict[str, str]]:
+        """The chat messages of one prompt, as ``Inference.query()`` builds them."""
+        system = self.model.system_prompt
+        system = " ".join(system) if isinstance(system, list) else system
+        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+
+    async def _ask(self, prompt: str) -> Any:
+        """One prompt as one request; its reply (a ``ChatResult``) or the exception it raised.
+
+        A prompt without a reply within ``_BATCH_RESPONSE_TIMEOUT_S`` raises ``TimeoutError``. In
+        async streaming the proxy then cancels its request on the worker; in the other modes the
+        worker sends no acceptance the proxy could cancel by, so the request runs to its end.
+        """
+        return await asyncio.wait_for(
+            self._proxy.chat(self._messages(prompt), return_usage=True), _BATCH_RESPONSE_TIMEOUT_S
+        )
+
+    async def _run_dynamic_task(self, task: dict, prompts: list[str]) -> None:
+        """Ask every prompt of a task at once; report the task DONE or FAILED when all ended."""
+        uid = task["uid"]
+        outcomes = await asyncio.gather(*(self._ask(p) for p in prompts), return_exceptions=True)
+        if self._tasks_in_flight.pop(uid, None) is None:
+            return  # already reported (shutdown)
+        timed_out = sum(isinstance(o, TimeoutError) for o in outcomes)
+        error = next(
+            (
+                o
+                for o in outcomes
+                if isinstance(o, BaseException) and not isinstance(o, TimeoutError)
+            ),
+            None,
+        )
+        replies = [o for o in outcomes if not isinstance(o, BaseException)]
+        task["response"] = [_answer_text(o) for o in outcomes]
+        task["usage"] = {
+            "prompt_tokens": sum(r.prompt_tokens or 0 for r in replies),
+            "output_tokens": sum(r.output_tokens or 0 for r in replies),
+            "cached_prompt_tokens": sum(r.cached_prompt_tokens or 0 for r in replies),
+            "partial": len(replies) < len(outcomes)
+            or any(r.prompt_tokens is None or r.output_tokens is None for r in replies),
+        }
+        state = "DONE"
+        if error is not None:
+            task["exception"] = error
+            state = "FAILED"
+        elif timed_out:
+            task["exception"] = TimeoutError(
+                f"{timed_out} of {len(prompts)} prompts got no response within "
+                f"{_BATCH_RESPONSE_TIMEOUT_S}s"
+            )
+            state = "FAILED"
+        if self._callback_func:
+            self._callback_func(task, state)
+
+    async def _end_dynamic_tasks(self) -> None:
+        """At shutdown: stop every task in flight, report it CANCELED, close the proxy."""
+        runs = list(self._dynamic_runs)
+        for run in runs:
+            run.cancel()
+        await asyncio.gather(*runs, return_exceptions=True)
+        unfinished = list(self._tasks_in_flight)
+        if unfinished:
+            logger.warning(
+                f"Shutdown: {len(unfinished)} task(s) had not finished; reporting them CANCELED "
+                f"(first: {unfinished[:5]})"
+            )
+        for uid in unfinished:
+            task = self._tasks_in_flight.pop(uid)
+            if self._callback_func:
+                self._callback_func(task, "CANCELED")
+        if self._proxy is not None:
+            try:
+                await self._proxy.shutdown()
+            except Exception as e:
+                logger.warning(f"Closing the inference proxy failed: {e}")
 
     async def _destroy_pipeline_off_loop(self) -> bool:
         """Run ``Inference.destroy()`` in a daemon thread and wait at most ``_DESTROY_TIMEOUT_S``.
@@ -1150,8 +1368,8 @@ class DragonVllmInferenceBackend(BaseBackend):
             self._callback_func(task, state)
 
     def get_task_states_map(self) -> Any:
-        # Return a mapper that includes terminal states
-        return StateMapper("vllm")
+        # The states are registered under this backend's name (see __init__).
+        return StateMapper(self.name)
 
     def build_task(self, task: dict) -> None:
         pass

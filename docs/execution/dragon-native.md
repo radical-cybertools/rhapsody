@@ -258,7 +258,8 @@ MPI, so set `"pmi": "none"` for jobs that don't: it logs neither warning.
 - **Cancel and shutdown.** `cancel_task` reports CANCELED at once, the kill follows in the
   background, and it returns False for an unknown or finished task, as the Concurrent and Dask
   backends do. `shutdown()` kills what still runs at once and reports it CANCELED, where
-  `DragonExecutionBackend` gives tasks up to 10 s to end.
+  `DragonExecutionBackend` gives tasks up to 5 s (`SHUTDOWN_GRACE_S`) to end, then reports the
+  rest CANCELED without stopping them.
 - **Shutdown ends the processes 64 at a time.** Idle workers are told to stop, busy workers get
   SIGKILL, and process and group tasks SIGTERM, then SIGKILL after `kill_grace`; a worker that has
   not exited 5 s after its stop gets SIGKILL too. One non-blocking `multi_join` finds the
