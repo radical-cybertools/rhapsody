@@ -164,6 +164,9 @@ def check_turn_answer(task, number: int) -> None:
     assert (result.turn, result.error) == (number, None)
     assert task["response"] == result.answer == f"answer:{task['prompt']}|users={number + 1}"
     assert task["usage"] == expected_usage(messages)
+    # The contract's new_messages start after the prompt (agent-backends.md).
+    prompt = {"role": "user", "content": task["prompt"]}
+    assert prompt not in [{k: m.get(k) for k in prompt} for m in result.new_messages]
 
 
 # In the fakes module, so a Dragon process on another node can run them (test_dragon_agents_scale).

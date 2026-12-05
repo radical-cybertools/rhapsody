@@ -61,6 +61,10 @@ class EchoAgentBackend(AgentBackend):
         self.gates[prompt] = asyncio.Event()
         return self.gates[prompt]
 
+    def history(self, agent_id: str) -> list[dict]:
+        """A copy of the conversation the agent holds: its starting history, then its turns'."""
+        return list(self._agents[agent_id].history)
+
     def max_in_flight(self, agent_id: str) -> int:
         """The most turns of the agent that ran at once (the contract allows one)."""
         return self._agents[agent_id].max_in_flight
@@ -134,8 +138,9 @@ class EchoAgentBackend(AgentBackend):
             if prompt in self.gates:
                 await self.gates[prompt].wait()
             answer = f"{agent_id} re: {prompt}"
-            sent = len(agent.history) + 1
-            new = [{"role": "user", "content": prompt}, {"role": "assistant", "content": answer}]
+            agent.history.append({"role": "user", "content": prompt})
+            sent = len(agent.history)
+            new = [{"role": "assistant", "content": answer}]  # what the turn added after its prompt
             agent.history.extend(new)
             usage = {"prompt_tokens": sent, "output_tokens": 1, "cached_prompt_tokens": 0}
             usage.update(model_calls=1, partial=False)
@@ -186,6 +191,9 @@ class EchoEngine:
 
     def answer(self, agent_id: str, prompt: str) -> str:
         return f"{agent_id} re: {prompt}"
+
+    def history(self, agent_id: str) -> list[dict]:
+        return self.backend.history(agent_id)
 
     def unsupported_spec(self, agent_id: str) -> AgentSpec:
         # EchoAgentBackend runs no tools, so an MCP server is a field it cannot honour (D5).

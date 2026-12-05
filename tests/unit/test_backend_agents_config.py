@@ -111,6 +111,68 @@ def test_agent_spec_refuses_an_assistant_message_with_neither_content_nor_tool_c
         AgentSpec(agent_id="a0", initial_messages=[{"role": "assistant", "content": None}])
 
 
+def test_agent_spec_takes_an_assistant_message_with_tool_calls_and_no_content_key():
+    call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+    history = [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [call]}]
+
+    assert AgentSpec(agent_id="a0", initial_messages=history).initial_messages == history
+
+
+def test_agent_spec_takes_a_history_that_ends_with_tool_calls_pending():
+    """A conversation saved while a turn waited for its tool results: the last assistant
+    message has tool calls and no tool message answers them."""
+    history = [{"role": "user", "content": "Did run 12 converge?"}, TOOL_CALL_TURN[0]]
+
+    assert AgentSpec(agent_id="a0", initial_messages=history).initial_messages == history
+
+
+@pytest.mark.parametrize("call_id", ["toolu_01XyZ9", "call-7f3a", "0", "chatcmpl-tool-9:1"])
+def test_agent_spec_keeps_tool_call_ids_from_another_engine(call_id):
+    history = [
+        {"role": "user", "content": "Did run 12 converge?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**TOOL_CALL_TURN[0]["tool_calls"][0], "id": call_id}],
+        },
+        {**TOOL_CALL_TURN[1], "tool_call_id": call_id},
+    ]
+
+    spec = AgentSpec(agent_id="a0", initial_messages=history)
+
+    assert spec.initial_messages[1]["tool_calls"][0]["id"] == call_id
+    assert spec.initial_messages[2]["tool_call_id"] == call_id
+
+
+@pytest.mark.parametrize(
+    "message,match",
+    [
+        ({"role": "assistant", "content": None, "tool_calls": "lookup"}, "not a list"),
+        ({"role": "assistant", "content": None, "tool_calls": [{"function": {"name": "f"}}]}, "id"),
+        (
+            {"role": "assistant", "content": None, "tool_calls": [{"id": " ", "function": {}}]},
+            "id",
+        ),
+        ({"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]}, "function name"),
+        ({"role": "assistant", "content": "x", "tool_calls": ["c1"]}, "id"),
+        ({"role": "tool", "content": "{}"}, "tool_call_id"),
+        ({"role": "tool", "tool_call_id": "", "content": "{}"}, "tool_call_id"),
+    ],
+    ids=[
+        "calls-not-a-list",
+        "no-id",
+        "blank-id",
+        "no-name",
+        "call-not-a-dict",
+        "no-call-id",
+        "blank-call-id",
+    ],
+)
+def test_agent_spec_refuses_tool_calls_and_results_without_their_ids(message, match):
+    with pytest.raises(ValueError, match=match):
+        AgentSpec(agent_id="a0", initial_messages=[{"role": "user", "content": "go"}, message])
+
+
 def test_agent_spec_names_the_bad_message_index():
     history = [{"role": "user", "content": "hi"}, {"role": "system", "content": "x"}]
 

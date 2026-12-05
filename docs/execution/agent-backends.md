@@ -45,8 +45,15 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, TurnResult
 - `agent_id` is a non-empty string;
 - every message of `initial_messages` is a dict whose `role` is `user`, `assistant` or `tool`. A
   system message is refused: the system prompt is `role`. An assistant message may have
-  `content: None` with `tool_calls`, and a tool message may carry `name`. So a turn's
-  `new_messages`, after the user's message, can be fed back in as they are.
+  `content: None`, or no `content`, with `tool_calls`; each call has an `id` and a function
+  name. A tool message has a `tool_call_id` and may carry `name`.
+
+A turn's `TurnResult.new_messages` are the messages it added after its prompt: the assistant's tool
+calls, the tools' results and the final answer. So an owner saves a conversation as each turn's
+prompt, as a user message, then its `new_messages`, and an agent started with that as
+`initial_messages` holds the same conversation. A backend keeps the messages as given: tool-call
+ids from another engine stay as they are, and the last assistant message may have tool calls
+whose results have not come yet.
 
 ## The decisions
 
@@ -149,9 +156,16 @@ class TestMyAgentBackend(AgentBackendConformance):
         await backend.shutdown()
 ```
 
+Two handles are optional. `unsupported` names the optional parts of the contract the engine does
+not implement, and the suite skips their checks: today only `"initial_messages"` (the Dragon
+backend names it until U11). `history(agent_id)` returns the conversation the engine holds for an
+agent; the checks that compare conversations (a starting history kept as given, the round trip of
+`new_messages`) skip without it.
+
 - **Start from the echo engine.** `rhapsody.testing.echo_agent` ships `EchoAgentBackend`, an
-  engine of about 150 lines with no Dragon, and `EchoEngine`, its `AgentEngine`. RHAPSODY runs the
-  suite against them and against the Dragon backend on a fake Dragon Batch runtime.
+  engine of about 200 lines with no Dragon, and `EchoEngine`, its `AgentEngine` (with
+  `history`). RHAPSODY runs the suite against them and against the Dragon backend on a fake Dragon
+  Batch runtime.
 - **Settings.** Each check carries its `asyncio` mark, so the suite runs in pytest-asyncio's auto
   and strict modes. Set `asyncio_default_fixture_loop_scope = "function"` in your pytest
   configuration; pytest-asyncio warns without it. A slower engine raises the class attributes

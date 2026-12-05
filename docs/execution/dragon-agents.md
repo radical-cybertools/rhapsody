@@ -150,6 +150,8 @@ compete for the same pools.
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
   that failed before it reached Dragon (refused, or queued when its agent stopped or died) has
   no `return_value`. `TurnResult.turn` counts from 0 at each start of the agent.
+  `TurnResult.new_messages` start after the turn's prompt, as the contract says: if Dragon's
+  own result starts with the prompt, the backend leaves it out.
 - **Uids.** A uid names one turn. The backend refuses a turn whose uid is still queued or running
   in it; a `Session` attaches such a repeat to the first turn instead of sending it. A `Session`
   remembers the last `retained_tasks` ended tasks (100,000 by default), and a repeat of one of

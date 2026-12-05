@@ -130,6 +130,15 @@ def _clone_batch(batch: Any) -> Any:
     return cloudpickle.loads(cloudpickle.dumps(batch))
 
 
+def _after_prompt(messages: Any, prompt: str) -> list[dict[str, Any]]:
+    """A turn's messages without its prompt: ``TurnResult.new_messages`` start after it."""
+    messages = list(messages)
+    first = messages[0] if messages else None
+    if isinstance(first, dict) and first.get("role") == "user" and first.get("content") == prompt:
+        return messages[1:]
+    return messages
+
+
 def _usage(usage: TurnUsage | None) -> dict[str, Any] | None:
     """A turn's usage as the contract's ``usage`` dict (:data:`USAGE_KEYS`)."""
     if usage is None:
@@ -755,7 +764,7 @@ class DragonAgentBackend(AgentBackend):
             turn=dragon_result.turn,
             answer=dragon_result.answer,
             error=dragon_result.error,
-            new_messages=list(dragon_result.new_messages),
+            new_messages=_after_prompt(dragon_result.new_messages, task["prompt"]),
             elapsed=dragon_result.elapsed,
             usage=_usage(result.usage),
             session_ended=result.session_ended,

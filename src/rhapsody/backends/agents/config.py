@@ -66,10 +66,12 @@ class AgentSpec:
         max_tool_call_iterations: Most model and tool rounds in one turn.
         turn_timeout: Seconds one turn may take; ``None`` means no limit.
         initial_messages: The conversation the agent starts from, for example a saved one: user,
-            assistant and tool messages, in order, as chat-message dicts. A turn's
-            ``TurnResult.new_messages`` can be fed back in as they are. Empty means a new
-            conversation. A backend that cannot start from a history refuses a non-empty one
-            (D5).
+            assistant and tool messages, in order, as chat-message dicts. A saved conversation is
+            each turn's prompt, as a user message, then its ``TurnResult.new_messages``, fed back
+            in as they are. The backend keeps the messages as given, tool-call ids included, even
+            those of another engine, and the last assistant message may have tool calls with no
+            results yet. Empty means a new conversation. A backend that cannot start from a
+            history refuses a non-empty one (D5).
         options: Settings only one engine has, as that backend's options type; ``None`` means
             the backend's defaults.
 
@@ -116,12 +118,36 @@ def _message_problem(message: Any) -> str | None:
         return f"has role {role!r}, not one of {list(_HISTORY_ROLES)}"
     content = message.get("content")
     if role == "assistant":
-        if isinstance(content, str) or (content is None and message.get("tool_calls")):
+        tool_calls = message.get("tool_calls")
+        if tool_calls is not None:
+            problem = _tool_calls_problem(tool_calls)
+            if problem is not None:
+                return problem
+        if isinstance(content, str) or (content is None and tool_calls):
             return None
         return "is an assistant message with neither string content nor tool_calls"
     if not isinstance(content, str):
         return f"is a {role} message without string content"
+    if role == "tool" and not _is_name(message.get("tool_call_id")):
+        return "is a tool message without a tool_call_id"
     return None
+
+
+def _tool_calls_problem(tool_calls: Any) -> str | None:
+    """Why an assistant message's ``tool_calls`` cannot be kept as given, or None if they can."""
+    if not isinstance(tool_calls, list):
+        return f"has tool_calls that are a {type(tool_calls).__name__}, not a list"
+    for index, call in enumerate(tool_calls):
+        function = call.get("function") if isinstance(call, dict) else None
+        if not _is_name(call.get("id") if isinstance(call, dict) else None):
+            return f"has tool_calls[{index}] without an id"
+        if not isinstance(function, dict) or not _is_name(function.get("name")):
+            return f"has tool_calls[{index}] without a function name"
+    return None
+
+
+def _is_name(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
 
 
 @dataclass
@@ -135,8 +161,9 @@ class TurnResult:
         turn: The turn's index since this start of the agent, from 0 (D4).
         answer: The final answer, or ``None`` if the turn failed.
         error: Why the turn failed, or ``None``.
-        new_messages: The messages the turn added to the conversation, tool calls and tool
-            results included.
+        new_messages: The messages the turn added to the conversation after its prompt: the
+            assistant's tool calls, the tools' results and the final answer. The prompt is not
+            one of them.
         elapsed: Seconds the turn took in the engine.
         usage: Token usage under the contract's ``USAGE_KEYS``, or ``None``.
         session_ended: True if the agent's session ended with this turn: no later turn can run.
