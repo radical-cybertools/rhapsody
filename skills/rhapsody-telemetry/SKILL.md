@@ -12,7 +12,7 @@ description: >-
   OpenTelemetry/OTLP export of a RHAPSODY session. For running and placing tasks use
   rhapsody-execution; for scaling studies and comparing configurations use rhapsody-performance.
 metadata:
-  rhapsody-version: "0.7.0"
+  rhapsody-version: "0.8.0"
 ---
 
 # RHAPSODY Telemetry

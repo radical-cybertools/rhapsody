@@ -74,6 +74,17 @@ processes and in logs and traces, so the owner keeps IDs unique.
 - ``stop_agents`` with an ID that names no agent raises ``ValueError``.
 - ``TurnResult.turn`` counts turns since this start of the agent: a restarted or resumed agent
   begins again at 0. Owners key turns by the task's ``uid``.
+- A turn sent again runs again, model calls and tools included, unless a ``Session`` catches it.
+  A ``Session`` attaches a turn whose uid it holds (a running turn, or one of the ended turns it
+  keeps, the last ``retained_tasks``, failed ones included) to that turn and does not send it.
+  Elsewhere, for example through a new ``Session`` in a new process after the owner restarts, the
+  turn reaches the engine. The contract gives an engine no key to recognise it, so today's
+  engines run it as a new turn; the Dragon backend refuses it while the first is still queued or
+  running there. An owner that must not run a turn twice checks its own record before it sends
+  the turn again.
+- Reserved: a key the owner chooses for each turn (it may be the uid), honoured by every engine
+  across restarts of the agent, so that a turn sent again gets the first run's result instead of
+  running again.
 
 **D5 Fields a backend cannot honour.** For any field, not only ``initial_messages``, a backend
 refuses a non-default value it cannot honour: ``start_agents`` reports that agent as not started,
@@ -86,6 +97,14 @@ with a ``NotImplementedError`` that says why. A backend never ignores such a val
 
 **D6 Cancel.** A backend may refuse to cancel one turn: ``cancel_task`` then returns False, logs
 why, and the turn goes on. ``stop_agents`` is the guaranteed way to end an agent and its turns.
+
+- An agent started again begins from its ``AgentSpec.initial_messages``, never from the
+  conversation it had before the stop. To go on from that conversation, the owner keeps it as
+  the agent's turns end DONE, built from their ``TurnResult.new_messages`` in the form
+  ``initial_messages`` takes, and starts the agent again with it.
+- On Dragon, until U11, that conversation cannot be restored: the Dragon backend refuses
+  ``initial_messages`` (D5), so the agent starts again with an empty one. An owner keeps the
+  conversation anyway, to rebuild the agent once Dragon takes a starting history.
 
 **D7 Dependencies.** A new engine's backend lives in its own package and subclasses
 :class:`AgentBackend`; RHAPSODY never imports it. It passes the shared test suite
