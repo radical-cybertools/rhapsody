@@ -567,6 +567,14 @@ class TestAITaskForAnAgent:
         assert isinstance(reconstructed, AITask)
         assert reconstructed["tool_results"] == self.RESULTS
 
+    def test_from_dict_takes_a_results_turn_without_a_prompt_key(self):
+        data = {"agent_id": "analyst-0", "backend": "agents", "tool_results": self.RESULTS}
+
+        task = rhapsody.BaseTask.from_dict(data)
+
+        assert isinstance(task, AITask)
+        assert (task["prompt"], task["tool_results"]) == (None, self.RESULTS)
+
     def test_from_dict_names_tool_results_when_it_cannot_tell_the_type(self):
         with pytest.raises(TaskValidationError, match="tool_results"):
             rhapsody.BaseTask.from_dict({"uid": "t0", "agent_id": "analyst-0"})

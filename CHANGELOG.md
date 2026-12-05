@@ -14,10 +14,10 @@
   later), and the `dev` extra now includes it; `import rhapsody` does not import
   `rhapsody.testing`. See `docs/execution/agent-backends.md`.
   - Checks for `AgentSpec.initial_messages`: a history from another engine, and one that ends
-    with tool calls still pending, start as given; each turn's prompt and `new_messages` rebuild
+    with tool calls still pending, start as given; each turn's input and `new_messages` rebuild
     the conversation. An engine skips them by naming `"initial_messages"` in its optional
     `unsupported` handle; they compare conversations through an optional `history` handle.
-  - `TurnResult.new_messages` holds what a turn added after its prompt, not the prompt, as
+  - `TurnResult.new_messages` holds what a turn added after its input, not the input, as
     `agent-backends.md` already said; `EchoAgentBackend` now follows it, and
     `DragonAgentBackend` leaves out a prompt that Dragon's own result starts with.
   - `AgentSpec` refuses a history whose tool calls lack an `id` or a function name, or whose
@@ -30,11 +30,12 @@
   Dragon backend never suspends a turn and refuses a turn with `tool_results`.
   - An owner saves a conversation as each turn's input, its prompt or its `tool_results`, then its
     `new_messages`.
-  - An engine's conformance fixture names `"suspend"` in `unsupported`, or gives
-    `suspend(prompt)`. An engine that takes a starting history but never suspends a turn refuses
+  - An engine that never suspends a turn names `"suspend"` in its fixture's `unsupported`; the
+    checks that make a turn suspend skip without `suspend(prompt)`. An engine that takes a starting history but never suspends a turn refuses
     a history that ends with tool calls pending; `EchoAgentBackend(suspends=False)` is one.
-  - `TurnResult` refuses pending tool calls with an answer, an error, `session_ended` or a
-    repeated id.
+  - `TurnResult` refuses pending tool calls that are not a list, or that come with an answer, an
+    error, `session_ended` or a repeated id. `BaseTask.from_dict` takes a results turn without a
+    `prompt` key.
 - **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
   `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
   (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a

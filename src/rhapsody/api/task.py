@@ -249,6 +249,8 @@ class BaseTask(dict, ABC):
         # prompt list ``[]`` or empty string — still routes to the right class
         # instead of being treated as absent.
         if data.get("prompt") is not None or data.get("tool_results") is not None:
+            if "prompt" not in data:  # a turn that hands back tool results has none (D3)
+                data = {**data, "prompt": None}
             return AITask(**data)
         elif data.get("executable") is not None or data.get("function") is not None:
             return ComputeTask(**data)

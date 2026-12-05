@@ -37,27 +37,32 @@ tool calls for the owner to run (as Flowgentic's ``Suspended``).
   results of those the engine ran: the pending calls are that message's calls with no result,
   with the same ids.
 - A pending call's id is unique within the agent's conversation, also after a restart from it,
-  so a result never matches a later call. ``arguments`` are the model's JSON, parsed as an
-  object: an engine suspends only on a call whose arguments parse as one, and never puts ``{}``
-  in their place.
-- The agent then waits for the results, for as long as the owner takes: ``turn_timeout`` bounds
-  a turn, not the wait. Its next turn hands them back: an ``AITask`` with ``prompt=None`` and
-  ``tool_results``, one tool message per pending call (``{"role": "tool", "tool_call_id": <id>,
-  "content": <str>}``), in any order. It is a new task with a new ``uid``: a ``Session`` takes a
-  task with the suspended turn's ``uid`` for that turn again. The engine adds the results to the
-  conversation and goes on in that turn, which ends answered, failed or suspended again; its
-  ``new_messages`` start after the results.
+  so a result never matches a later call. ``arguments`` are the model's JSON, parsed as an object.
+  An engine never suspends on a call whose arguments are not a JSON object: it sends the error
+  back to the model, or fails the turn.
+- The agent then waits for the results, for as long as the owner takes. The suspended turn has
+  ended, so a waiting agent holds no turn slot and costs only memory: ``turn_timeout`` bounds a
+  turn, not the wait, and the owner ends a wait with ``stop_agents``. The agent's next turn hands
+  the results back: an ``AITask`` with ``prompt=None`` and ``tool_results``, one tool message per
+  pending call (``{"role": "tool", "tool_call_id": <id>, "content": <str>}``), in any order. It is
+  a new task with a new ``uid``: a ``Session`` takes a task with the suspended turn's ``uid`` for
+  that turn again. The engine adds the results to the conversation and goes on in that turn, which
+  ends answered, failed or suspended again; its ``new_messages`` start after the results.
 - A turn that does not fit ends FAILED without a ``TurnResult``, and the agent waits as before: a
   prompt while the agent waits, results while it waits for none, or results that miss a pending
   call or name another. Whether a turn fits is decided when it runs, after the agent's earlier
-  turns, so a prompt queued behind a turn that suspends fails.
+  turns, so a prompt queued behind a turn that suspends fails. Send results again, with a new
+  ``uid``, only after a results turn ended FAILED: the agent still waits for the same calls. After
+  one ended DONE, it waits for none of them.
 - An engine that takes ``initial_messages`` and suspends turns starts an agent whose history ends
-  with tool calls that have no results waiting for those results. An engine that never suspends a
-  turn refuses such a history (D5): no turn could hand the results back.
-- Which calls suspend a turn, instead of running in it, is the engine's choice. An engine that
-  never suspends a turn fails every turn with ``tool_results``. The Dragon backend never suspends
-  one: Dragon runs an agent's tools inside its turn.
-- Flowgentic's ``Interrupted`` (a stop for a person's input, not a tool call) stays reserved.
+  with tool calls that have no results waiting for those results. An engine that never suspends
+  a turn refuses such a history (D5): no turn could hand the results back.
+- Which calls suspend a turn, instead of running in it, is the engine's choice until the owner
+  can name the tools it runs, with an ``AgentSpec`` field (planned). An engine that never suspends
+  a turn fails every turn with ``tool_results``. The Dragon backend never suspends one: Dragon runs
+  an agent's tools inside its turn.
+- Flowgentic's ``Interrupted`` (a stop for a person's input, not a tool call) is outside D3 and
+  stays reserved.
 
 **D4 IDs.** The owner of the agents (AUTONMI, or a Flowgentic campaign) names them, and RHAPSODY
 uses each ID as given. It never rewrites or salts an ID: an ID must stay the same across

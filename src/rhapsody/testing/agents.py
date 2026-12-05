@@ -101,8 +101,8 @@ class AgentEngine(Protocol):
     """What the suite needs from one engine besides the backend.
 
     ``unsupported``, ``history`` and ``suspend`` are optional: an engine without ``unsupported``
-    implements every optional part, the checks that need ``history`` skip without it, and an
-    engine that implements ``"suspend"`` gives ``suspend``.
+    implements every optional part, and the checks that need ``history`` or ``suspend`` skip
+    without them.
     """
 
     backend: AgentBackend  # running, named "agents"
@@ -195,6 +195,18 @@ def implements(engine, part: str) -> bool:
 def skip_unless_implemented(engine, part: str) -> None:
     if not implements(engine, part):
         pytest.skip(f"the engine does not implement {part}")
+
+
+def can_suspend(engine) -> bool:
+    """True if the engine suspends turns and its fixture gives ``suspend(prompt)``."""
+    return implements(engine, "suspend") and hasattr(engine, "suspend")
+
+
+def skip_unless_it_can_suspend(engine) -> None:
+    """Skip a check that makes a turn suspend, as the checks that need ``history`` skip."""
+    skip_unless_implemented(engine, "suspend")
+    if not hasattr(engine, "suspend"):
+        pytest.skip("the engine gives no suspend(prompt)")
 
 
 class AgentBackendConformance:
@@ -489,7 +501,7 @@ class AgentBackendConformance:
         for prompt, task in zip(prompts, tasks):
             assert task["state"] == "DONE"
             saved += [{"role": "user", "content": prompt}, *task["return_value"].new_messages]
-        if implements(engine, "suspend"):
+        if can_suspend(engine):
             engine.suspend("needs a tool")
             asked = turn("t3", "a0", "needs a tool")
             await settle(await session.submit_tasks([asked]), self.turn_timeout)
@@ -510,7 +522,7 @@ class AgentBackendConformance:
 
     @pytest.mark.asyncio
     async def test_a_turn_suspends_and_the_next_hands_back_the_results(self, engine, session):
-        skip_unless_implemented(engine, "suspend")
+        skip_unless_it_can_suspend(engine)
         await engine.backend.start_agents([AgentSpec("a0")])
         engine.suspend("needs a tool")
         first = turn("t0", "a0", "needs a tool")
@@ -528,8 +540,9 @@ class AgentBackendConformance:
         assert len({call.id for call in calls}) == len(calls)
         # new_messages end with the assistant's message that made the calls, then the results of
         # those the engine ran: the pending calls are that message's calls with no result.
-        pending = [(call.id, call.name, call.arguments) for call in calls]
-        assert unanswered_calls(result.new_messages) == pending
+        # In any order: D3 does not order them.
+        pending = sorted((call.id, call.name, call.arguments) for call in calls)
+        assert sorted(unanswered_calls(result.new_messages)) == pending
 
         second = results_turn("t1", "a0", results_for(calls))
         after = turn("t2", "a0", "and then?")
@@ -552,7 +565,7 @@ class AgentBackendConformance:
     ):
         """A prompt, a missing result, an unknown id or an extra result fails; the agent keeps
         waiting."""
-        skip_unless_implemented(engine, "suspend")
+        skip_unless_it_can_suspend(engine)
         backend = engine.backend
         await backend.start_agents([AgentSpec("a0")])
         engine.suspend("needs a tool")
@@ -658,7 +671,7 @@ class AgentBackendConformance:
         later has a new id, so the first results, sent again, fail.
         """
         skip_unless_implemented(engine, "initial_messages")
-        skip_unless_implemented(engine, "suspend")
+        skip_unless_it_can_suspend(engine)
         backend = engine.backend
         await backend.start_agents([AgentSpec("a0")])
         engine.suspend("needs a tool")

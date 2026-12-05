@@ -32,6 +32,30 @@ class TestEchoAgentBackendThatNeverSuspendsConformance(AgentBackendConformance):
         await backend.shutdown()
 
 
+class EchoEngineWithoutSuspend:
+    """An engine fixture written before suspended turns: neither ``unsupported`` nor
+    ``suspend()``."""
+
+    def __init__(self, backend: EchoAgentBackend) -> None:
+        self.backend = backend
+        self._engine = EchoEngine(backend)
+
+    def __getattr__(self, name):
+        if name in ("unsupported", "suspend"):
+            raise AttributeError(name)
+        return getattr(self._engine, name)
+
+
+class TestEchoAgentBackendWithoutTheSuspendHandleConformance(AgentBackendConformance):
+    """The checks that make a turn suspend skip without ``suspend()``; the rest still run."""
+
+    @pytest.fixture
+    async def engine(self):
+        backend = EchoAgentBackend()
+        yield EchoEngineWithoutSuspend(backend)
+        await backend.shutdown()
+
+
 @pytest.mark.parametrize("arguments", ["{not json", "[13]"], ids=["not-json", "not-an-object"])
 async def test_a_pending_call_whose_arguments_are_not_an_object_is_refused_at_start(arguments):
     """The engine cannot hand such a call to the owner as a ToolCall (D3), so it reports the agent

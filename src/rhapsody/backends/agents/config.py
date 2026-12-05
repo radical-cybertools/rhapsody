@@ -210,8 +210,9 @@ class TurnResult:
             unless the turn is suspended (D3). The agent's next turn hands back their results.
 
     Raises:
-        ValueError: If ``pending_tool_calls`` are set and are not ``ToolCall`` objects with
-            distinct ids, or the turn also has an answer, an error or ``session_ended`` (D3).
+        ValueError: If ``pending_tool_calls`` is not a list of ``ToolCall`` objects with
+            distinct ids, or holds calls and the turn also has an answer, an error or
+            ``session_ended`` (D3).
     """
 
     agent_id: str
@@ -226,6 +227,11 @@ class TurnResult:
 
     def __post_init__(self) -> None:
         calls = self.pending_tool_calls
+        if not isinstance(calls, list):
+            raise ValueError(
+                "TurnResult.pending_tool_calls must be a list of ToolCall, got "
+                f"{type(calls).__name__}"
+            )
         if not calls:
             return
         if not all(isinstance(call, ToolCall) for call in calls):
