@@ -299,7 +299,7 @@ def test_mcp_server_defaults():
     server = MCPServer(url="http://localhost:8000/mcp", alias="sim")
 
     # token, max_retries and retry_delay are Dragon's MCPServerConfig defaults; timeout None
-    # leaves the bound to the backend, which keeps it no shorter than turn_timeout.
+    # leaves the bound to the backend (Dragon's uses the agent's turn_timeout).
     assert (server.token, server.max_retries, server.retry_delay, server.timeout) == (
         None,
         3,

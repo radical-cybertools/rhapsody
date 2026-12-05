@@ -115,7 +115,7 @@ def _mcp_server_config(
     """Dragon's ``MCPServerConfig`` for ``server``, an MCP server of an agent with ``turn_timeout``.
 
     Dragon gives ``timeout`` to ``fastmcp.Client(timeout=...)``, which bounds every request on the
-    connection with it: each request while connecting, and every tool call, since Dragon passes
+    connection with it: ``initialize``, the tool listing, and every tool call, since Dragon passes
     no timeout of its own to a call. So ``timeout=None`` becomes the agent's ``turn_timeout``: a
     tool call may take as long as its turn. With no ``turn_timeout`` either it stays ``None``,
     which fastmcp reads as no bound per request.

@@ -39,7 +39,7 @@ from rhapsody.backends.agents import AgentSpec, MCPServer, ToolCall, TurnResult
 | `AgentSpec` | `agent_id`, `role` (the system prompt), `tools`, `mcp_servers`, `max_tool_call_iterations` (20), `turn_timeout` (600 s; `None` is no limit), `initial_messages` (a starting history), `options` (engine-only settings) |
 | `TurnResult` | `agent_id`, `turn`, `answer`, `error`, `new_messages`, `elapsed`, `usage`, `session_ended`, `pending_tool_calls`; the properties `ok` and `suspended` |
 | `ToolCall` | `id`, `name`, `arguments` (a dict): a call a suspended turn waits on (D3) |
-| `MCPServer` | `url`, `alias`, `token`, `max_retries` (3), `retry_delay` (0.5 s), `timeout` (seconds one request to the server may take, a tool call included; `None`, the default, leaves it to the backend, no shorter than the agent's `turn_timeout`) |
+| `MCPServer` | `url`, `alias`, `token`, `max_retries` (3), `retry_delay` (0.5 s), `timeout` (seconds one request to the server may take, a tool call included; `None`, the default, leaves it to the backend: Dragon uses the agent's `turn_timeout`) |
 
 `AgentSpec` checks, when it is built, what every engine relies on:
 

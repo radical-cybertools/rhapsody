@@ -39,10 +39,9 @@ class MCPServer:
         max_retries: Connection attempts before giving up.
         retry_delay: Seconds between attempts.
         timeout: Seconds one request to the server may take, a tool call included: a tool call
-            that takes longer fails. ``None`` (the default) leaves the bound to the backend,
-            which keeps it no shorter than the agent's ``turn_timeout``; the Dragon backend
-            uses ``turn_timeout`` itself. On Dragon the same bound also applies to each request
-            while connecting.
+            that takes longer fails. ``None`` (the default) leaves the bound to the backend; the
+            Dragon backend uses the agent's ``turn_timeout``, and on Dragon the bound also
+            applies to connecting (see the Dragon agents page).
 
     Raises:
         ValueError: If ``alias`` is empty, or ``timeout`` is neither ``None`` nor a finite

@@ -89,6 +89,16 @@
 
 ### Changed
 
+- **EXPERIMENTAL API CHANGE: `MCPServer.timeout` defaults to `None`, and Dragon agents use their
+  `turn_timeout` for it.** It was 5 s, documented as one connection attempt's bound, on the
+  experimental agent branch only (no release had it). Dragon passes it to
+  `fastmcp.Client(timeout=...)`, which bounds every request on the connection with it, tool calls
+  included, so every MCP tool call longer than 5 s failed. `None` leaves the bound to the
+  backend: `DragonAgentBackend` passes the agent's `turn_timeout`, and `None` (no bound per
+  request) when that is `None` too. A `timeout` that is set goes to Dragon as it is. `MCPServer`
+  now refuses a `timeout` that is not `None` or a finite number of seconds > 0, such as `0`
+  (fastmcp's "no bound") or infinity. `docs/execution/dragon-agents.md` has a new "MCP servers"
+  section, which also covers connections that agents share and a server that never answers.
 - **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
   agent API is now an engine-neutral contract that Dragon implements first and other engines
   (Flowgentic, LangGraph) can implement in their own packages. See
@@ -134,15 +144,6 @@
 
 ### Fixed
 
-- **BEHAVIOUR CHANGE: `MCPServer.timeout` defaults to `None`, and Dragon agents use their
-  `turn_timeout` for it** (experimental agent API). Dragon passes the timeout to
-  `fastmcp.Client(timeout=...)`, which bounds every request on the connection with it, tool calls
-  included, so with the old default of 5 s every MCP tool call longer than 5 s failed. The docs
-  said it bounded one connection attempt. `None` now leaves the bound to the backend, no shorter
-  than the agent's `turn_timeout`; `DragonAgentBackend` passes `turn_timeout`, or `None`, no bound
-  per request, when `turn_timeout` is `None`. A `timeout` that is set goes to Dragon as it is.
-  `MCPServer` refuses a `timeout` that is not `None` or a finite number of seconds > 0 (fastmcp
-  read `0` as no bound). `docs/execution/dragon-agents.md` has a new "MCP servers" section.
 - **`DragonVllmInferenceBackend` named anything but `"vllm"` can join a `Session`.** It
   registered its task states under its own `name` but looked them up under `"vllm"`, so
   `Session(backends=[...])` raised `ValueError: Backend 'vllm' not registered` unless another

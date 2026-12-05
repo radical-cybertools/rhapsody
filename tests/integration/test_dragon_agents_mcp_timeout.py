@@ -5,7 +5,9 @@ request on the connection with it, tool calls included. These tests build Dragon
 ``MCPServerConfig`` as ``DragonAgentBackend`` does (``_mcp_server_config``), hand it to Dragon's
 own MCP client factory (``dragon.ai.agent.batch.runtime._default_mcp_factory``, the one an agent's
 turn uses), and call a tool of a local FastMCP server that sleeps longer than the old default of
-5 s. The call ends only when the timeout is shorter than the call.
+5 s. The call ends only when the timeout is shorter than the call. A last test shows that
+fastmcp's ``client_init_timeout`` (``FASTMCP_CLIENT_INIT_TIMEOUT``) bounds connecting to a server
+that never answers, whatever the timeout.
 
 They need Dragon's agent package (``dragon.ai.agent.batch``, Dragon's lux-integration line),
 fastmcp and uvicorn, but not the Dragon launcher. CI (PyPI Dragon) skips them. Run::
@@ -16,6 +18,7 @@ The tests use no pytest-asyncio: each runs its client with ``asyncio.run``.
 """
 
 import asyncio
+import os
 import socket
 import threading
 import time
@@ -42,6 +45,22 @@ if not hasattr(dragon_runtime, "_default_mcp_factory"):
 
 OLD_DEFAULT = 5.0  # MCPServer.timeout before it became None
 CALL_SECONDS = OLD_DEFAULT + 1.5  # a tool call longer than the old default
+
+
+@pytest.fixture(scope="module", autouse=True)
+def no_proxy_for_this_host():
+    """Keep the client's requests to 127.0.0.1 off any HTTP proxy the node sets."""
+    saved = {name: os.environ.get(name) for name in ("NO_PROXY", "no_proxy")}
+    for name, value in saved.items():
+        os.environ[name] = ",".join(filter(None, [value, "127.0.0.1", "localhost"]))
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 @pytest.fixture(scope="module")
@@ -80,8 +99,12 @@ def dragon_config(spec: AgentSpec):
     return _mcp_server_config(_dragon_types(), server, spec.turn_timeout)
 
 
-def call_sleep(config, seconds: float) -> tuple[str, float]:
-    """Connect Dragon's MCP client as an agent's turn does, call ``sleep``; (result, seconds)."""
+def call_sleep(config, seconds: float) -> tuple[object, float]:
+    """Connect Dragon's MCP client as an agent's turn does, then call ``sleep``.
+
+    Connecting must succeed. Returns the call's result, or the exception it raised, and the seconds
+    the call took (the connection not included).
+    """
 
     async def run():
         client = dragon_runtime._default_mcp_factory(config)
@@ -89,10 +112,10 @@ def call_sleep(config, seconds: float) -> tuple[str, float]:
         try:
             began = time.monotonic()
             try:
-                result = await client.call_tool(f"{config.alias}__sleep", {"seconds": seconds})
-            finally:
-                elapsed = time.monotonic() - began
-            return str(result), elapsed
+                outcome = await client.call_tool(f"{config.alias}__sleep", {"seconds": seconds})
+            except Exception as exc:
+                outcome = exc
+            return outcome, time.monotonic() - began
         finally:
             await client.close()
 
@@ -104,8 +127,8 @@ def test_a_call_longer_than_the_old_default_finishes_by_default(mcp_url):
     config = dragon_config(spec)
 
     assert config.timeout == spec.turn_timeout == 600.0
-    result, elapsed = call_sleep(config, CALL_SECONDS)
-    assert "slept" in result
+    outcome, elapsed = call_sleep(config, CALL_SECONDS)
+    assert "slept" in str(outcome), repr(outcome)
     assert elapsed >= CALL_SECONDS
 
 
@@ -113,17 +136,13 @@ def test_the_old_default_ends_that_call(mcp_url):
     """The bug: a timeout of 5 s ends a 6.5 s tool call, not only the connection."""
     spec = AgentSpec("a0", mcp_servers=[MCPServer(url=mcp_url, alias="sim", timeout=OLD_DEFAULT)])
     config = dragon_config(spec)
-    began = time.monotonic()
 
-    with pytest.raises(Exception) as failure:
-        call_sleep(config, CALL_SECONDS)
+    outcome, elapsed = call_sleep(config, CALL_SECONDS)
 
-    elapsed = time.monotonic() - began
     assert config.timeout == OLD_DEFAULT
-    assert elapsed < CALL_SECONDS, (
-        f"the call was not cut short ({elapsed:.1f} s): {failure.value!r}"
-    )
-    assert "time" in f"{failure.value!r} {failure.value.__cause__!r}".lower()
+    assert isinstance(outcome, Exception), f"the call finished: {outcome!r}"
+    assert OLD_DEFAULT - 0.5 <= elapsed < CALL_SECONDS - 0.5, f"{elapsed:.2f} s: {outcome!r}"
+    assert "time" in f"{outcome!r} {outcome.__cause__!r}".lower()
 
 
 def test_no_turn_timeout_leaves_the_call_unbounded(mcp_url):
@@ -131,5 +150,31 @@ def test_no_turn_timeout_leaves_the_call_unbounded(mcp_url):
     config = dragon_config(spec)
 
     assert config.timeout is None
-    result, _ = call_sleep(config, CALL_SECONDS)
-    assert "slept" in result
+    outcome, _ = call_sleep(config, CALL_SECONDS)
+    assert "slept" in str(outcome), repr(outcome)
+
+
+def test_client_init_timeout_bounds_connecting_to_a_silent_server(monkeypatch):
+    """A server that accepts connections and never answers: with the default timeout (the
+    turn's 600 s) connecting would take minutes; fastmcp's client_init_timeout ends it."""
+    silent = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(16)  # the kernel accepts; nothing ever reads or answers
+    url = f"http://127.0.0.1:{silent.getsockname()[1]}/mcp"
+    monkeypatch.setattr(fastmcp.settings, "client_init_timeout", 1.0)
+    spec = AgentSpec("a0", mcp_servers=[MCPServer(url=url, alias="sim", max_retries=1)])
+    config = dragon_config(spec)
+
+    async def connect():
+        client = dragon_runtime._default_mcp_factory(config)
+        await client.start(config.url, config.token)
+
+    began = time.monotonic()
+    try:
+        with pytest.raises(ConnectionError):
+            asyncio.run(connect())
+    finally:
+        silent.close()
+
+    assert config.timeout == 600.0
+    assert time.monotonic() - began < 10.0
