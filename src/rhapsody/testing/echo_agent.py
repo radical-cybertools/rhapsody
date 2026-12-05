@@ -1,25 +1,36 @@
 """EchoAgentBackend: an agent engine for tests, with no Dragon, and the template for a new engine.
 
-It passes :class:`rhapsody.testing.agents.AgentBackendConformance`; RHAPSODY's
-``tests/unit/test_backend_agents_echo.py`` shows its ``engine`` fixture.
+It passes :class:`rhapsody.testing.agents.AgentBackendConformance`. :class:`EchoEngine` is its
+``AgentEngine``, the handles the suite needs; an engine's ``engine`` fixture can follow it::
+
+    class TestEcho(AgentBackendConformance):
+        @pytest_asyncio.fixture
+        async def engine(self):
+            backend = EchoAgentBackend()
+            yield EchoEngine(backend)
+            await backend.shutdown()
 
 Each turn answers ``"<agent_id> re: <prompt>"``. The agent keeps its conversation, starting from
 ``AgentSpec.initial_messages``. It honours every engine-neutral field except tools: a spec with
 ``tools`` or ``mcp_servers`` is refused for that agent (D5). A held prompt (:meth:`hold`) makes its
-turn wait, so tests can catch a turn in flight.
+turn wait, so tests can catch a turn in flight. Neither class needs pytest.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from collections.abc import Iterable
 
 from rhapsody.api.errors import TaskExecutionError
 from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents.config import MCPServer
 from rhapsody.backends.agents.config import TurnResult
 from rhapsody.backends.agents.contract import AgentBackend
 from rhapsody.backends.agents.contract import AgentState
+
+__all__ = ["EchoAgentBackend", "EchoEngine"]
 
 
 class _Agent:
@@ -43,8 +54,16 @@ class EchoAgentBackend(AgentBackend):
         self.started: set[tuple[str, str]] = set()
 
     def hold(self, prompt: str) -> asyncio.Event:
+        """Make the turn with ``prompt`` wait until the returned event is set.
+
+        ``EchoEngine.hold`` wraps it into the release callable of ``AgentEngine.hold``.
+        """
         self.gates[prompt] = asyncio.Event()
         return self.gates[prompt]
+
+    def max_in_flight(self, agent_id: str) -> int:
+        """The most turns of the agent that ran at once (the contract allows one)."""
+        return self._agents[agent_id].max_in_flight
 
     # -- the agent lifecycle
 
@@ -148,3 +167,28 @@ class EchoAgentBackend(AgentBackend):
 
     def state(self) -> str:
         return self._state
+
+
+class EchoEngine:
+    """The :class:`rhapsody.testing.agents.AgentEngine` of an :class:`EchoAgentBackend`."""
+
+    def __init__(self, backend: EchoAgentBackend) -> None:
+        self.backend = backend
+
+    def hold(self, prompt: str) -> Callable[[], None]:
+        return self.backend.hold(prompt).set
+
+    def running(self, agent_id: str, prompt: str) -> bool:
+        return (agent_id, prompt) in self.backend.started
+
+    def max_in_flight(self, agent_id: str) -> int:
+        return self.backend.max_in_flight(agent_id)
+
+    def answer(self, agent_id: str, prompt: str) -> str:
+        return f"{agent_id} re: {prompt}"
+
+    def unsupported_spec(self, agent_id: str) -> AgentSpec:
+        # EchoAgentBackend runs no tools, so an MCP server is a field it cannot honour (D5).
+        return AgentSpec(
+            agent_id, mcp_servers=[MCPServer(url="http://localhost:1/mcp", alias="sim")]
+        )
