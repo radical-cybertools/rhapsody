@@ -824,6 +824,55 @@ async def test_turn_timeout_none_passes_through(agents):
     assert dragon_spec_of(agents, "a0").turn_timeout is None
 
 
+# Dragon gives MCPServerConfig.timeout to fastmcp.Client(timeout=...), which bounds every
+# request on the connection with it, tool calls included. So an MCPServer without a timeout gets
+# the agent's turn_timeout: a tool call may take as long as its turn.
+
+
+@pytest.mark.parametrize(
+    ("turn", "expected"),
+    [({}, 600.0), ({"turn_timeout": 42.0}, 42.0), ({"turn_timeout": 7200.0}, 7200.0)],
+    ids=["default-turn-timeout", "short-turn", "long-turn"],
+)
+async def test_mcp_timeout_none_becomes_the_turn_timeout(agents, turn, expected):
+    spec = AgentSpec("a0", mcp_servers=[MCPServer(url="http://sim:8000/mcp", alias="sim")], **turn)
+
+    assert await agents.start_agents([spec]) == {}
+
+    assert [server.timeout for server in dragon_spec_of(agents, "a0").mcp_servers] == [expected]
+
+
+async def test_mcp_timeout_none_with_no_turn_timeout_is_no_bound(agents):
+    spec = AgentSpec(
+        "a0",
+        turn_timeout=None,
+        mcp_servers=[MCPServer(url="http://sim:8000/mcp", alias="sim")],
+    )
+
+    assert await agents.start_agents([spec]) == {}
+
+    # fastmcp reads a None timeout as no bound per request.
+    assert dragon_spec_of(agents, "a0").mcp_servers[0].timeout is None
+
+
+@pytest.mark.parametrize("turn_timeout", [60.0, None])
+async def test_an_mcp_timeout_that_is_set_wins_over_the_turn_timeout(agents, turn_timeout):
+    spec = AgentSpec(
+        "a0",
+        turn_timeout=turn_timeout,
+        mcp_servers=[
+            MCPServer(url="http://sim:8000/mcp", alias="short", timeout=2.0),
+            MCPServer(url="http://sim:8000/mcp", alias="long", timeout=900.0),
+            MCPServer(url="http://sim:8001/mcp", alias="default"),
+        ],
+    )
+
+    assert await agents.start_agents([spec]) == {}
+
+    timeouts = {s.alias: s.timeout for s in dragon_spec_of(agents, "a0").mcp_servers}
+    assert timeouts == {"short": 2.0, "long": 900.0, "default": turn_timeout}
+
+
 async def test_initial_messages_are_refused_until_dragon_takes_a_history(agents):
     history = [{"role": "user", "content": "earlier question"}]
 
