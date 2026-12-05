@@ -14,6 +14,7 @@ example ``DragonAgentOptions``). They import nothing from any engine.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from dataclasses import field
 from typing import Any
@@ -28,8 +29,8 @@ _HISTORY_ROLES = ("user", "assistant", "tool")
 class MCPServer:
     """An MCP server whose tools an agent can call.
 
-    The fields are those of Dragon's ``MCPServerConfig``. An engine that cannot honour one of
-    them refuses the agent at start (D5).
+    The fields are those of Dragon's ``MCPServerConfig``; only ``timeout`` has another default.
+    An engine that cannot honour one of them refuses the agent at start (D5).
 
     Args:
         url: The server's HTTP or HTTPS endpoint.
@@ -37,10 +38,15 @@ class MCPServer:
         token: A bearer token, if the server needs one.
         max_retries: Connection attempts before giving up.
         retry_delay: Seconds between attempts.
-        timeout: Seconds one connection attempt may take.
+        timeout: Seconds one request to the server may take, a tool call included: a tool call
+            that takes longer fails. ``None`` (the default) leaves the bound to the backend,
+            which keeps it no shorter than the agent's ``turn_timeout``; the Dragon backend
+            uses ``turn_timeout`` itself. On Dragon the same bound also applies to each request
+            while connecting.
 
     Raises:
-        ValueError: If ``alias`` is empty.
+        ValueError: If ``alias`` is empty, or ``timeout`` is neither ``None`` nor a finite
+            number of seconds > 0.
     """
 
     url: str
@@ -48,11 +54,22 @@ class MCPServer:
     token: str | None = None
     max_retries: int = 3
     retry_delay: float = 0.5
-    timeout: float = 5.0
+    timeout: float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.alias, str) or not self.alias.strip():
             raise ValueError(f"MCPServer needs a non-empty alias (url={self.url!r})")
+        timeout = self.timeout
+        if timeout is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError(
+                f"MCPServer {self.alias!r}: timeout must be None or a finite number of seconds "
+                f"> 0, got {timeout!r}"
+            )
 
 
 @dataclass

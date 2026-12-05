@@ -295,15 +295,32 @@ def test_tool_call_checks_its_fields(fields, match):
 # --------------------------------------------------------------------------- MCPServer
 
 
-def test_mcp_server_defaults_match_dragons_mcp_server_config():
+def test_mcp_server_defaults():
     server = MCPServer(url="http://localhost:8000/mcp", alias="sim")
 
+    # token, max_retries and retry_delay are Dragon's MCPServerConfig defaults; timeout None
+    # leaves the bound to the backend, which keeps it no shorter than turn_timeout.
     assert (server.token, server.max_retries, server.retry_delay, server.timeout) == (
         None,
         3,
         0.5,
-        5.0,
+        None,
     )
+
+
+@pytest.mark.parametrize("timeout", [0.5, 9, 600.0, None])
+def test_mcp_server_takes_a_positive_timeout_or_none(timeout):
+    server = MCPServer(url="http://localhost:8000/mcp", alias="sim", timeout=timeout)
+
+    assert server.timeout == timeout
+
+
+@pytest.mark.parametrize(
+    "timeout", [0, 0.0, -1.0, float("nan"), float("inf"), -float("inf"), True, "5"]
+)
+def test_mcp_server_refuses_a_timeout_that_is_not_seconds(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        MCPServer(url="http://localhost:8000/mcp", alias="sim", timeout=timeout)
 
 
 @pytest.mark.parametrize("alias", ["", "  "])
