@@ -128,12 +128,36 @@ Subclass `AgentBackend` and implement:
 `AgentBackend` already registers the default task states and provides `task_state_cb`,
 `get_task_states_map` and a no-op `build_task`.
 
-**The conformance suite.** `tests/unit/agent_backend_conformance.py` holds one test suite that
-every engine passes. Subclass `AgentBackendConformance` and give it an `engine` fixture: the
-running backend (named `"agents"`) plus a few handles (hold a turn, the most turns in flight, the
-answer, a spec the engine cannot honour). It runs today against the Dragon backend on a fake
-Dragon Batch runtime and against `EchoAgentBackend` (`tests/unit/echo_agent_backend.py`), a
-test-only engine of about 150 lines with no Dragon: start from it.
+**The conformance suite.** `rhapsody.testing.agents.AgentBackendConformance` holds one test suite
+that every engine passes. It ships with RHAPSODY, so an engine's own package runs it from its own
+tests; it needs pytest and pytest-asyncio (`pip install 'rhapsody-py[testing]'`). Subclass it and
+give it an `engine` fixture: the running backend (named `"agents"`) plus a few handles (hold a
+turn, the most turns in flight, the answer, a spec the engine cannot honour), as described by
+`rhapsody.testing.agents.AgentEngine`:
+
+```python
+import pytest_asyncio
+
+from rhapsody.testing.agents import AgentBackendConformance
+
+
+class TestMyAgentBackend(AgentBackendConformance):
+    @pytest_asyncio.fixture  # a plain @pytest.fixture works in pytest-asyncio's auto mode
+    async def engine(self):
+        backend = MyAgentBackend(name="agents")
+        yield MyEngine(backend)  # hold, running, max_in_flight, answer, unsupported_spec
+        await backend.shutdown()
+```
+
+- **Start from the echo engine.** `rhapsody.testing.echo_agent` ships `EchoAgentBackend`, an
+  engine of about 150 lines with no Dragon, and `EchoEngine`, its `AgentEngine`. RHAPSODY runs the
+  suite against them and against the Dragon backend on a fake Dragon Batch runtime.
+- **Settings.** Each check carries its `asyncio` mark, so the suite runs in pytest-asyncio's auto
+  and strict modes. Set `asyncio_default_fixture_loop_scope = "function"` in your pytest
+  configuration; pytest-asyncio warns without it. A slower engine raises the class attributes
+  `turn_timeout` (30 s) and `wait_timeout` (10 s) in its subclass.
+- **Before a release.** The suite is not in a released `rhapsody-py` yet. Install it from the
+  branch: `pip install "rhapsody-py[testing] @ git+https://github.com/radical-cybertools/rhapsody@experimental/dragon-agents"`.
 
 ## How a Flowgentic backend would plug in
 

@@ -74,7 +74,7 @@ why, and the turn goes on. ``stop_agents`` is the guaranteed way to end an agent
 
 **D7 Dependencies.** A new engine's backend lives in its own package and subclasses
 :class:`AgentBackend`; RHAPSODY never imports it. It passes the shared test suite
-``tests/unit/agent_backend_conformance.py``. See ``docs/execution/agent-backends.md``.
+``rhapsody.testing.agents.AgentBackendConformance``. See ``docs/execution/agent-backends.md``.
 """
 
 from __future__ import annotations

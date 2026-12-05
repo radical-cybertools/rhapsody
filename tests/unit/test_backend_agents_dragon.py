@@ -17,7 +17,6 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from agent_backend_conformance import AgentBackendConformance
 from fake_batch_agents import FakeAgentRuntime
 from fake_batch_agents import FakeBatch
 from fake_batch_agents import FakeDragonSpec
@@ -47,6 +46,7 @@ from rhapsody.backends.agents.dragon import AgentState
 from rhapsody.backends.agents.dragon import DragonAgentBackend
 from rhapsody.backends.agents.dragon import DragonAgentOptions
 from rhapsody.backends.execution import _batch_monitor as monitor_module
+from rhapsody.testing.agents import AgentBackendConformance
 
 TERMINAL = {"DONE", "FAILED", "CANCELED"}
 
