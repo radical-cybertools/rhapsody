@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A vLLM start that was cancelled or failed no longer leaves vLLM running.**
+  `DragonVllmInferenceBackend.initialize()` builds Dragon's `Inference` pipeline in a thread, which
+  a cancel cannot stop, and `shutdown()` did nothing unless the start had finished. So a start
+  cancelled while vLLM loaded, or one that failed after the pipeline was up (the HTTP server could
+  not bind its port, say), left the pipeline, vLLM and the input queue behind. Now a start that
+  fails or is cancelled cleans up before `initialize()` raises: it stops the batch processor and
+  the HTTP server, waits for the pipeline thread to end, then destroys the pipeline. Further
+  cancels do not cut that cleanup short, nor does the end of `asyncio.run()`: the program ends
+  once the cleanup's `destroy()` has returned (at most 120 s).
+  - BEHAVIOUR CHANGE: a cancelled or failing `initialize()` returns only after the cleanup: as
+    long as vLLM takes to finish loading (at most 10 minutes) plus `destroy()` (at most 120 s). A
+    timeout around `initialize()` stretches by as much. Cancelling it a second time ends the
+    wait, not the cleanup. The start logs a warning when it cleans up.
+  - A pipeline still starting after those 10 minutes is destroyed when it is up, if the program
+    still runs. A restart in the meantime builds a second pipeline beside it, which competes for
+    the same GPUs.
+  - `shutdown()` during a start stops it and waits for its cleanup; `initialize()` then raises
+    `RuntimeError`. One teardown runs at a time: two `shutdown()` calls at once destroy the
+    pipeline once. If the call that began the teardown is cancelled, the others finish it and
+    wait for its `destroy()`.
+  - A second `initialize()` during a start (`submit_tasks()` starts the backend too) waits for
+    that start instead of building a second pipeline, and raises `RuntimeError` (with the start's
+    error as its cause) if the start fails.
+  - The input queue is closed when no pipeline was built or `destroy()` failed, and `runner` and
+    `site` are reset to `None` once the HTTP server is stopped.
 
 ## [0.8.0] 2026-11-29
 
