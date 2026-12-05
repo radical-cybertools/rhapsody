@@ -205,9 +205,9 @@ until shutdown, and their id may start again.
   request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)
   loses its conversation too, and `shutdown()` loses every agent's. An owner that wants to
   rebuild an agent later keeps its conversation as its turns end DONE (Dragon drops the input of
-  a failed turn), built from their `TurnResult.new_messages` in the form
-  `AgentSpec.initial_messages` takes, and starts the agent again with it once Dragon takes a
-  starting history.
+  a failed turn): each turn's prompt, as a user message, then its `TurnResult.new_messages`. It
+  starts the agent again with that as `AgentSpec.initial_messages` once Dragon takes a starting
+  history.
 
 ## Experimental model client
 
