@@ -97,12 +97,16 @@ def test_model_name_convenience_field():
     assert backend.model_name == "my-model"
 
 
-def test_dynamic_batch_type_rejected():
-    """batch_type='dynamic' is out of scope for this backend and must fail fast."""
-    with pytest.raises(NotImplementedError):
+def test_unsupported_batch_type_rejected():
+    """A batch_type other than 'pre-batch' or 'dynamic' must fail fast.
+
+    'dynamic' used to be rejected here too; the backend supports it now (see
+    test_backend_ai_vllm_dynamic.py).
+    """
+    with pytest.raises(NotImplementedError, match="bogus"):
         DragonVllmInferenceBackend(
             model=_model_config(),
-            batching=BatchingConfig(enabled=True, batch_type="dynamic"),
+            batching=BatchingConfig(enabled=True, batch_type="bogus"),
             use_service=False,
         )
 
@@ -227,6 +231,28 @@ async def test_only_the_task_with_unanswered_prompts_fails(monkeypatch):
         assert final == {"t1": "DONE", "t2": "FAILED"}
         assert "exception" not in answered
         assert isinstance(starved["exception"], TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_of_an_agent_is_refused_without_reaching_the_model(monkeypatch):
+    """An AITask with agent_id belongs to the agent backend: it fails here, with the reason."""
+    seen = []
+
+    def respond(prompt):
+        seen.append(prompt)
+        return {"assistant": f"re: {prompt}"}
+
+    pipeline = _FakePipeline(respond=respond)
+    async with _running_backend(monkeypatch, pipeline=pipeline) as (backend, states):
+        turn = {"uid": "t1", "prompt": "is run 42 plausible?", "agent_id": "analyst-0"}
+        plain = {"uid": "t2", "prompt": "a"}
+        await backend.submit_tasks([turn, plain])
+        await _wait_terminal(states, 2)
+        final = {uid: state for uid, state in states if state in ("DONE", "FAILED")}
+        assert final == {"t1": "FAILED", "t2": "DONE"}
+        assert isinstance(turn["exception"], ValueError)
+        assert "analyst-0" in str(turn["exception"])
+        assert seen == ["a"]
 
 
 @pytest.mark.asyncio
@@ -1213,3 +1239,19 @@ async def test_a_session_sees_the_exception_of_a_failed_batch(monkeypatch, tmp_p
     assert isinstance(task["exception"], RuntimeError)
     (failed,) = [e for e in events if e.event_type == "TaskFailed"]
     assert failed.attributes["error_type"] == "RuntimeError"
+
+
+def test_state_map_belongs_to_the_backends_own_name(tmp_path):
+    """A backend not named "vllm" maps its states under its own name and joins a Session.
+
+    The states are registered under ``self.name``; the map must be looked up under the same name,
+    or a Session refuses the backend whenever no backend named "vllm" was registered before.
+    """
+    from rhapsody.api import Session
+
+    backend = DragonVllmInferenceBackend(
+        model=_model_config(), use_service=False, name="llm-own-states"
+    )
+    assert backend.get_task_states_map().backend_name == "llm-own-states"
+    session = Session(work_dir=str(tmp_path))
+    session.add_backend(backend)

@@ -2,6 +2,164 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`rhapsody.testing.agents`: the agent-backend conformance suite ships with RHAPSODY**
+  (experimental). An engine's own package (Flowgentic, for example) subclasses
+  `AgentBackendConformance` in its tests and gives it an `engine` fixture; the checks run in
+  pytest-asyncio's auto and strict modes, and a failed check shows its values.
+  `rhapsody.testing.echo_agent.EchoAgentBackend` is a small engine that passes it, the template for
+  a new one, and `EchoEngine` is its `engine` handles. The suite and the echo engine moved from
+  `tests/unit/`. The new `testing` extra installs pytest (8.4 or later) and pytest-asyncio (1.0 or
+  later), and the `dev` extra now includes it; `import rhapsody` does not import
+  `rhapsody.testing`. See `docs/execution/agent-backends.md`.
+  - Checks for `AgentSpec.initial_messages`: a history from another engine, and one that ends
+    with tool calls still pending, start as given; each turn's input and `new_messages` rebuild
+    the conversation. An engine skips them by naming `"initial_messages"` in its optional
+    `unsupported` handle; they compare conversations through an optional `history` handle.
+  - `TurnResult.new_messages` holds what a turn added after its input, not the input, as
+    `agent-backends.md` already said; `EchoAgentBackend` now follows it, and
+    `DragonAgentBackend` leaves out a prompt that Dragon's own result starts with.
+  - `AgentSpec` refuses a history whose tool calls lack an `id` or a function name, or whose
+    tool messages lack a `tool_call_id`.
+- **Suspended turns in the agent contract (D3)** (experimental; new public API:
+  `rhapsody.backends.agents.ToolCall`, `TurnResult.pending_tool_calls` and `suspended`,
+  `AITask(tool_results=...)`). A turn may end DONE suspended on tool calls for the owner to run;
+  the agent's next turn hands back their results as `tool_results`, with `prompt=None`.
+  `EchoAgentBackend` implements it, and the conformance suite checks it for engines that do. The
+  Dragon backend never suspends a turn and refuses a turn with `tool_results`.
+  - An owner saves a conversation as each turn's input, its prompt or its `tool_results`, then its
+    `new_messages`.
+  - An engine that never suspends a turn names `"suspend"` in its fixture's `unsupported`; the
+    checks that make a turn suspend skip without `suspend(prompt)`. An engine that takes a starting history but never suspends a turn refuses
+    a history that ends with tool calls pending; `EchoAgentBackend(suspends=False)` is one.
+  - `TurnResult` refuses pending tool calls that are not a list, or that come with an answer, an
+    error, `session_ended` or a repeated id. `BaseTask.from_dict` takes a results turn without a
+    `prompt` key.
+- **`DragonAgentBackend`** (experimental; new public API: `rhapsody.backends.DragonAgentBackend`,
+  `rhapsody.backends.agents.AgentState`). Runs long-lived Dragon agents
+  (`dragon.ai.agent.batch`) as generator sessions of a `DragonExecutionBackend`'s Batch, on a
+  cloned handle registered with `add_dependent`, and takes their turns as `AITask`s with
+  `agent_id`. `start_agents(specs)` returns `{agent_id: exception}` for the agents that did not
+  start; `stop_agents(agent_ids=None, timeout=None)` ends every turn the agents hold by its
+  deadline; `inference_queues()` gives the map for `AgentSpec.inference_queues`. One turn per
+  agent is in Dragon at a time, later ones wait in order; `cancel_task` returns False, since
+  Dragon cancels whole sessions only. See `docs/execution/dragon-agents.md`.
+  - `BatchMonitor` (internal): `report_cancel_errors=True` hands `deliver_cancelled` the
+    `TaskCancelledError` with each uid; no delivery runs after `stop()` returns; `discard()`
+    remembers a discarded task only while the monitor still tracked it, and for at most
+    `pending_timeout`. `DragonExecutionBackend` behaves as before.
+  - `TurnRecord.session_ended` (experimental client): True once Dragon's own agent session has
+    ended, so the agent backend marks the agent DEAD.
+- **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
+  - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
+  - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
+  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises `RuntimeError` in pre-batch mode.
+  - At shutdown, tasks still in flight are reported CANCELED.
+  - Pre-batch mode is unchanged. Dynamic mode emits no batch telemetry events.
+- **`DragonVllmInferenceBackend` supports Dragon's async streaming**, recommended for agents and
+  for agents next to plain `AITask`s. With `ModelConfig(use_async_streaming=True)` and
+  `BatchingConfig(enabled=False)`, the backend sends each prompt as one request, as in dynamic
+  mode, and Dragon's `AsyncLLM` loop runs up to vLLM's `max_num_seqs` requests at once.
+  `input_queue()` works in this mode. Only this mode cancels a timed-out request on the worker.
+  It needs Dragon's lux-integration build: the PyPI `dragonhpc==0.15.0` lacks the concurrent
+  loop. The constructor raises `ValueError` for async streaming with batching on or left unset,
+  and for async streaming with guardrails on; Dragon refused both only when the pipeline
+  started. See the inference modes in `docs/ai/index.md`.
+- **`AITask(agent_id=...)`: one turn of an agent** (experimental). With `agent_id` set, an
+  `AITask` is one message to an agent that an agent backend has started; `response` is the
+  agent's answer and the new `usage` result field its token usage. Such a task must name its
+  `backend` and send one message (a string), and must leave `model`, `inference_endpoint`,
+  `system_prompt`, `temperature`, `max_tokens`, `top_p`, `top_k` and `stop_sequences` unset,
+  because the agent's model, role and sampling are fixed when it starts; the constructor raises
+  `TaskValidationError` otherwise. An `AITask` without `agent_id` is unchanged.
+  `DragonVllmInferenceBackend` reports an `AITask` with `agent_id` FAILED, with the reason,
+  without sending it to the model. `rhapsody.backends.agents.config` re-exports the agent
+  types of `dragon.ai.agent.batch` (`AgentSpec`, `RuntimeOptions`, `TurnResult`) and
+  `MCPServerConfig`, as `rhapsody.backends.ai.config` does for `dragon.ai.inference`; they are
+  `None` without a Dragon that has the agent package.
+- **`DragonExecutionBackend.add_dependent(backend)`.** Registers a backend that uses this
+  backend's Batch, for example through a cloned handle. `shutdown()` shuts the dependents down,
+  newest first, before it closes the Batch, whatever order the `Session` holds the backends in;
+  a dependent that fails to shut down is logged and does not stop the shutdown.
+- **Example `examples/08-workload-ai-hpc-agents.py`** (experimental): `DragonAgentBackend` with
+  `DragonExecutionBackend` and `DragonVllmInferenceBackend` (async streaming) in one `Session`.
+  Agents analyse the results of compute tasks over two turns, using their memory of the first,
+  while a plain `AITask` shares the vLLM pipeline.
+
+### Changed
+
+- **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
+  agent API is now an engine-neutral contract that Dragon implements first and other engines
+  (Flowgentic, LangGraph) can implement in their own packages. See
+  `docs/execution/agent-backends.md`.
+  - New `rhapsody.backends.agents.contract`: the `AgentBackend` base class (`start_agents`,
+    `stop_agents`, `agent_state`, `agents`), `AgentState` (moved from `agents.dragon`, which
+    re-exports it), `USAGE_KEYS`, and the decisions D1-D7 every engine follows. It and
+    `agents.config` import nothing from Dragon; `rhapsody.backends.agents` exports them whether
+    Dragon is installed or not. `DragonAgentBackend` subclasses `AgentBackend`.
+  - `rhapsody.backends.agents.config` no longer re-exports Dragon's `AgentSpec`, `TurnResult`,
+    `RuntimeOptions` and `MCPServerConfig`. It defines RHAPSODY's `AgentSpec` (`agent_id`,
+    `role`, `tools`, `mcp_servers`, `max_tool_call_iterations`, `turn_timeout`,
+    `initial_messages`, `options`), `TurnResult` (adds `usage` and `session_ended`; `ok`) and
+    `MCPServer`.
+  - Dragon-only settings move to `rhapsody.backends.agents.dragon.DragonAgentOptions`
+    (`inference_queues`, `pipeline`, `memory`, `runtime`, `max_history_messages`,
+    `tool_context`), passed as `AgentSpec.options`. `inference_queues` now defaults to the
+    backend's `inference_queues()`. `RuntimeOptions` and `MemoryConfig` are re-exported from
+    `agents.dragon`.
+  - A turn's `return_value` is RHAPSODY's `TurnResult`, and only for a turn Dragon ran.
+  - `start_agents` raises `TypeError` for a spec that is not RHAPSODY's `AgentSpec`, and reports
+    an agent as not started for an `options` of another type (`TypeError`) and for a non-empty
+    `initial_messages` (`NotImplementedError`), which Dragon cannot take yet.
+  - Migration: `AgentSpec(agent_id=..., inference_queues=q, runtime=r, ...)` from
+    `agents.config` becomes `AgentSpec(agent_id=..., options=DragonAgentOptions(inference_queues=q,
+    runtime=r))`, with `AgentSpec` from `rhapsody.backends.agents` and `DragonAgentOptions` and
+    `RuntimeOptions` from `rhapsody.backends.agents.dragon`.
+- The Dragon monitor loop moved to `_batch_monitor.BatchMonitor`; no behaviour change.
+- **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
+  running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
+  and results and never reaches a backend. Before, a repeat of a running task was also sent to
+  the backend, which ran it again and kept it in place of the first task; a repeat of an ended
+  task ran again with a new future. A repeat of an ended task gets its `state`, `return_value`,
+  `response`, `exception` (a copy without the traceback), `stdout`, `stderr` and `exit_code`,
+  and a future that is already done. A repeat with another function or executable logs a
+  warning and still attaches. Repeats send no telemetry task events. To run the same work again,
+  give it a new uid. The Advanced Usage guide has the details.
+- **`Session(retained_tasks=100_000)`**: how many ended tasks the Session keeps for repeats, oldest
+  dropped first; `None` keeps all and `0` none. It replaces `Session._tasks`, which kept every task
+  object for the Session's life and was never read. A repeat of a dropped uid runs again.
+- **`wait_tasks()` on an ended task no longer keeps a future for it.** Each call gets a new future
+  that is already done.
+
+### Fixed
+
+- **`DragonVllmInferenceBackend` named anything but `"vllm"` can join a `Session`.** It
+  registered its task states under its own `name` but looked them up under `"vllm"`, so
+  `Session(backends=[...])` raised `ValueError: Backend 'vllm' not registered` unless another
+  backend named `"vllm"` had been created first.
+- **BEHAVIOUR CHANGE: `DragonVllmInferenceBackend` with `BatchingConfig(enabled=False,
+  batch_type="pre-batch")` sends one request per prompt.** It used to take the pre-batch path,
+  which sends a task's whole prompt list as one message; with batching off Dragon reads that list
+  as a single prompt. It now takes the per-request path of dynamic mode. Users of this
+  configuration lose the batch telemetry events (`BatchStarted`, `BatchDone`, `BatchFailed`), and
+  `max_batch_size` and `max_batch_wait_ms` are ignored; `max_inflight_requests` bounds the
+  prompts in flight instead.
+- **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` ends every task it still tracks.**
+  It used to clear its task registry after closing the Batch, so a task still running, or one
+  whose result arrived while the Batch was closing, never reached a final state and the caller's
+  future waited forever. Shutdown now lets tracked tasks finish for up to `SHUTDOWN_GRACE_S`
+  (5 s), delivering their results as usual, then reports the rest CANCELED (a task may still be
+  running in Dragon; its late result is ignored). The monitor thread now stops at the end of
+  the grace period; before, with tasks still tracked, it kept polling the closed Batch in a
+  tight error loop. The Batch is joined and closed in a worker thread, so the event loop keeps
+  running meanwhile.
+- **BEHAVIOUR CHANGE: `DragonExecutionBackend.shutdown()` no longer force-terminates a Batch
+  that joined.** It called `destroy()` after `join()`, which raises for a default (unmanaged)
+  Batch, and then fell back to `terminate()`, which also kills every other client of the same
+  Batch runtime. A Batch is now only joined (it shuts down once its last client has joined),
+  destroyed only if it was created with `managed_lifecycle=True`, and terminated only if it fails
+  to join, with a warning.
 
 ## [0.8.0] 2026-11-29
 
