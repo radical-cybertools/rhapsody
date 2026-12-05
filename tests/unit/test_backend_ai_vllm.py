@@ -1721,3 +1721,118 @@ async def test_a_call_that_waits_for_a_failing_start_gets_its_cause(monkeypatch)
         await asyncio.wait_for(second, 5)
     assert "no GPU left" in str(info.value.__cause__)
     assert pipeline.made == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_still_finishes_when_the_one_that_began_the_teardown_is_cancelled(
+    monkeypatch,
+):
+    """Two shutdown() calls at once (``Session.close()`` and a campaign's own cleanup, say).
+
+    The first began the teardown and is cancelled, which cancels the teardown. The second was never
+    cancelled: it must not raise ``CancelledError``, and it returns once ``destroy()`` ended.
+    """
+    released = threading.Event()
+    pipeline = _SlowDestroy(released)
+    backend = _starting_backend(monkeypatch, pipeline)
+    await asyncio.wait_for(backend.initialize(), 5)
+    first = asyncio.create_task(backend.shutdown())
+    second = asyncio.create_task(backend.shutdown())
+    try:
+        await _until(pipeline.destroy_entered.is_set)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+        await asyncio.sleep(0.05)
+        assert not second.done()  # it waits for destroy() to end
+    finally:
+        released.set()
+    await asyncio.wait_for(second, 5)
+    assert pipeline.destroy_ended.is_set()
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+def test_the_program_ends_only_after_the_cleanup_of_a_cancelled_start_destroyed_the_pipeline(
+    monkeypatch,
+):
+    """``main()`` gives up on a start whose cleanup is inside ``destroy()``, then returns.
+
+    ``asyncio.run()`` then cancels every task left, the cleanup's too: it must still return only
+    once ``destroy()`` ended, or the interpreter kills the thread that runs it.
+    """
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(destroy_release, release=init_release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        init_release.set()
+        await _until(pipeline.destroy_entered.is_set)
+        start.cancel()  # the caller stops waiting for the cleanup
+        await asyncio.wait([start], timeout=5)
+        threading.Timer(0.2, destroy_release.set).start()  # destroy() ends after main() returned
+
+    try:
+        asyncio.run(main())
+        assert pipeline.destroy_ended.is_set()
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert pipeline.destroy_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_cancelled_before_it_ran_runs_again(monkeypatch):
+    """The start failed after it made the input queue, before the pipeline thread existed, and its
+    cleanup was cancelled before its first step (``asyncio.run()`` does that at exit): the cleanup
+    runs again, so the input queue is closed and leaves the registry."""
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline)
+    make_queue, queues = backend._get_input_queue, []
+
+    def make_queue_then_fail():
+        queues.append(make_queue())
+        raise RuntimeError("no pipeline config")
+
+    backend._get_input_queue = make_queue_then_fail
+    make_teardown, teardowns = backend._teardown_once, []
+
+    def cancel_the_first_teardown():
+        task = make_teardown()
+        if not teardowns:
+            task.cancel()  # before its first step
+        teardowns.append(task)
+        return task
+
+    backend._teardown_once = cancel_the_first_teardown
+    with pytest.raises(RuntimeError, match="no pipeline config"):
+        await asyncio.wait_for(backend.initialize(), 5)
+    assert len(teardowns) == 2  # it ran again
+    assert pipeline.made == 0
+    assert queues[0].closed
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_and_a_shutdown_as_the_start_finishes_destroy_the_pipeline_once(monkeypatch):
+    """The caller's cancel and a shutdown() land in the step where the start finishes: the cancelled
+    initialize() and the shutdown() share one teardown."""
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline)
+    finish_start, stops = backend._start, []
+
+    async def start_then_get_stopped():
+        await finish_start()
+        starting.cancel()
+        stops.append(asyncio.create_task(backend.shutdown()))
+
+    backend._start = start_then_get_stopped
+    starting = asyncio.create_task(backend.initialize())
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(starting, 5)
+    await asyncio.wait_for(stops[0], 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
