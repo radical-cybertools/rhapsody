@@ -168,16 +168,16 @@ turn, the most turns in flight, the answer, a spec the engine cannot honour), as
 `rhapsody.testing.agents.AgentEngine`:
 
 ```python
-import pytest
+import pytest_asyncio
 
 from rhapsody.testing.agents import AgentBackendConformance
 
 
 class TestMyAgentBackend(AgentBackendConformance):
-    @pytest.fixture  # @pytest_asyncio.fixture in pytest-asyncio's strict mode
+    @pytest_asyncio.fixture  # a plain @pytest.fixture works in pytest-asyncio's auto mode
     async def engine(self):
         backend = MyAgentBackend(name="agents")
-        yield MyEngineHandles(backend)  # hold, running, max_in_flight, answer, unsupported_spec
+        yield MyEngine(backend)  # hold, running, max_in_flight, answer, unsupported_spec
         await backend.shutdown()
 ```
 
@@ -189,9 +189,17 @@ history kept as given, the round trip of `new_messages`) skip without it. An eng
 turns gives `suspend(prompt)`, which makes the turn with that prompt stop on two tool calls or
 more; an engine that does not names `"suspend"`.
 
-The suite runs today against the Dragon backend on a fake Dragon Batch runtime and against
-`rhapsody.testing.echo_agent.EchoAgentBackend`, an engine of about 280 lines with no Dragon:
-start from it. `EchoAgentBackend(suspends=False)` is an engine that never suspends a turn. RHAPSODY's `tests/unit/test_backend_agents_echo.py` shows its `engine` fixture.
+- **Start from the echo engine.** `rhapsody.testing.echo_agent` ships `EchoAgentBackend`, an
+  engine of about 330 lines with no Dragon, and `EchoEngine`, its `AgentEngine` (with
+  `history` and `suspend`). RHAPSODY runs the suite against them and against the Dragon backend on
+  a fake Dragon Batch runtime. `EchoAgentBackend(suspends=False)` is an engine that never
+  suspends a turn.
+- **Settings.** Each check carries its `asyncio` mark, so the suite runs in pytest-asyncio's auto
+  and strict modes. Set `asyncio_default_fixture_loop_scope = "function"` in your pytest
+  configuration; pytest-asyncio warns without it. A slower engine raises the class attributes
+  `turn_timeout` (30 s) and `wait_timeout` (10 s) in its subclass.
+- **Before a release.** The suite is not in a released `rhapsody-py` yet. Install it from the
+  branch: `pip install "rhapsody-py[testing] @ git+https://github.com/radical-cybertools/rhapsody@experimental/dragon-agents"`.
 
 ## How a Flowgentic backend would plug in
 

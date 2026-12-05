@@ -1,7 +1,14 @@
 """EchoAgentBackend: an agent engine for tests, with no Dragon, and the template for a new engine.
 
-It passes :class:`rhapsody.testing.agents.AgentBackendConformance`; RHAPSODY's
-``tests/unit/test_backend_agents_echo.py`` shows its ``engine`` fixture.
+It passes :class:`rhapsody.testing.agents.AgentBackendConformance`. :class:`EchoEngine` is its
+``AgentEngine``, the handles the suite needs; an engine's ``engine`` fixture can follow it::
+
+    class TestEcho(AgentBackendConformance):
+        @pytest_asyncio.fixture
+        async def engine(self):
+            backend = EchoAgentBackend()
+            yield EchoEngine(backend)
+            await backend.shutdown()
 
 Each turn answers ``"<agent_id> re: <prompt>"``. The agent keeps its conversation, starting from
 ``AgentSpec.initial_messages`` (:meth:`history`). It honours every engine-neutral field except
@@ -12,7 +19,7 @@ A suspending prompt (:meth:`suspend`) makes its turn stop on two tool calls for 
 (D3); the agent's next turn hands back their results and is answered
 ``"<agent_id> re: <result>; <result>"``. An agent started from a history whose last assistant
 message has tool calls with no results waits for those results. With ``suspends=False`` it is an
-engine that never suspends a turn, and refuses such a history (D3, D5).
+engine that never suspends a turn, and refuses such a history (D3, D5). Neither class needs pytest.
 """
 
 from __future__ import annotations
@@ -20,14 +27,18 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import deque
+from collections.abc import Callable
 from collections.abc import Iterable
 
 from rhapsody.api.errors import TaskExecutionError
 from rhapsody.backends.agents.config import AgentSpec
+from rhapsody.backends.agents.config import MCPServer
 from rhapsody.backends.agents.config import ToolCall
 from rhapsody.backends.agents.config import TurnResult
 from rhapsody.backends.agents.contract import AgentBackend
 from rhapsody.backends.agents.contract import AgentState
+
+__all__ = ["EchoAgentBackend", "EchoEngine"]
 
 
 class _Agent:
@@ -54,6 +65,10 @@ class EchoAgentBackend(AgentBackend):
         self.suspending: set[str] = set()
 
     def hold(self, prompt: str) -> asyncio.Event:
+        """Make the turn with ``prompt`` wait until the returned event is set.
+
+        ``EchoEngine.hold`` wraps it into the release callable of ``AgentEngine.hold``.
+        """
         self.gates[prompt] = asyncio.Event()
         return self.gates[prompt]
 
@@ -66,6 +81,10 @@ class EchoAgentBackend(AgentBackend):
     def history(self, agent_id: str) -> list[dict]:
         """A copy of the conversation the agent holds: its starting history, then its turns'."""
         return list(self._agents[agent_id].history)
+
+    def max_in_flight(self, agent_id: str) -> int:
+        """The most turns of the agent that ran at once (the contract allows one)."""
+        return self._agents[agent_id].max_in_flight
 
     # -- the agent lifecycle
 
@@ -278,3 +297,36 @@ def _calls_of(calls: list[ToolCall]) -> list[dict]:
         }
         for call in calls
     ]
+
+
+class EchoEngine:
+    """The :class:`rhapsody.testing.agents.AgentEngine` of an :class:`EchoAgentBackend`."""
+
+    def __init__(self, backend: EchoAgentBackend) -> None:
+        self.backend = backend
+        # The optional parts of the contract the engine does not implement (AgentEngine).
+        self.unsupported = frozenset() if backend.suspends else frozenset({"suspend"})
+
+    def hold(self, prompt: str) -> Callable[[], None]:
+        return self.backend.hold(prompt).set
+
+    def running(self, agent_id: str, prompt: str) -> bool:
+        return (agent_id, prompt) in self.backend.started
+
+    def max_in_flight(self, agent_id: str) -> int:
+        return self.backend.max_in_flight(agent_id)
+
+    def answer(self, agent_id: str, prompt: str) -> str:
+        return f"{agent_id} re: {prompt}"
+
+    def history(self, agent_id: str) -> list[dict]:
+        return self.backend.history(agent_id)
+
+    def suspend(self, prompt: str) -> None:
+        self.backend.suspend(prompt)
+
+    def unsupported_spec(self, agent_id: str) -> AgentSpec:
+        # EchoAgentBackend runs no tools, so an MCP server is a field it cannot honour (D5).
+        return AgentSpec(
+            agent_id, mcp_servers=[MCPServer(url="http://localhost:1/mcp", alias="sim")]
+        )
