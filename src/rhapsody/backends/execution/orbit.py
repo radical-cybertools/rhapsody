@@ -369,12 +369,29 @@ class OrbitExecutionBackend(BaseBackend):
 
         task = self._tasks[uid]
 
-        # Decode base64-encoded return values (bytes results)
-        if body.get("_return_value_encoding") == "base64":
+        # Decode encoded return values: base64 (bytes results) and
+        # cloudpickle (any other non-JSON object, e.g. a function task's
+        # TypedData).  The RhapsodyClient decodes both for notifications it
+        # dispatches itself; a notification forwarded by another plugin (the
+        # task dispatcher relaying a pool pilot's updates) arrives here still
+        # encoded.  A value that cannot be decoded stays on its wire form.
+        enc = body.get("_return_value_encoding")
+        raw = body.get("return_value")
+        if enc in ("base64", "cloudpickle") and isinstance(raw, str):
             import base64
 
-            body["return_value"] = base64.b64decode(body["return_value"])
-            del body["_return_value_encoding"]
+            try:
+                if enc == "base64":
+                    body["return_value"] = base64.b64decode(raw)
+                else:
+                    import cloudpickle
+
+                    if raw.startswith("cloudpickle::"):
+                        raw = raw[len("cloudpickle::"):]
+                    body["return_value"] = cloudpickle.loads(base64.b64decode(raw))
+                del body["_return_value_encoding"]
+            except Exception as exc:
+                self.logger.warning(f"cannot decode {enc} return_value of {uid}: {exc}")
 
         # A remote failure may serialize its exception as a string or dict;
         # coerce it to a real exception so session.py raises it instead of
