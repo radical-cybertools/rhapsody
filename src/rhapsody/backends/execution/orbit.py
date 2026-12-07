@@ -364,7 +364,8 @@ class OrbitExecutionBackend(BaseBackend):
         # TypedData).  The RhapsodyClient decodes both for notifications it
         # dispatches itself; a notification forwarded by another plugin (the
         # task dispatcher relaying a pool pilot's updates) arrives here still
-        # encoded.  A value that cannot be decoded stays on its wire form.
+        # encoded.  A value that cannot be decoded fails the task: its wire
+        # form is not a result.
         enc = body.get("_return_value_encoding")
         raw = body.get("return_value")
         if enc in ("base64", "cloudpickle") and isinstance(raw, str):
@@ -381,7 +382,12 @@ class OrbitExecutionBackend(BaseBackend):
                     body["return_value"] = cloudpickle.loads(base64.b64decode(raw))
                 del body["_return_value_encoding"]
             except Exception as exc:
-                self.logger.warning(f"cannot decode {enc} return_value of {uid}: {exc}")
+                msg = f"cannot decode {enc} return_value of {uid}: {exc!r}"
+                self.logger.warning(msg)
+                state = "FAILED"
+                body["state"] = state
+                body["return_value"] = None
+                body["exception"] = RuntimeError(msg)
 
         # A remote failure may serialize its exception as a string or dict;
         # coerce it to a real exception so session.py raises it instead of
