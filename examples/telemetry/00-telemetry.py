@@ -1,14 +1,16 @@
-"""Telemetry example — everything the RHAPSODY telemetry system can produce.
+"""Telemetry example with a GPU stress task.
 
-Demonstrates:
-  - session.enable_telemetry()
-  - Real-time event stream via subscribe()
-  - OTel metrics snapshot via read_metrics()
-  - OTel distributed traces via read_traces()
-  - ResourceUpdate events from the ConcurrentTelemetryAdapter (psutil)
+Starts telemetry with session.start_telemetry(), runs 10 copies of ./gpu-cuda-stress as
+executable tasks on the Concurrent backend, and prints telemetry.summary(). Resource updates
+come from the ConcurrentTelemetryAdapter (psutil, and nvidia-ml-py for the GPUs), and the
+JSONL checkpoint goes to ./telemetry-output.
 
-Run:
-    python examples/06-telemetry.py
+Needs an NVIDIA GPU. Compile the stress program first (see README.md), then run from this
+directory:
+    nvcc gpu-cuda-stress.cu -o gpu-cuda-stress
+    python 00-telemetry.py
+
+For a machine without GPUs, use viz/run_real_session.py.
 """
 
 import json

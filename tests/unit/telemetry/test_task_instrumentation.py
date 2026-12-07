@@ -124,10 +124,25 @@ def test_resource_updates_track_deltas_and_skip_none():
 
     update(cpu_percent=10.0, memory_percent=20.0)
     update(cpu_percent=30.0)  # memory None: untouched
-    update(gpu_percent=0.0, gpu_id=0)  # 0.0 is a value, not None
+    update(gpu_percent=0.0)  # 0.0 is a value, not None
     assert _total(reader, "node_cpu_utilization") == 30.0
     assert _total(reader, "node_memory_utilization") == 20.0
     assert len(_points(reader, "node_gpu_utilization")) == 1
+
+
+def test_per_gpu_samples_do_not_overwrite_the_node_gauges():
+    # A poll on a GPU node: the per_node sample (gpu_percent = busiest GPU), then one per GPU.
+    inst, reader, _ = _started_instrumentation()
+
+    def update(**kw):
+        inst.on_event(make_event(ResourceUpdate, session_id="s", backend="b", node_id="n1", **kw))
+
+    update(cpu_percent=40.0, memory_percent=25.0, gpu_percent=90.0)
+    update(gpu_percent=90.0, gpu_id=0)
+    update(gpu_percent=5.0, gpu_id=1)
+    assert _total(reader, "node_gpu_utilization") == 90.0
+    assert _total(reader, "node_cpu_utilization") == 40.0
+    assert _total(reader, "node_memory_utilization") == 25.0
 
 
 def test_events_it_does_not_own_are_ignored():
