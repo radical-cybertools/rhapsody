@@ -295,6 +295,12 @@ class OrbitExecutionBackend(BaseBackend):
         """
         if self._is_foreign(data):
             return  # another session's: drop before waking the loop
+        # Hand the loop a copy: the RhapsodyClient may decode the same dict in
+        # place on this thread, after this callback returns.
+        if isinstance(data, dict):
+            data = dict(data)
+            if isinstance(data.get("tasks"), list):
+                data["tasks"] = [dict(t) if isinstance(t, dict) else t for t in data["tasks"]]
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._handle_notification, topic, data)
@@ -351,9 +357,6 @@ class OrbitExecutionBackend(BaseBackend):
         if not isinstance(body, dict):
             return
 
-        # Work on a copy: the same dict may also reach the RhapsodyClient,
-        # which decodes it in place on the runtime's callback thread.
-        body = dict(body)
         uid = body.get("uid")
         state = body.get("state", "")
 
@@ -376,13 +379,13 @@ class OrbitExecutionBackend(BaseBackend):
 
             try:
                 if enc == "base64":
-                    body["return_value"] = base64.b64decode(raw)
+                    body["return_value"] = base64.b64decode(raw, validate=True)
                 else:
                     import cloudpickle
 
                     if raw.startswith("cloudpickle::"):
                         raw = raw[len("cloudpickle::") :]
-                    body["return_value"] = cloudpickle.loads(base64.b64decode(raw))
+                    body["return_value"] = cloudpickle.loads(base64.b64decode(raw, validate=True))
             except Exception as exc:
                 msg = f"cannot decode {enc} return_value of {uid}: {exc!r}"
                 self.logger.warning(msg)
@@ -390,7 +393,8 @@ class OrbitExecutionBackend(BaseBackend):
                 if str(state).upper() == "DONE":
                     state = "FAILED"
                     body["state"] = state
-                if body.get("exception") is None and body.get("error") is None:
+                failed = str(state).upper() == "FAILED"
+                if failed and body.get("exception") is None and body.get("error") is None:
                     body["exception"] = RuntimeError(msg)
             body.pop("_return_value_encoding", None)
 
