@@ -136,8 +136,9 @@ async def run_scenario(checkpoint_dir):
         task_event(TaskCompleted, "alpha", "t7", duration_seconds=0.5),
         # A task that is still running at the end.
         task_event(TaskStarted, "alpha", "t9", exe="long", kind="executable"),
-        # Resource updates: repeated updates (deltas), None vs 0.0, per-GPU events, and the same
-        # node_id reported by two backends (the delta state is keyed by node_id only).
+        # Resource updates: repeated updates (deltas), None vs 0.0, a per-GPU event (the node
+        # gauges skip it: only per_node samples set them), and the same node_id reported by two
+        # backends (the delta state is keyed by node_id only).
         resource("alpha", "n1", cpu_percent=10.0, memory_percent=20.0),
         resource("alpha", "n1", cpu_percent=30.0, memory_percent=20.0, gpu_percent=5.0),
         resource("beta", "n1", cpu_percent=50.0),
