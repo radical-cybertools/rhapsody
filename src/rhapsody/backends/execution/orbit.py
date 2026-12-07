@@ -351,6 +351,9 @@ class OrbitExecutionBackend(BaseBackend):
         if not isinstance(body, dict):
             return
 
+        # Work on a copy: the same dict may also reach the RhapsodyClient,
+        # which decodes it in place on the runtime's callback thread.
+        body = dict(body)
         uid = body.get("uid")
         state = body.get("state", "")
 
@@ -364,8 +367,8 @@ class OrbitExecutionBackend(BaseBackend):
         # TypedData).  The RhapsodyClient decodes both for notifications it
         # dispatches itself; a notification forwarded by another plugin (the
         # task dispatcher relaying a pool pilot's updates) arrives here still
-        # encoded.  A value that cannot be decoded fails the task: its wire
-        # form is not a result.
+        # encoded.  A value that cannot be decoded is not a result: a DONE
+        # task fails with the decode error, a remote exception is kept.
         enc = body.get("_return_value_encoding")
         raw = body.get("return_value")
         if enc in ("base64", "cloudpickle") and isinstance(raw, str):
@@ -380,14 +383,16 @@ class OrbitExecutionBackend(BaseBackend):
                     if raw.startswith("cloudpickle::"):
                         raw = raw[len("cloudpickle::") :]
                     body["return_value"] = cloudpickle.loads(base64.b64decode(raw))
-                del body["_return_value_encoding"]
             except Exception as exc:
                 msg = f"cannot decode {enc} return_value of {uid}: {exc!r}"
                 self.logger.warning(msg)
-                state = "FAILED"
-                body["state"] = state
                 body["return_value"] = None
-                body["exception"] = RuntimeError(msg)
+                if str(state).upper() == "DONE":
+                    state = "FAILED"
+                    body["state"] = state
+                if body.get("exception") is None and body.get("error") is None:
+                    body["exception"] = RuntimeError(msg)
+            body.pop("_return_value_encoding", None)
 
         # A remote failure may serialize its exception as a string or dict;
         # coerce it to a real exception so session.py raises it instead of
