@@ -11,7 +11,7 @@ description: >-
   ComputeTask, Session.submit_tasks or a RHAPSODY backend. For tasks that depend on other
   tasks (workflows, DAGs) use AsyncFlow instead.
 metadata:
-  rhapsody-version: "0.7.0"
+  rhapsody-version: "0.8.0"
 ---
 
 # RHAPSODY Execution
@@ -68,7 +68,7 @@ python scripts/rhapsody_env.py --api    # live signatures of Session, tasks, bac
 
 Install what is missing:
 - `pip install rhapsody-py` (Python >= 3.11);
-- add extras as needed: `[dask]`, `[dragon]`, `[radical_pilot]`, `[orbit]`, `[telemetry]`.
+- add extras as needed: `[dask]`, `[dragon]`, `[orbit]`, `[telemetry]`.
 
 ### 2. Choose a backend
 
@@ -77,7 +77,6 @@ Install what is missing:
 | Laptop, one node, debugging, CI | `ConcurrentExecutionBackend` (threads; processes for CPU-bound Python) | `python app.py` |
 | An existing or new Dask cluster (local, batch scheduler, Kubernetes) | `DaskExecutionBackend` | `python app.py` |
 | Multi-node HPC allocation, many tasks, MPI jobs, GPU placement | `DragonExecutionBackend` | `dragon app.py` |
-| Pilot-based HPC execution | `RadicalExecutionBackend` | `python app.py` |
 | Resources reachable only through a broker or endpoint | `OrbitExecutionBackend` | `python app.py` |
 
 Constructor arguments and per-task options for each backend are in
@@ -312,7 +311,8 @@ tasks, submit once, wait, report, retry.
 - **AsyncFlow skills:** workflow graphs on top of these backends.
 - **Other RHAPSODY skills,** when installed:
   - AI-HPC: `AITask` and inference backends;
-  - telemetry: `session.start_telemetry(...)` before the first submit;
+  - `rhapsody-telemetry`: monitoring, telemetry analysis and diagnosis of runs
+    (`session.start_telemetry(...)` before the first submit);
   - performance: sweeps and scaling.
 
 ## Troubleshooting

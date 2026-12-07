@@ -118,7 +118,7 @@ Telemetry is designed to be low-overhead:
 - The event bus is an `asyncio.Queue` with `put_nowait` — O(1), non-blocking from any context.
 - Resource polling runs in a **daemon thread** (Concurrent) or a separate **Dragon worker process** (Dragon), so it never competes with the asyncio event loop.
 - Default poll interval is 5 seconds. For dashboards, 1–2 seconds is fine. Sub-second polling is not recommended in production.
-- The JSONL file is line-buffered — no fsync per event.
+- The JSONL file is written in 128 KB blocks and flushed about once a second while events arrive — at most one write per second, no fsync.
 
 At default settings (5 s poll, checkpoint on stop), telemetry overhead is negligible. For a 6-hour run with 10 nodes, expect a JSONL file of roughly 10–50 MB depending on task throughput.
 
