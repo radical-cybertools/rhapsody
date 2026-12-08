@@ -116,6 +116,14 @@
   program that also starts processes through the bridge can set `DRAGON_PATCH_MP=True` again
   after that import (see `docs/ai/index.md`).
 
+- **`DragonNativeExecutionBackend.shutdown()` could leave a function process running.** A function
+  task that runs as one native `Process` (a `process_template` with more than a host or GPUs) is
+  reported on its result, and its process gets `kill_grace` to exit after it. A process can send
+  its result before Dragon's `Process.start()` returns. Its task was then reported before the
+  backend watched the process, and a `shutdown()` in that window neither waited for the process
+  nor killed it. Now such a task is reported once its start returns. A `cancel_task()` or
+  `shutdown()` before then cancels it, and a start that fails then fails it.
+
 ## [0.8.0] 2026-11-29
 
 ### Added

@@ -2145,8 +2145,8 @@ async def test_shutdown_lets_a_process_that_reported_its_result_exit_on_its_own(
         await be.submit_tasks([task])
         assert await rec.wait(task["uid"]) == ["DONE"]
         proc = process_of(dragon, task["uid"])
-        threading.Timer(0.5, gate.set).start()  # its teardown ends half a second into shutdown
         t0 = time.monotonic()
+        threading.Timer(0.5, gate.set).start()  # its teardown ends half a second into shutdown
         await be.shutdown()
         took = time.monotonic() - t0
         assert proc.done.is_set() and proc.code == 0
@@ -2154,6 +2154,45 @@ async def test_shutdown_lets_a_process_that_reported_its_result_exit_on_its_own(
         assert 0.4 <= took < 5.0
     finally:
         gate.set()
+
+
+async def test_a_result_that_comes_before_its_process_start_returns_waits_for_it(
+    dragon, tmp_path, monkeypatch
+):
+    """Dragon's ``Process.start`` is a request to Global Services, and the process can send its
+    result before the request returns.
+
+    The task used to be reported on that result before the backend watched its process: a shutdown
+    then neither let the process exit nor killed it. Now the task is reported once its process is
+    watched.
+    """
+    be = DragonNativeExecutionBackend(workers_per_node=1, inline_stdio=False, kill_grace=5.0)
+    be._work_dir = str(tmp_path)
+    await be
+    gate, _ = lingering(monkeypatch)
+    task = fn_task(square, 2, task_backend_specific_kwargs={"process_template": {}})
+    reported_at_start = []
+    start = dragon.Process.start
+
+    def start_returning_after_the_result(proc):
+        start(proc)
+        if task["uid"] in proc.args:
+            record = be._tasks[task["uid"]]
+            record.result_event.wait(10)
+            with be._lock:  # the result thread applies the result under the lock
+                reported_at_start.append(record.reported)
+
+    monkeypatch.setattr(dragon.Process, "start", start_returning_after_the_result)
+    rec = Recorder(be)
+    try:
+        await be.submit_tasks([task])
+        assert await rec.wait(task["uid"]) == ["DONE"]
+        assert task["return_value"] == 4
+        assert reported_at_start == [None]
+        assert process_of(dragon, task["uid"]).puid in be._watched
+    finally:
+        gate.set()
+        await be.shutdown()
 
 
 async def test_shutdown_kills_a_process_that_outlives_its_grace(
