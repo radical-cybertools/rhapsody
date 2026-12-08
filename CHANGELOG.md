@@ -4,6 +4,23 @@
 
 ### Added
 
+- **`DragonAgentOptions.reply_format_prompt` and `chat_template_kwargs`** (experimental). Two
+  optional per-agent fields, for Dragon builds whose `AgentSpec` has them. `chat_template_kwargs`
+  (for example `{"enable_thinking": False}`) goes with every model call the agent makes;
+  `reply_format_prompt` replaces the text that tells the model Dragon's JSON reply format, and
+  `""` drops it. Each goes to Dragon's `AgentSpec` only when set: `None` leaves Dragon's default,
+  and so does `chat_template_kwargs={}`. Earlier lux-integration builds, whose `AgentSpec` lacks
+  the fields, run agents that leave them unset as before. An agent that sets one on such a build
+  does not start, and `start_agents` reports a `NotImplementedError` that names the field
+  (contract decision D5), instead of Dragon's `TypeError`. Dragon checks the values.
+  - RHAPSODY's model clients send an agent's `chat_template_kwargs` on. The default client
+    merges them into its `chat_kwargs["chat_template_kwargs"]`, and the fleet client into
+    `request_kwargs["extra_body"]["chat_template_kwargs"]`, where vLLM reads them; the agent's
+    keys win. Before, the fleet client would have passed them as a top-level keyword, which an
+    OpenAI SDK client refuses. A call's `extra_body` replaces the one a Flowgentic transport
+    holds itself, so give the fleet client vLLM fields every call needs in
+    `request_kwargs["extra_body"]`, not on the transports.
+
 - **`rhapsody.testing.agents`: the agent-backend conformance suite ships with RHAPSODY**
   (experimental). An engine's own package (Flowgentic, for example) subclasses
   `AgentBackendConformance` in its tests and gives it an `engine` fixture; the checks run in
@@ -116,6 +133,16 @@
   and 0 sends it at once. Requests that arrived while the batch before was generating are sent as
   soon as it is answered if they have waited that long already; before, they waited a further
   window. A negative, boolean or non-number value raises `ValueError`.
+- **EXPERIMENTAL API CHANGE: `MCPServer.timeout` defaults to `None`, and Dragon agents use their
+  `turn_timeout` for it.** It was 5 s, documented as one connection attempt's bound, on the
+  experimental agent branch only (no release had it). Dragon passes it to
+  `fastmcp.Client(timeout=...)`, which bounds every request on the connection with it, tool calls
+  included, so every MCP tool call longer than 5 s failed. `None` leaves the bound to the
+  backend: `DragonAgentBackend` passes the agent's `turn_timeout`, and `None` (no bound per
+  request) when that is `None` too. A `timeout` that is set goes to Dragon as it is. `MCPServer`
+  now refuses a `timeout` that is not `None` or a finite number of seconds > 0, such as `0`
+  (fastmcp's "no bound") or infinity. `docs/execution/dragon-agents.md` has a new "MCP servers"
+  section, which also covers connections that agents share and a server that never answers.
 - **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
   agent API is now an engine-neutral contract that Dragon implements first and other engines
   (Flowgentic, LangGraph) can implement in their own packages. See

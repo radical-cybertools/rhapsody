@@ -209,6 +209,7 @@ class FakePipeline:
         self._rejected: list[str] = []
         self._usage = {"prompt_tokens": 0, "output_tokens": 0, "cached_prompt_tokens": 0}
         self._first_prompt_nodes: dict[str, int | None] = {}
+        self._template_kwargs: dict[str, Any] = {}  # last user message -> request slot 11
         self._node_cache: dict = {}  # used by the thread that calls handle() only
         self._timers: list[threading.Timer] = []
         self._slow: dict[str, threading.Timer] = {}  # token -> timer of its slow reply
@@ -234,6 +235,7 @@ class FakePipeline:
         token = None
         with self._lock:
             self._handled += 1
+            self._template_kwargs[prompt] = request[11]
             if first:
                 self._first_prompt_nodes[prompt] = node
             if self.mode == STREAMING:
@@ -308,6 +310,7 @@ class FakePipeline:
                 "rejected": list(self._rejected),
                 "usage": dict(self._usage),
                 "first_prompt_nodes": dict(self._first_prompt_nodes),
+                "chat_template_kwargs": dict(self._template_kwargs),
                 "cancelled": list(self._cancelled),
                 "late_cancels": self._late_cancels,
             }
@@ -353,6 +356,8 @@ def serve(
     - ``first_prompt_nodes``: for each request with one user message (an agent's first turn, or
       one prompt of a plain ``AITask``), that message -> the node index of its sender
       (:func:`reply_node`; None if unknown);
+    - ``chat_template_kwargs``: for each request of the expected shape, its last user message ->
+      its ``chat_template_kwargs`` (request slot 11; None if the call set none);
     - ``cancelled``: the prompt of each request cancelled before its reply was sent;
     - ``late_cancels``: cancels that came after the reply was sent.
 

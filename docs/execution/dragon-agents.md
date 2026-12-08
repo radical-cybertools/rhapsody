@@ -95,11 +95,14 @@ spec = AgentSpec(
 | `runtime` | `None`: Dragon's default `RuntimeOptions()` | `runtime` |
 | `max_history_messages` | `None`: keep all | `max_history_messages` |
 | `tool_context` | `None` | `tool_context` |
+| `reply_format_prompt` | `None`: Dragon's default | `reply_format_prompt`, in some Dragon builds |
+| `chat_template_kwargs` | `None`: none sent | `chat_template_kwargs`, in some Dragon builds |
 
 The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
-Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
-`rhapsody.backends.agents.dragon` (`None` without Dragon's agent package). Only Dragon's spec, built
-in the client, goes to the Dragon Batch runtime's workers.
+Dragon's `MCPServerConfig`, with one change for `timeout` (see [MCP servers](#mcp-servers)).
+`RuntimeOptions` and `MemoryConfig` are re-exported from `rhapsody.backends.agents.dragon` (`None`
+without Dragon's agent package). Only Dragon's spec, built in the client, goes to the Dragon Batch
+runtime's workers.
 
 `start_agents` reports an agent as not started, without starting its session, when:
 
@@ -107,7 +110,69 @@ in the client, goes to the Dragon Batch runtime's workers.
 - it has `initial_messages` (`NotImplementedError`): Dragon's `AgentSpec` takes no starting
   history yet (upstream request U11), and the contract's D5 says a backend refuses what it cannot
   honour;
-- Dragon's `AgentSpec` refuses a value (`ValueError`), for example `max_history_messages=0`.
+- it sets `reply_format_prompt` or `chat_template_kwargs` and the installed Dragon's `AgentSpec`
+  has no such field (`NotImplementedError`, D5; see below);
+- Dragon's `AgentSpec` refuses a value (`ValueError` or `TypeError`), for example
+  `max_history_messages=0`.
+
+### Chat template arguments and the reply-format prompt
+
+Two fields exist only in Dragon builds whose `AgentSpec` has them. RHAPSODY passes each to Dragon
+only when it is set, so earlier lux-integration builds, whose `AgentSpec` lacks them, keep running
+agents that leave them unset.
+
+```python
+options = DragonAgentOptions(
+    reply_format_prompt=None,  # Dragon's default reply-format prompt
+    chat_template_kwargs={"enable_thinking": False},  # with every model call of this agent
+)
+```
+
+- `reply_format_prompt`: the text that tells the model Dragon's JSON reply format, added after the
+  agent's role in its tool loop. `None` means Dragon's default. `""` is a value, not unset: Dragon
+  then adds no reply-format prompt, so the role must describe the format itself. An agent without
+  tools makes plain model calls, which carry no reply-format prompt. In builds with this field,
+  Dragon's default for batch agents is a prompt on the reply format only, after the role; Dragon's
+  `DEFAULT_REASONING_PROMPT` (`dragon.ai.agent.reasoning`) is the earlier prompt, if a role relies
+  on its wording.
+- `chat_template_kwargs`: arguments for the model's chat template, such as
+  `{"enable_thinking": False}`. Dragon sends them with every model call the agent makes, and the
+  inference pipeline passes them to the chat template. `None` and `{}` send none, and RHAPSODY
+  leaves both out of Dragon's spec. A mapping is passed as a plain `dict` of the agent's own.
+- Dragon checks the values when the agent starts, and `start_agents` reports what it refuses for
+  that agent, for example a `chat_template_kwargs` that is not a dict (`TypeError`) or that sets a
+  key Dragon fills itself, such as `messages` (`ValueError`).
+- On a Dragon whose `AgentSpec` lacks a field that an agent sets, the agent does not start:
+  `start_agents` reports a `NotImplementedError` naming the field (contract decision D5). The
+  backend finds out by reading the keywords of Dragon's `AgentSpec` constructor, once per
+  process; a constructor that takes any keyword (`**kwargs`) gets the field, and Dragon decides.
+- Both of RHAPSODY's model clients send an agent's `chat_template_kwargs` on (see
+  [Experimental model client](#experimental-model-client)).
+
+## MCP servers
+
+Dragon hands `MCPServerConfig.timeout` to `fastmcp.Client(timeout=...)`, and fastmcp bounds every
+request on the connection with it: `initialize`, the tool listing, and every tool call, since
+Dragon gives a call no timeout of its own. A tool call that takes longer fails. So:
+
+- `MCPServer(timeout=None)`, the default, becomes the agent's `turn_timeout` (600 s by default): a
+  tool call may take as long as its turn. With `turn_timeout=None` too, Dragon gets `None`, which
+  fastmcp reads as no bound per request. Over Streamable HTTP (fastmcp's transport for a URL that
+  does not end in `/sse`), its HTTP client still ends a response that sends nothing for 300 s; a
+  `timeout` above 300 s raises that limit too.
+- A `timeout` you set goes to Dragon as it is. Set it no shorter than the longest tool call.
+- Each Dragon process opens one connection per server (`alias` and `url`), shared by the agents
+  it runs, with the settings of the agent whose turn opened it. So an agent can get another
+  agent's shorter bound: give agents that share a server the same `timeout`, or the same
+  `turn_timeout` if they leave `timeout` unset.
+- Dragon connects at the first turn that needs the server, before that turn's `turn_timeout`
+  starts, one turn at a time per server. It tries `max_retries` times, and a failed connection is
+  not kept: the next turn that needs the server tries again. Each try is fastmcp's handshake (a
+  `server/discover` probe with its own 10 s bound, then `initialize`) and the tool listing. A
+  server that accepts connections but never answers holds each such turn for about
+  `max_retries` × (10 s + `timeout`): with the defaults, half an hour. To bound connecting on
+  its own, set `FASTMCP_CLIENT_INIT_TIMEOUT` (seconds, the whole handshake) in the environment
+  the Dragon processes start with.
 
 ## Hosts and inference queues
 
@@ -147,7 +212,8 @@ compete for the same pools.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
   False and logs why. To end an agent, call `stop_agents([agent_id])`; until U11 that also loses
   its conversation (see [Starting and stopping](#starting-and-stopping)). A running turn is
-  bounded by `AgentSpec.turn_timeout`.
+  bounded by `AgentSpec.turn_timeout`, once its MCP servers are connected (see
+  [MCP servers](#mcp-servers)).
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
@@ -216,6 +282,14 @@ until Dragon lets each agent choose its client and returns token usage. While it
 
 - one client configuration per run of the Dragon Batch runtime;
 - no other Dragon agents in that run;
+- a client's `chat()` gets an agent's `chat_template_kwargs` as a keyword on every call, when the
+  agent sets them on a Dragon that has the field. The default client merges them into
+  `ModelClientConfig.options["chat_kwargs"]["chat_template_kwargs"]`, and the fleet client into
+  `extra_body["chat_template_kwargs"]` of its `options["request_kwargs"]`, the field vLLM reads;
+  the agent's keys win. A call's `extra_body` replaces the one a Flowgentic transport holds
+  itself, so give the fleet client vLLM fields every call needs in
+  `options["request_kwargs"]["extra_body"]`, not on the transports. A client of your own
+  (`ModelClientConfig.factory`) must accept the keyword and send it on;
 - the starts of the agents placed in one process are serialised by the module's install lock
   (and by the GIL). Each start holds the lock for microseconds: it installs the client and takes
   a reference to the process's agent runtime. The first agent's start also creates that runtime,
