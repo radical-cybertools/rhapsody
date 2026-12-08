@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
+  `error_type`, the exception's class name, so a failure could not be debugged from telemetry
+  once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
+  `exit_code` when the backend set one, the `traceback` (the text a backend stored on the task,
+  else the exception's formatted traceback) and the task's `stderr` unless the message or the
+  traceback already ends with it. Each is set only when known. The texts are capped at 2048
+  characters each and keep their tail. The details reach the JSONL checkpoint (event and span
+  records), the task span and `export_as_otlp()`; the span's status description stays the short
+  `error_type`. Metric attributes are unchanged. A failed task can take up to 6,144 more
+  characters in memory and in each record; see "TaskFailed" in the telemetry reference.
+
 ### Fixed
 
 - **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
