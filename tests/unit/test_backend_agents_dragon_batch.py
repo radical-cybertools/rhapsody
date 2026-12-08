@@ -3,7 +3,8 @@
 Dragon is replaced at its boundaries only (``fake_batch_agents``): the Batch handle and its
 generator sessions, and the ``dragon.ai.agent.batch`` pieces the backend calls through
 ``_dragon_types()``: ``agent_session`` (the session body), ``stop_agents`` (a copy of Dragon's), and
-Dragon's ``AgentSpec`` and ``MCPServerConfig`` that the backend builds from RHAPSODY's spec. The backend and the ``BatchMonitor`` run for real.
+Dragon's ``AgentSpec`` and ``MCPServerConfig`` that the backend builds from RHAPSODY's spec. The
+backend and the ``BatchMonitor`` run for real.
 """
 
 import asyncio
@@ -107,7 +108,8 @@ def hooks(monkeypatch):
 
 
 @pytest.fixture
-async def owner(tmp_path):
+async def owner(tmp_path, hooks):
+    # After ``hooks``, so that the fake Dragon is still in place when the owner shuts down.
     hpc = FakeExecutionBackend(FakeBatch(log_root=tmp_path))
     yield hpc
     await hpc.shutdown()
@@ -121,6 +123,7 @@ def make_agents(owner, hooks):
     async def make(**kwargs):
         kwargs.setdefault("execution_backend", owner)
         kwargs.setdefault("inference_backend", FakeInferenceBackend())
+        kwargs.setdefault("start_timeout", 10.0)  # a start that is never seen fails, not hangs
         kwargs.setdefault("stop_timeout", 2.0)
         kwargs.setdefault("join_timeout", 5.0)
         backend = await DragonBatchAgentBackend(**kwargs)
@@ -267,7 +270,9 @@ async def test_a_turn_submitted_while_its_agent_starts_waits_for_the_start(make_
     await wait_until(lambda: agents.callbacks.terminal() == {"t0": "DONE"})
 
 
-async def test_pipeline_with_other_queues_is_refused_while_its_agents_live(make_agents):
+async def test_pipeline_with_other_queues_is_refused_for_the_backend_s_life(make_agents):
+    """Dragon keeps a pipeline's client for as long as the process runs any agent, so a pipeline
+    keeps its first queues, even after its own agents stopped."""
     agents = await make_agents(inference_backend=None)
     first = {"node-a": object(), "node-b": object()}
     other = {**first, "node-b": object()}
@@ -280,8 +285,126 @@ async def test_pipeline_with_other_queues_is_refused_while_its_agents_live(make_
     assert agents.agent_state("b0") is None
     assert await agents.start_agents([AgentSpec("b1", options=on("q", other))]) == {}
 
-    assert await agents.stop_agents(["a0", "a1"]) == {}  # no live agent on "p" is left
-    assert await agents.start_agents([AgentSpec("b0", options=on("p", other))]) == {}
+    assert await agents.stop_agents(["a0", "a1"]) == {}
+    failures = await agents.start_agents([AgentSpec("b0", options=on("p", other))])
+    assert isinstance(failures["b0"], ValueError)
+    assert await agents.start_agents([AgentSpec("b0", options=on("p", first))]) == {}
+
+
+async def test_a_refused_session_does_not_set_its_pipeline_s_queues(make_agents):
+    agents = await make_agents(inference_backend=None)
+    first = {"node-a": object(), "node-b": object()}
+    other = {"node-a": object(), "node-b": object()}
+    on = lambda mapping: DragonAgentOptions(inference_queues=mapping, pipeline="p")  # noqa: E731
+    agents._batch.fail_generator = RuntimeError("refused")
+
+    failures = await agents.start_agents([AgentSpec("a0", options=on(first))])
+
+    assert "refused" in str(failures["a0"])
+    agents._batch.fail_generator = None
+    assert await agents.start_agents([AgentSpec("b0", options=on(other))]) == {}
+
+
+async def test_backend_refuses_an_execution_backend_that_runs_dragon_agent_backend(owner):
+    other = dragon_module.DragonAgentBackend.__new__(dragon_module.DragonAgentBackend)
+    other._name = "agents-178"  # only its type and name matter here
+    owner._dependents.append(other)
+
+    try:
+        with pytest.raises(BackendError, match="already runs DragonAgentBackend 'agents-178'"):
+            await DragonBatchAgentBackend(
+                execution_backend=owner, inference_backend=FakeInferenceBackend()
+            )
+        assert owner._dependents == [other]  # nothing cloned, nothing registered
+    finally:
+        owner._dependents.remove(other)
+
+
+async def test_stop_during_start_resolves_the_start(make_agents):
+    agents = await make_agents(start_timeout=None)
+    gate = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+
+    errors = await agents.stop_agents(["slow"], timeout=0.1)
+
+    failures = await asyncio.wait_for(starting, 5)
+    assert isinstance(failures["slow"], RuntimeError) and "stopped before" in str(failures["slow"])
+    assert agents.agent_state("slow") is AgentState.STOPPED
+    assert set(errors) == {"slow"}  # the priming still runs: Dragon cannot close it yet
+    gate.set()
+
+
+async def test_a_session_a_stop_could_not_close_is_closed_at_shutdown(make_agents):
+    agents = await make_agents(start_timeout=None)
+    gate = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+    assert isinstance((await agents.stop_agents(["slow"], timeout=0.1))["slow"], TimeoutError)
+    await asyncio.wait_for(starting, 5)
+    session = generator_of(agents, "slow")
+    assert not session.closed
+
+    gate.set()
+    await agents.shutdown()
+
+    assert session.closed
+
+
+async def test_priming_that_fails_while_stopping_leaves_the_agent_dead(make_agents, hooks):
+    agents = await make_agents(start_timeout=None)
+    gate = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    hooks.fail_start.add("slow")
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+
+    stopping = asyncio.ensure_future(agents.stop_agents(["slow"], timeout=5))
+    await asyncio.sleep(0.05)
+    gate.set()
+    await asyncio.wait_for(stopping, 5)
+
+    failures = await asyncio.wait_for(starting, 5)
+    assert "cannot start" in str(failures["slow"])
+    assert agents.agent_state("slow") is AgentState.DEAD
+
+
+async def test_a_cancelled_priming_is_a_start_failure(make_agents):
+    agents = await make_agents(start_timeout=2.0)
+    agents._batch.runtime.crash_on[None] = FakeTaskCancelledError("session cancelled")
+
+    failures = await start(agents, "a0")
+
+    assert isinstance(failures["a0"], FakeTaskCancelledError), failures
+    assert agents.agent_state("a0") is AgentState.DEAD
+
+
+async def test_shutdown_during_start_resolves_the_start(make_agents):
+    agents = await make_agents(start_timeout=None)
+    gate = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+
+    await asyncio.wait_for(agents.shutdown(), 10)
+
+    failures = await asyncio.wait_for(starting, 5)
+    assert isinstance(failures["slow"], RuntimeError) and "stopped before" in str(failures["slow"])
+    assert agents.agent_state("slow") is AgentState.STOPPED
+    gate.set()
+
+
+async def test_a_turn_queued_during_a_failed_start_fails_with_its_cause(make_agents, hooks):
+    agents = await make_agents(start_timeout=None)
+    gate = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    hooks.fail_start.add("slow")
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+
+    await agents.submit_tasks([turn("t0", "slow")])
+    gate.set()
+    await asyncio.wait_for(starting, 5)
+
+    await wait_until(lambda: agents.callbacks.terminal() == {"t0": "FAILED"})
+    assert "did not start" in str(agents.callbacks.tasks["t0"]["exception"])
 
 
 async def test_start_rejects_an_agent_that_is_already_running(agents):

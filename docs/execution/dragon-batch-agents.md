@@ -28,7 +28,8 @@ Both take the same `DragonAgentOptions`. Do not run both on one Batch runtime:
 (`AgentRuntime.set_factories`), so a batch agent placed in a process where it ran would use that
 client and ignore its `inference_queues`, and, the other way round, `DragonAgentBackend`'s agents
 fail to start in a process where a batch agent made the runtime first. Give each its own
-`DragonExecutionBackend`.
+`DragonExecutionBackend`. A `DragonBatchAgentBackend` refuses to start (`BackendError`) on an
+execution backend that already runs a `DragonAgentBackend`; the other order is not checked.
 
 ```python
 from rhapsody.api import AITask, Session
@@ -216,11 +217,13 @@ give it another map, set `DragonAgentOptions(inference_queues=...)`.
   to its end there. See [Inference Modes](../ai/index.md#inference-modes).
 - To send each host's agents to a pipeline on their own node, give each agent a map of its own,
   host by host. With one Batch runtime per node, the backend's map has that one host.
-- Dragon keeps one model client per `(pipeline, host)` in each process while it has sessions, made
-  from the first agent that asks for it. Agents whose maps differ need different
-  `DragonAgentOptions.pipeline` names (default `"default"`): otherwise later agents would use the
-  first agent's client, and its queue. So `start_agents` reports an agent as not started
-  (`ValueError`) when its pipeline has live agents on the backend whose queues differ on a host.
+- Dragon keeps one model client per `(pipeline, host)` in each process for as long as the process
+  runs any agent, made from the first agent that asks for it. Agents whose maps differ need
+  different `DragonAgentOptions.pipeline` names (default `"default"`): otherwise later agents would
+  use the first agent's client, and its queue. So a backend keeps each pipeline's first map, and
+  `start_agents` reports an agent as not started (`ValueError`) when its pipeline's map holds
+  another queue object for a host; use a new pipeline name for a new map. The check covers one
+  backend: two `DragonBatchAgentBackend`s on one Batch runtime are not checked against each other.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
@@ -271,7 +274,8 @@ What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the 
 | The turn's `TurnResult` has an `error` (model error, `turn_timeout`, tool error) | the error | stays ALIVE |
 | Dragon's agent session ended during the turn | `agent '<id>' session ended: ...` | DEAD; its queued turns fail with the same message |
 | The agent's session on the Dragon Batch runtime raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
-| The session was already closed when the turn was sent, as after a session that failed while starting | `agent '<id>' session ended: closed`, or Batch's own error | DEAD; same |
+| The agent's session did not start, with the turn queued during the start | `agent '<id>' did not start: ...` | DEAD; same |
+| The session was already closed when the turn was sent | `agent '<id>' session ended: closed`, or Batch's own error | DEAD; same |
 | The agent was stopped with the turn queued, or still running at the stop deadline | `agent stopped` | STOPPED |
 | No `agent_id`; a uid still queued or running; `tool_results`; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
 
@@ -284,7 +288,8 @@ until shutdown, and their id may start again.
 
 - `start_agents(specs)` opens the sessions and waits until each agent has started, failed, or
   passed `start_timeout` (`None` by default: no limit). A session that raises while starting, such
-  as Dragon's agent runtime failing to load the agent's tools, is reported with that error. It
+  as Dragon's agent runtime failing to start (`AgentRuntime.acquire`), is reported with that error;
+  Dragon loads an agent's tools at its first turn, so a bad `tools` entry fails turns instead. It
   returns `{agent_id: exception}` for the agents that did not start, such as a spec Dragon refuses
   or a host missing from `inference_queues`, and an empty dict when all did; it does not raise for
   them. Two specs
@@ -292,11 +297,12 @@ until shutdown, and their id may start again.
   STOPPED is reported as not started.
 - `stop_agents(agent_ids=None, timeout=None)` ends the agents' queued turns at once, lets running
   turns finish until `timeout` (default `stop_timeout`, 30 s), ends those still running FAILED,
-  and closes the sessions. It returns `{agent_id: exception}` for the sessions it could not close:
-  such a session stays open in Dragon until its turn ends, and joining the cloned handle of the
-  Dragon Batch runtime closes it.
+  and closes the sessions. Dragon closes a session once the calls sent to it, its start or a turn,
+  have ended. It returns `{agent_id: exception}` for the sessions it could not close in time, and
+  `shutdown()` tries to close them again.
   Every turn has ended when `stop_agents` returns.
-- `shutdown()` stops every agent, then joins the cloned handle (it only detaches while the
+- `shutdown()` stops every agent, closes again within `stop_timeout` the sessions that a stop could
+  not close, then joins the cloned handle (it only detaches while the
   execution backend's handle is attached) and removes the handle's log directory. If the join
   fails, the handle is kept and the failure logged; it is never terminated, which would end the
   runtime for every client. Calling it again is a no-op.

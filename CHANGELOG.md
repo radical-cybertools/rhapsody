@@ -8,15 +8,17 @@
   API, next to `DragonAgentBackend`, which is unchanged. Each agent is Dragon's
   `dragon.ai.agent.batch.agent_session`, opened and primed as Dragon's `start_agents` does it (with
   the output sent to `/dev/null`, and the priming task kept, so a start failure is reported); turns
-  go with the session's `send`, and agents stop with Dragon's `stop_agents`. The agents use Dragon's own model client on the input queue their
-  `inference_queues` give for their node. It takes the same `AgentSpec` and `DragonAgentOptions`,
+  go with the session's `send`, and agents stop with Dragon's `stop_agents`. The agents use
+  Dragon's own model client on the input queue their `inference_queues` give for their node. It takes the same `AgentSpec` and `DragonAgentOptions`,
   installs no client of its own, and runs no session code of its own. See
   `docs/execution/dragon-batch-agents.md`.
   - A turn's `usage` and `TurnResult.usage` are None: Dragon's `TurnResult` has no token counts.
     The conformance suite takes `"usage"` as an optional part an engine may name in
     `AgentEngine.unsupported`.
-  - `start_agents` refuses an agent whose `DragonAgentOptions.pipeline` has live agents with other
-    inference queues (`ValueError`): Dragon would give it their model client.
+  - `start_agents` refuses an agent whose `DragonAgentOptions.pipeline` had other inference queues
+    on the backend (`ValueError`): Dragon would give it the first agent's model client. The backend
+    refuses an execution backend that already runs a `DragonAgentBackend` (`BackendError`).
+  - Sessions that a stop could not close in time are closed again at shutdown.
   - A session that ends during a turn fails the turn with no `return_value`.
   - `inference_backend` is optional when every agent gives its own `inference_queues`; without
     one, `inference_queues()` raises `ValueError`.
