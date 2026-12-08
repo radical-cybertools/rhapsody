@@ -41,6 +41,15 @@
   - The input queue is closed when no pipeline was built or `destroy()` failed, and `runner` and
     `site` are reset to `None` once the HTTP server is stopped.
 
+- **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
+  `function=` also stores `executable=None`, and the telemetry label took the executable whenever
+  the key was present. Every function task's events, task spans and task metrics carried
+  `executable="None"`. The label now skips a `None` executable and uses the function's name (the
+  class name for a callable instance), as it already did for task dicts without an `executable`
+  key. So the task metrics now have one series per function name instead of a single
+  `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
+  filters on `executable="None"` stops matching.
+
 ## [0.8.0] 2026-11-29
 
 ### Added
