@@ -291,6 +291,9 @@ To get CPU/memory for a specific GPU node, join `per_gpu` events to the `per_nod
 | `disk_read/write_bytes` | `per_node` only | ✅ (delta) | ✅ (delta, first poll = null) | ✅ (delta) |
 | `net_sent/recv_bytes` | `per_node` only | ✅ (delta) | ❌ | ✅ (delta) |
 
+The Dragon column holds for every Dragon backend, `DragonNativeExecutionBackend` included: they share
+one adapter, which polls the runtime's nodes once per session.
+
 ---
 
 ## Custom events — `define_event()`
@@ -382,18 +385,20 @@ The task instrumentation (`rhapsody.telemetry.instrumentation.task`) records the
 
 | Instrument name | Type | Unit | Description |
 |---|---|---|---|
-| `tasks_submitted` | Counter | tasks | Total tasks submitted to the session |
-| `tasks_started` | Counter | tasks | Total tasks that transitioned to RUNNING |
-| `tasks_completed` | Counter | tasks | Total tasks that reached DONE |
-| `tasks_failed` | Counter | tasks | Total tasks that reached FAILED |
-| `tasks_canceled` | Counter | tasks | Total tasks that reached CANCELED |
-| `tasks_running` | UpDownCounter | tasks | Tasks currently in RUNNING state |
+| `tasks_submitted` | ObservableCounter | tasks | Total tasks submitted to the session |
+| `tasks_started` | ObservableCounter | tasks | Total tasks that transitioned to RUNNING |
+| `tasks_completed` | ObservableCounter | tasks | Total tasks that reached DONE |
+| `tasks_failed` | ObservableCounter | tasks | Total tasks that reached FAILED |
+| `tasks_canceled` | ObservableCounter | tasks | Total tasks that reached CANCELED |
+| `tasks_running` | ObservableUpDownCounter | tasks | Tasks currently in RUNNING state |
 | `task_duration_seconds` | Histogram | seconds | Per-task execution duration (RUNNING → DONE/FAILED) |
 | `node_cpu_utilization` | UpDownCounter | % | Current CPU % per node (last-seen delta tracking) |
 | `node_memory_utilization` | UpDownCounter | % | Current memory % per node |
-| `node_gpu_utilization` | UpDownCounter | % | Current GPU % per node |
+| `node_gpu_utilization` | UpDownCounter | % | Current GPU % per node: the busiest GPU, from the node-level sample |
 
 The *Unit* column describes the quantity; these instruments do not set an OpenTelemetry `unit` (a known limitation, kept for compatibility).
+
+The task counters and `tasks_running` are tallied by the instrumentation and read when metrics are collected (observable instruments), not updated per event: they give the same sums. So a metric reader passed with `metric_readers` that sets its temporality per instrument kind must name `ObservableCounter` and `ObservableUpDownCounter` for them; a delta reader gets a zero for a series that saw no task since its last collection; a cumulative series starts at the first collection that saw it; and exemplars, if recorded, come from the collecting caller's context.
 
 All instruments carry `session_id` and `backend` as label dimensions. Task instruments additionally carry `executable` and `task_type`. They do not carry `task_id`: one series per task would grow without bound. Per-task identity is on the task spans.
 
@@ -515,7 +520,7 @@ RHAPSODY emits three span types. The session and task spans are in the `"rhapsod
 ```
 session span
 ├── attributes:
-│     session_id = "session.0001"
+│     session_id = "rhapsody.session.3f9c1a2b"
 │     backend    = "rhapsody"
 └── parent: none  (this is the trace root)
 ```
@@ -528,9 +533,9 @@ All task spans and resource events are linked to this trace via the same `trace_
 task span
 ├── parent:  session span
 ├── attributes:
-│     session_id = "session.0001"
+│     session_id = "rhapsody.session.3f9c1a2b"
 │     backend    = "dragon"
-│     task_id    = "task.0042"
+│     task_id    = "task.000042"
 │     executable = "/usr/bin/python"
 │     task_type  = "compute"
 │     status     = "completed" | "failed"
@@ -655,7 +660,7 @@ This section is for people who write a backend or add telemetry for a new domain
 
 ### Why backends do not call OTel
 
-RHAPSODY does not own the execution events of the runtimes behind its backends (Dragon, Dask, RADICAL-Pilot, ...). A backend is a translation layer: it turns what its runtime reports into RHAPSODY's normalized task lifecycle and into **plain data**. Recording that data in one place gives every runtime the same names, lifecycle and JSONL output, and keeps OpenTelemetry out of every backend. OTel *at the source* belongs to the owner of the source (for example Dragon enabling vLLM tracing). Where RHAPSODY owns the source, as in the inference batcher, a later step of the telemetry refactor (Tier 1) lets such code use the OTel API through the session's providers; the data and the names stay the same.
+RHAPSODY does not own the execution events of the runtimes behind its backends (Dragon, Dask, Orbit, ...). A backend is a translation layer: it turns what its runtime reports into RHAPSODY's normalized task lifecycle and into **plain data**. Recording that data in one place gives every runtime the same names, lifecycle and JSONL output, and keeps OpenTelemetry out of every backend. OTel *at the source* belongs to the owner of the source (for example Dragon enabling vLLM tracing). Where RHAPSODY owns the source, as in the inference batcher, a later step of the telemetry refactor (Tier 1) lets such code use the OTel API through the session's providers; the data and the names stay the same.
 
 So a backend never imports OpenTelemetry and never sees the `TelemetryManager`. It reports through an *emitter*, and an *instrumentation* turns the data into spans and metrics.
 
@@ -745,7 +750,7 @@ Each line in the `.telemetry.jsonl` file is a JSON object with a `"section"` dis
 {"section": "span",   "name": "task", "span_id": "0x…", "trace_id": "0x…", "parent_span_id": "0x…", "duration_ms": 1234.5, …}
 ```
 
-The file is written line-buffered, so it is readable during a live run.
+The file is written in blocks and flushed about once a second while events arrive, so it is readable during a live run, about a second behind.
 
 ## Known limitations
 
