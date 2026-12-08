@@ -41,9 +41,6 @@ class BatchMonitor:
         report_cancel_errors: False (the default) hands ``deliver_cancelled`` the uids; True
             hands it ``(uid, exception)`` pairs, the exception being the ``TaskCancelledError``
             that ``get()`` raised.
-        unregistered_level: The log level of the line for a polled tuid dropped unregistered:
-            WARNING by default; DEBUG for an owner that expects such completions, as the Dragon
-            batch agent backend does for the start tasks Dragon's ``start_agents`` never returns.
     """
 
     def __init__(
@@ -54,15 +51,12 @@ class BatchMonitor:
         thread_name: str = "dragon_monitor_loop",
         pending_timeout: float = 30.0,
         report_cancel_errors: bool = False,
-        unregistered_level: int = logging.WARNING,
     ) -> None:
         self._batch = batch
         self._logger = logger
         self._thread_name = thread_name
         self._pending_timeout = pending_timeout
         self._report_cancel_errors = report_cancel_errors
-        # The level of "never registered" for a completion no task of this monitor's owner made.
-        self._unregistered_level = unregistered_level
 
         # Dragon tuid -> (batch_task, uid, read_logs) for tasks dispatched and not yet completed.
         self._monitored_batches: dict = {}
@@ -276,10 +270,7 @@ class BatchMonitor:
                             # Not registered yet; keep retrying instead of assuming cancellation.
                             first_seen = self._pending_tuids.setdefault(t, time.monotonic())
                             if time.monotonic() - first_seen > self._pending_timeout:
-                                self._logger.log(
-                                    self._unregistered_level,
-                                    f"Dragon tuid {t} never registered; dropping",
-                                )
+                                self._logger.warning(f"Dragon tuid {t} never registered; dropping")
                                 self._pending_tuids.pop(t, None)
                             continue
                         self._pending_tuids.pop(t, None)

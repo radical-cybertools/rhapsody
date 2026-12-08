@@ -566,13 +566,9 @@ async def test_failed_model_call_fails_only_its_turn(pipeline):
 
 
 async def test_start_failures_reported_per_agent_others_start(pipeline):
-    """In one start_agents call, a spec missing a Batch host is reported and does not start; the
-    other four start, and the three good ones take turns.
-
-    Dragon's ``start_agents`` does not wait for a session to start, so a spec whose session fails
-    while starting in Dragon is not reported: the agent is ALIVE until its first turn, which fails
-    with the session's end, and the agent is then DEAD.
-    """
+    """In one start_agents call, a spec missing a Batch host and a spec whose session fails while
+    starting in Dragon are reported; the other three start and take turns, and a turn sent to the
+    agent that did not start is refused with the start's cause."""
 
     async def body():
         async with running(pipeline) as env:
@@ -587,18 +583,20 @@ async def test_start_failures_reported_per_agent_others_start(pipeline):
             ]
             failed = await agents.start_agents(specs)
 
-            assert set(failed) == {"i7-no-host"}, failed
+            assert set(failed) == {"i7-no-host", "i7-unusable"}, failed
             assert isinstance(failed["i7-no-host"], LookupError)
             assert agents.agent_state("i7-no-host") is None
-            assert all(agents.agent_state(i) is AgentState.ALIVE for i in [*good, "i7-unusable"])
+            unusable = f"{type(failed['i7-unusable']).__name__}: {failed['i7-unusable']}"
+            assert "UnusableRuntimeOptions" in unusable or "unusable runtime" in unusable
+            assert agents.agent_state("i7-unusable") is AgentState.DEAD
+            assert all(agents.agent_state(i) is AgentState.ALIVE for i in good)
 
             turns = [turn(f"{i}-t0", i) for i in good]
-            unusable = turn("i7-unusable-t0", "i7-unusable")
-            await settle(await env.session.submit_tasks([*turns, unusable]))
+            refused = turn("i7-unusable-t0", "i7-unusable")
+            await settle(await env.session.submit_tasks([*turns, refused]))
             for task in turns:
                 check_turn_answer(task, 0)
-            assert_failed(unusable, "agent 'i7-unusable' session ended")
-            assert agents.agent_state("i7-unusable") is AgentState.DEAD
+            assert_failed(refused, "agent 'i7-unusable' is dead: did not start")
 
     await bounded(body(), "I7 start failures")
 

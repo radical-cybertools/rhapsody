@@ -162,10 +162,6 @@ class AgentBackend(BaseBackend):
     async def start_agents(self, specs: Iterable[AgentSpec]) -> dict[str, BaseException]:
         """Start one agent per spec and wait until each has started or failed.
 
-        An engine may instead return once each start is submitted, when its own runtime does not
-        report a start (Dragon's ``start_agents`` does not): an agent that then fails to start
-        fails its first turn.
-
         Args:
             specs: The agents' ``AgentSpec`` objects.
 

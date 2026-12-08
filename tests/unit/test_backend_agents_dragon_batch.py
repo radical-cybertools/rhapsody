@@ -2,9 +2,8 @@
 
 Dragon is replaced at its boundaries only (``fake_batch_agents``): the Batch handle and its
 generator sessions, and the ``dragon.ai.agent.batch`` pieces the backend calls through
-``_dragon_types()``: ``start_agents`` and ``stop_agents`` (copies of Dragon's), the session body
-they run, and Dragon's ``AgentSpec`` and ``MCPServerConfig`` that the backend builds from
-RHAPSODY's spec. The backend and the ``BatchMonitor`` run for real.
+``_dragon_types()``: ``agent_session`` (the session body), ``stop_agents`` (a copy of Dragon's), and
+Dragon's ``AgentSpec`` and ``MCPServerConfig`` that the backend builds from RHAPSODY's spec. The backend and the ``BatchMonitor`` run for real.
 """
 
 import asyncio
@@ -32,7 +31,6 @@ from fake_batch_agents import FakeRuntimeOptions
 from fake_batch_agents import FakeTaskCancelledError
 from fake_batch_agents import TurnHooks
 from fake_batch_agents import fake_agent_session
-from fake_batch_agents import fake_start_agents
 from fake_batch_agents import fake_stop_agents
 
 from rhapsody.api import AITask
@@ -91,7 +89,7 @@ def fake_dragon(hooks, agent_spec) -> SimpleNamespace:
     return SimpleNamespace(
         AgentSpec=agent_spec,
         MCPServerConfig=FakeMCPServerConfig,
-        start_agents=fake_start_agents(fake_agent_session(hooks)),
+        agent_session=fake_agent_session(hooks),
         stop_agents=fake_stop_agents,
     )
 
@@ -198,23 +196,23 @@ async def test_one_turn_in_flight_per_agent(agents, hooks):
 # --------------------------------------------------------------------------- start
 
 
-async def test_a_session_that_fails_to_start_fails_its_first_turn(agents, hooks):
-    """Dragon's start_agents does not wait for a session to start: an agent whose session raises
-    while starting is ALIVE until its first turn, which fails with the session's end."""
+async def test_start_failure_reported_per_agent(agents, hooks):
     good = [AgentSpec(f"ok{i}") for i in range(7)]
     bad = [AgentSpec(f"bad{i}") for i in range(3)]
     hooks.fail_start.update(b.agent_id for b in bad)
 
-    assert await agents.start_agents(good[:4] + bad + good[4:]) == {}
+    failures = await agents.start_agents(good[:4] + bad + good[4:])
 
+    assert set(failures) == {"bad0", "bad1", "bad2"}
+    assert all("cannot start" in str(e) for e in failures.values())
+    assert {agents.agent_state(b.agent_id) for b in bad} == {AgentState.DEAD}
     await agents.submit_tasks([turn(f"{s.agent_id}.t", s.agent_id) for s in good + bad])
     await wait_until(lambda: agents.callbacks.terminal_count() == 10)
     terminal = agents.callbacks.terminal()
     assert {terminal[f"{s.agent_id}.t"] for s in good} == {"DONE"}
     assert {terminal[f"{b.agent_id}.t"] for b in bad} == {"FAILED"}
-    for b in bad:
-        assert "session ended" in str(agents.callbacks.tasks[f"{b.agent_id}.t"]["exception"])
-        assert agents.agent_state(b.agent_id) is AgentState.DEAD
+    for b in bad:  # refused at submit, with the start's cause
+        assert "cannot start" in str(agents.callbacks.tasks[f"{b.agent_id}.t"]["exception"])
 
 
 async def test_a_refused_session_fails_only_its_agent(agents):
@@ -239,20 +237,51 @@ async def test_missing_host_in_inference_queues_is_start_failure(agents):
     assert agents._batch.generators == []
 
 
-async def test_start_does_not_wait_for_a_slow_session(make_agents, hooks):
+async def test_start_timeout_reports_and_stops_agent(make_agents, hooks):
     agents = await make_agents(start_timeout=0.2, stop_timeout=0.2)
     slow_start = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
 
     started = time.monotonic()
-    assert await start(agents, "slow", "quick") == {}
+    failures = await start(agents, "slow", "quick")
 
     assert time.monotonic() - started < 2.0
-    assert (agents.agent_state("slow"), agents.agent_state("quick")) == (AgentState.ALIVE,) * 2
+    assert set(failures) == {"slow"} and isinstance(failures["slow"], TimeoutError)
+    assert agents.agent_state("slow") is AgentState.STOPPED
+    assert agents.agent_state("quick") is AgentState.ALIVE
+    slow_start.set()
+
+
+async def test_a_turn_submitted_while_its_agent_starts_waits_for_the_start(make_agents, hooks):
+    agents = await make_agents()
+    slow_start = agents._batch.runtime.start_gates["agent:slow"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, "slow"))
+    await wait_until(lambda: agents.agent_state("slow") is AgentState.STARTING)
+
     await agents.submit_tasks([turn("t0", "slow")])
     await asyncio.sleep(0.2)
-    assert agents.callbacks.terminal() == {}  # queued behind the start in Dragon
+    assert agents.callbacks.terminal() == {}
+    assert generator_of(agents, "slow").sent_values == [None]  # sent only once it started
     slow_start.set()
+
+    assert await starting == {}
     await wait_until(lambda: agents.callbacks.terminal() == {"t0": "DONE"})
+
+
+async def test_pipeline_with_other_queues_is_refused_while_its_agents_live(make_agents):
+    agents = await make_agents(inference_backend=None)
+    first = {"node-a": object(), "node-b": object()}
+    other = {**first, "node-b": object()}
+    on = lambda name, mapping: DragonAgentOptions(inference_queues=mapping, pipeline=name)  # noqa: E731
+
+    assert await agents.start_agents([AgentSpec("a0", options=on("p", first))]) == {}
+    assert await agents.start_agents([AgentSpec("a1", options=on("p", dict(first)))]) == {}
+    failures = await agents.start_agents([AgentSpec("b0", options=on("p", other))])
+    assert isinstance(failures["b0"], ValueError) and "node-b" in str(failures["b0"])
+    assert agents.agent_state("b0") is None
+    assert await agents.start_agents([AgentSpec("b1", options=on("q", other))]) == {}
+
+    assert await agents.stop_agents(["a0", "a1"]) == {}  # no live agent on "p" is left
+    assert await agents.start_agents([AgentSpec("b0", options=on("p", other))]) == {}
 
 
 async def test_start_rejects_an_agent_that_is_already_running(agents):
@@ -600,8 +629,14 @@ async def test_clone_registered_as_dependent_and_sessions_are_dragons(agents, ow
     assert agents._batch.client_id != owner.batch.client_id
     assert agents._batch.runtime is owner.batch.runtime
     session = generator_of(agents, "a0")
-    assert session.options == {"name": "agent:a0", "io_bound": True}  # Dragon's start_agents
-    assert session.sent_values == [None]  # primed by start_agents
+    assert session.options == {  # Dragon's start_agents, with the output sent to os.devnull
+        "name": "agent:a0",
+        "io_bound": True,
+        "stdout": os.devnull,
+        "stderr": os.devnull,
+    }
+    assert session._target.__name__ == "agent_session"
+    assert session.sent_values == [None]  # primed
 
 
 async def test_shutdown_owner_first(agents, owner):

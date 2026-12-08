@@ -1,7 +1,7 @@
 # Dragon Batch Agent Backend (experimental)
 
 `DragonBatchAgentBackend` runs long-lived Dragon agents through Dragon's own agent batch API
-(`dragon.ai.agent.batch`: `start_agents`, the session's `send`, `stop_agents`) and takes their
+(`dragon.ai.agent.batch`: `agent_session`, the session's `send`, `stop_agents`) and takes their
 turns as RHAPSODY tasks. Each agent is one generator
 session on the Dragon Batch runtime that a `DragonExecutionBackend` already runs, so agents share
 the allocation with that backend's functions and MPI jobs. A turn is an `AITask` with `agent_id`
@@ -17,10 +17,9 @@ agent starts.
 
 | | `DragonAgentBackend` | `DragonBatchAgentBackend` |
 |---|---|---|
-| Starts and stops agents | its own session wrapper around Dragon's `agent_session` | Dragon's `start_agents` and `stop_agents` |
+| Starts and stops agents | its own session wrapper around Dragon's `agent_session` | Dragon's `agent_session`, opened as Dragon's `start_agents` opens it; Dragon's `stop_agents` |
 | Model client | RHAPSODY's, installed in Dragon's agent runtime (`model_client=`) | Dragon's own `DragonQueueLLMProxy` |
 | `usage` of a turn | token counts | None: Dragon's `TurnResult` has none |
-| A session that fails while starting | `start_agents` returns its error | its agent's first turn fails; the error is lost |
 | A session that ends during a turn | the turn has a `TurnResult` with `session_ended=True` | the turn fails with no `return_value` |
 | `inference_backend` | required | optional when every agent gives its own `inference_queues` |
 
@@ -73,7 +72,7 @@ written for `DragonAgentBackend`: replace the class (its turns then report no `u
         ▲      (client 0)                              (client N)                     │ deliver
         │ add_dependent: shuts the agent              │ one generator session         ▼
         │ backend down first                          ▼ per agent              DONE / FAILED
-        └──────────────── shared Dragon runtime: Dragon's start_agents ─► Dragon's agent_session
+        └──────────────── shared Dragon runtime: one generator session ─► Dragon's agent_session
                                                                             │ model calls
                                                        DragonVllmInferenceBackend.input_queue()
 ```
@@ -83,11 +82,13 @@ written for `DragonAgentBackend`: replace the class (its turns then report no `u
   down before it closes its Batch runtime, whatever order the `Session` holds the backends in.
 - Completions of the clone are read by a `BatchMonitor` of its own: the Batch runtime hands a
   completion to the client that submitted it only.
-- Each agent is started with Dragon's own `dragon.ai.agent.batch.start_agents`, one spec a call,
-  which opens Dragon's `agent_session` as a generator session of the Batch runtime, by default
-  `io_bound`: a running turn holds an I/O slot of its node, not a core. A turn is the session's
-  `send(prompt)`, and a stop Dragon's `stop_agents`. The backend installs no model client and runs
-  no session code of its own.
+- Each agent is Dragon's own `dragon.ai.agent.batch.agent_session`, opened as a generator session
+  of the Batch runtime and primed as Dragon's `start_agents` does it, by default `io_bound`: a
+  running turn holds an I/O slot of its node, not a core. The backend does those few lines itself
+  so that it keeps the priming task, which Dragon's `start_agents` does not return: it is how
+  `start_agents` learns that an agent started, or why it did not. The sessions' output goes to
+  `/dev/null`. A turn is the session's `send(prompt)`, and a stop Dragon's `stop_agents`. The
+  backend installs no model client and runs no session code of its own.
 
 ## Agent specs and Dragon's options
 
@@ -215,10 +216,11 @@ give it another map, set `DragonAgentOptions(inference_queues=...)`.
   to its end there. See [Inference Modes](../ai/index.md#inference-modes).
 - To send each host's agents to a pipeline on their own node, give each agent a map of its own,
   host by host. With one Batch runtime per node, the backend's map has that one host.
-- Dragon keeps one model client per `(pipeline, host)` in each process, made from the first agent
-  that asks for it. Agents whose maps differ need different `DragonAgentOptions.pipeline` names
-  (default `"default"`): otherwise later agents use the first agent's client, and its queue,
-  without an error.
+- Dragon keeps one model client per `(pipeline, host)` in each process while it has sessions, made
+  from the first agent that asks for it. Agents whose maps differ need different
+  `DragonAgentOptions.pipeline` names (default `"default"`): otherwise later agents would use the
+  first agent's client, and its queue. So `start_agents` reports an agent as not started
+  (`ValueError`) when its pipeline has live agents on the backend whose queues differ on a host.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
@@ -227,13 +229,6 @@ Agents may share the Batch runtime of the backend that runs your other tasks, or
 `DragonExecutionBackend` (say, `hpc-agents`). For runs with MPI jobs, give them their own: a
 session holds its node from jobs that the scheduler places, and the two kinds of work then do not
 compete for the same pools.
-
-Dragon's `start_agents` opens the sessions with Batch's default output handling. With the
-execution backend's task logs on (`DragonExecutionBackend`'s default), Batch keeps an output and an
-error file for each call of a session, each turn included, under the run's `runinfo/`; the
-execution backend removes that directory at its shutdown. `DragonAgentBackend` sends its sessions'
-output to `/dev/null` instead. For many agents, or a run directory on a shared file system, give
-the agents' execution backend `batch_kwargs={"task_logs": False}`.
 
 ## Turns
 
@@ -287,13 +282,9 @@ until shutdown, and their id may start again.
 
 ## Starting and stopping
 
-- `start_agents(specs)` opens the sessions with Dragon's `start_agents`, which does not wait for a
-  session to start: the agents are ALIVE at once, and their first turns wait behind their starts
-  in the Batch runtime. A session that fails while starting fails its agent's first turn
-  (`session ended`), and the agent is then DEAD. The start's own error is lost: Dragon's
-  `start_agents` does not return the task that started the session, so the turn's message is the
-  Batch runtime's (`closed`, or that the session has completed). `start_timeout` is accepted and
-  unused. It
+- `start_agents(specs)` opens the sessions and waits until each agent has started, failed, or
+  passed `start_timeout` (`None` by default: no limit). A session that raises while starting, such
+  as Dragon's agent runtime failing to load the agent's tools, is reported with that error. It
   returns `{agent_id: exception}` for the agents that did not start, such as a spec Dragon refuses
   or a host missing from `inference_queues`, and an empty dict when all did; it does not raise for
   them. Two specs

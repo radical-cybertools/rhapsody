@@ -1,12 +1,14 @@
 """Dragon batch agent backend: Dragon's own agents, run through Dragon's agent batch API (experimental).
 
 An engine of the agent contract (:mod:`rhapsody.backends.agents.contract`), next to
-:class:`~rhapsody.backends.agents.dragon.DragonAgentBackend`. It starts each agent with Dragon's
-``dragon.ai.agent.batch.start_agents``, on a cloned handle of a
-:class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch runtime, sends each turn
-with the session's ``send``, and ends sessions with Dragon's ``stop_agents``. The agents use
-Dragon's own model client, on the inference queue their spec gives for their node. It installs no
-client of its own and runs no session code of its own.
+:class:`~rhapsody.backends.agents.dragon.DragonAgentBackend`. Each agent is a Batch runtime
+generator session running Dragon's ``dragon.ai.agent.batch.agent_session``, on a cloned handle of a
+:class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch runtime. The backend
+opens and primes each session as Dragon's ``start_agents`` does, and keeps the priming task, which
+``start_agents`` does not return, to report an agent that fails to start. It sends each turn with
+the session's ``send``, and ends sessions with Dragon's ``stop_agents``. The agents use Dragon's
+own model client, on the inference queue their spec gives for their node. It installs no client of
+its own and runs no session code of its own.
 
 It takes RHAPSODY's ``AgentSpec``, with :class:`~rhapsody.backends.agents.dragon.DragonAgentOptions`
 for the settings only Dragon has, and returns RHAPSODY's ``TurnResult``. Dragon's turns report no
@@ -21,6 +23,7 @@ import asyncio
 import inspect
 import itertools
 import logging
+import os
 import shutil
 import time
 from collections import deque
@@ -54,17 +57,17 @@ logger = logging.getLogger(__name__)
 
 
 def _dragon_types() -> SimpleNamespace:
-    """Dragon's ``AgentSpec``, ``MCPServerConfig``, ``start_agents`` and ``stop_agents``, imported
+    """Dragon's ``AgentSpec``, ``MCPServerConfig``, ``agent_session`` and ``stop_agents``, imported
     on use (tests replace this)."""
     from dragon.ai.agent.batch import AgentSpec as DragonAgentSpec
-    from dragon.ai.agent.batch import start_agents
+    from dragon.ai.agent.batch import agent_session
     from dragon.ai.agent.batch import stop_agents
     from dragon.ai.agent.config import MCPServerConfig
 
     return SimpleNamespace(
         AgentSpec=DragonAgentSpec,
         MCPServerConfig=MCPServerConfig,
-        start_agents=start_agents,
+        agent_session=agent_session,
         stop_agents=stop_agents,
     )
 
@@ -72,15 +75,26 @@ def _dragon_types() -> SimpleNamespace:
 class _Agent:
     """One agent's record; touched on the event loop only."""
 
-    __slots__ = ("agent_id", "state", "session", "queue", "in_flight", "cause")
+    __slots__ = (
+        "agent_id",
+        "state",
+        "session",
+        "queue",
+        "in_flight",
+        "cause",
+        "started",
+        "pipeline",
+    )
 
     def __init__(self, agent_id: str) -> None:
         self.agent_id = agent_id
         self.state = AgentState.STARTING
         self.session: Any = None  # the BatchGenerator, until the session is closed
         self.queue: deque[str] = deque()  # uids of turns accepted, not yet sent
-        self.in_flight: str | None = None  # monitor key of the turn in Dragon
+        self.in_flight: str | None = None  # monitor key of the priming or the turn in Dragon
         self.cause: str | None = None  # why it is DEAD
+        self.started: asyncio.Future | None = None  # resolved with None or the start error
+        self.pipeline: str | None = None  # counted in the backend's pipelines while it is live
 
 
 class DragonBatchAgentBackend(AgentBackend):
@@ -90,10 +104,11 @@ class DragonBatchAgentBackend(AgentBackend):
     RHAPSODY's ``AgentSpec``, with Dragon-only settings in :class:`DragonAgentOptions`, and a turn
     it ran returns RHAPSODY's ``TurnResult`` as ``return_value``. The backend clones the handle of
     the Dragon Batch runtime that ``execution_backend`` holds and registers itself as that
-    backend's dependent, so the owner shuts it down before it closes its Batch runtime. Dragon's
-    ``start_agents`` starts each agent as one Batch runtime generator session running Dragon's
-    ``agent_session``, with Dragon's own model client: its queue proxy on the inference queue that
-    the agent's ``inference_queues`` give for the node the session runs on. A turn is an ``AITask``
+    backend's dependent, so the owner shuts it down before it closes its Batch runtime. Each agent
+    is one Batch runtime generator session running Dragon's ``agent_session``, opened and primed as
+    Dragon's ``start_agents`` does, with its output sent to ``os.devnull``. It uses Dragon's own
+    model client: its queue proxy on the inference queue that the agent's ``inference_queues`` give
+    for the node the session runs on. A turn is an ``AITask``
     with ``agent_id`` set and ``backend`` naming this backend; it is sent to the session with
     ``send``, and Dragon's ``stop_agents`` ends sessions. Dragon's turn results carry no token
     counts, so a turn's ``usage`` is None.
@@ -105,9 +120,7 @@ class DragonBatchAgentBackend(AgentBackend):
     A turn ends DONE when the agent answered, and FAILED (``task["exception"]`` set) when the
     turn reported an error, the agent's session ended, or the agent was stopped. A single turn
     cannot be cancelled: Dragon cancels whole sessions only, so :meth:`cancel_task` returns False
-    and :meth:`stop_agents` is the way to end an agent. Dragon's ``start_agents`` does not wait
-    for a session to start: an agent whose session fails while starting is ALIVE until its first
-    turn, which then fails with the session's end, and the agent is DEAD.
+    and :meth:`stop_agents` is the way to end an agent.
 
     Construct it, then ``await`` it::
 
@@ -131,9 +144,8 @@ class DragonBatchAgentBackend(AgentBackend):
             cannot cancel a call.
         io_bound: Run the sessions as Batch runtime ``io_bound`` generators (a running turn holds
             an I/O slot, not a core).
-        start_timeout: Taken, and checked, so that this class takes ``DragonAgentBackend``'s
-            arguments; unused, since Dragon's ``start_agents`` returns without waiting for the
-            sessions to start.
+        start_timeout: Seconds :meth:`start_agents` waits for the agents to start; ``None``
+            waits as long as it takes.
         stop_timeout: Default seconds :meth:`stop_agents` and :meth:`shutdown` let running turns
             finish.
         join_timeout: Seconds the cloned handle's ``join()`` may take at shutdown.
@@ -195,7 +207,10 @@ class DragonBatchAgentBackend(AgentBackend):
         self._default_queues: dict[str, Any] | None = None
         self._monitor: BatchMonitor | None = None
         self._join_failed = False
-        # Dragon's stop_agents, kept from the first start: the sessions it made are closed with it.
+        # pipeline -> [its inference queues, live agents on it]. Dragon keeps one model client per
+        # (pipeline, host) in each process while it has sessions, made from the first agent's queue.
+        self._pipelines: dict[str, list] = {}
+        # Dragon's stop_agents, from the namespace whose agent_session made the sessions it closes.
         self._stop_sessions: Any = None
 
         self._agents: dict[str, _Agent] = {}
@@ -254,9 +269,6 @@ class DragonBatchAgentBackend(AgentBackend):
                 logger,
                 thread_name=f"dragon_agent_monitor_{self.name}",
                 report_cancel_errors=True,
-                # Dragon's start_agents primes each session with a task it does not return: its
-                # completion reaches this monitor unregistered, once per agent.
-                unregistered_level=logging.DEBUG,
             )
             monitor.start(loop, self._deliver, self._deliver_cancelled)
             owner.add_dependent(self)
@@ -317,12 +329,10 @@ class DragonBatchAgentBackend(AgentBackend):
         return dict.fromkeys(self._hosts, self._input_queue)
 
     async def start_agents(self, specs: Iterable[AgentSpec]) -> dict[str, BaseException]:
-        """Start one session per spec with Dragon's ``start_agents``.
+        """Start one session per spec and wait until each has started or failed.
 
-        Each spec is mapped to Dragon's ``AgentSpec`` here, in the client. Dragon's
-        ``start_agents`` returns without waiting for the session to start, so a started agent is
-        ALIVE at once; if its session fails while starting, its first turn fails with the
-        session's end. An agent fails to start when:
+        Each spec is mapped to Dragon's ``AgentSpec`` here, in the client. An agent fails to
+        start when:
 
         - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
         - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
@@ -332,8 +342,11 @@ class DragonBatchAgentBackend(AgentBackend):
         - it has no inference queues: its options give none and the backend has no
           ``inference_backend`` (``ValueError``);
         - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
-        - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), or Dragon's
-          ``start_agents`` refuses the session.
+        - its ``DragonAgentOptions.pipeline`` names a pipeline whose live agents on this backend
+          have other inference queues (``ValueError``): Dragon would give it their model client;
+        - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), Dragon
+          refuses the session, or the session raises while starting;
+        - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
 
         A DEAD or STOPPED agent's id may start again.
 
@@ -355,13 +368,30 @@ class DragonBatchAgentBackend(AgentBackend):
         specs = self._check_specs(specs)
 
         failures: dict[str, BaseException] = {}
+        starting: list[_Agent] = []
         for count, spec in enumerate(specs, 1):
             try:
-                self._start_one(spec)
+                starting.append(self._start_one(spec))
             except Exception as exc:
                 failures[spec.agent_id] = exc
             if count % self._START_CHUNK == 0:
                 await asyncio.sleep(0)
+
+        if starting:
+            await asyncio.wait([agent.started for agent in starting], timeout=self.start_timeout)
+            late = []
+            for agent in starting:
+                if agent.started.done():
+                    error = agent.started.result()
+                    if error is not None:
+                        failures[agent.agent_id] = error
+                else:
+                    failures[agent.agent_id] = TimeoutError(
+                        f"agent {agent.agent_id!r} did not start within {self.start_timeout} s"
+                    )
+                    late.append(agent)
+            if late:
+                await self._stop(late, self.stop_timeout)
 
         for agent_id, error in failures.items():
             logger.error(
@@ -558,29 +588,84 @@ class DragonBatchAgentBackend(AgentBackend):
             **kwargs,
         )
 
+    def _check_pipeline(self, agent_id: str, pipeline: str, queues: Mapping[str, Any]) -> None:
+        """Refuse a pipeline whose live agents have other inference queues on some host."""
+        entry = self._pipelines.get(pipeline)
+        if entry is None or entry[1] == 0:
+            return
+        theirs = entry[0]
+        differ = [
+            host
+            for host in self._hosts
+            if not (queues[host] is theirs[host] or queues[host] == theirs[host])
+        ]
+        if differ:
+            raise ValueError(
+                f"agent {agent_id!r}: pipeline {pipeline!r} has live agents on backend "
+                f"{self.name!r} with other inference queues for hosts {differ}; Dragon keeps one "
+                "model client per pipeline and host, so this agent would send its calls to their "
+                "queue: give it another DragonAgentOptions.pipeline"
+            )
+
+    def _release_pipeline(self, agent: _Agent) -> None:
+        """Stop counting a DEAD or STOPPED agent among its pipeline's live agents."""
+        pipeline, agent.pipeline = agent.pipeline, None
+        if pipeline is not None:
+            self._pipelines[pipeline][1] -= 1
+
     def _start_one(self, spec: AgentSpec) -> _Agent:
-        """Start one agent's session with Dragon's ``start_agents``; raise if it cannot."""
+        """Open one agent's session and send its priming, as Dragon's ``start_agents`` does, but
+        keep the priming task; raise if it cannot."""
         agent_id = spec.agent_id
         old = self._agents.get(agent_id)
         if old is not None and old.state in _LIVE:
             raise ValueError(f"duplicate agent_id {agent_id!r}: that agent is {old.state.value}")
         dragon = _dragon_types()
         dragon_spec = self._to_dragon_spec(spec, dragon)
+        pipeline, queues = dragon_spec.pipeline, dragon_spec.inference_queues
+        self._check_pipeline(agent_id, pipeline, queues)
         self._stop_sessions = dragon.stop_agents
 
         agent = _Agent(agent_id)
         self._agents[agent_id] = agent  # replaces a DEAD or STOPPED record
         try:
-            # One spec a call, so that a refused session fails its own agent only.
-            sessions = dragon.start_agents(self._batch, [dragon_spec], io_bound=self.io_bound)
-            session = sessions[agent_id]
+            # Dragon's start_agents, for one spec, with the session's output sent to os.devnull.
+            session = self._batch.options(
+                name=f"agent:{agent_id}",
+                io_bound=self.io_bound,
+                stdout=os.devnull,
+                stderr=os.devnull,
+            ).generator(dragon.agent_session, dragon_spec)
+            priming = session.send(None)
         except Exception as exc:
             agent.state = AgentState.DEAD
             agent.cause = f"did not start: {type(exc).__name__}: {exc}"
             raise
+        entry = self._pipelines.get(pipeline)
+        if entry is None or entry[1] == 0:
+            self._pipelines[pipeline] = [queues, 1]
+        else:
+            entry[1] += 1
+        agent.pipeline = pipeline
         agent.session = session
-        agent.state = AgentState.ALIVE
+        agent.started = self._loop.create_future()
+        key = f"{self.name}:prime:{agent_id}:{next(self._keys)}"
+        agent.in_flight = key
+        self._in_flight[key] = (agent, None)
+        self._monitor.register(priming, key, read_logs=False)
         return agent
+
+    def _primed(self, agent: _Agent, error: BaseException | None) -> None:
+        if error is None:
+            if agent.state is AgentState.STARTING:
+                agent.state = AgentState.ALIVE
+        elif agent.state in (AgentState.STARTING, AgentState.STOPPING):
+            text = f"{type(error).__name__}: {error}"
+            self._agent_died(
+                agent, f"did not start: {text}", f"agent {agent.agent_id!r} did not start: {text}"
+            )
+        if agent.started is not None and not agent.started.done():
+            agent.started.set_result(error)
 
     # ------------------------------------------------------------------ turns
 
@@ -708,6 +793,7 @@ class DragonBatchAgentBackend(AgentBackend):
         """Mark the agent DEAD, fail its queued turns with ``message``, close its session."""
         agent.state = AgentState.DEAD
         agent.cause = cause
+        self._release_pipeline(agent)
         queued = list(agent.queue)
         agent.queue.clear()
         for uid in queued:
@@ -739,7 +825,7 @@ class DragonBatchAgentBackend(AgentBackend):
     # ------------------------------------------------------------------ monitor deliveries
 
     def _deliver(self, completions: list) -> None:
-        """Completions of turns; runs on the event loop."""
+        """Completions of primings and turns; runs on the event loop."""
         for key, result, traceback, raised, _stdout, _stderr in completions:
             entry = self._in_flight.pop(key, None)
             if entry is None:
@@ -747,10 +833,14 @@ class DragonBatchAgentBackend(AgentBackend):
             agent, uid = entry
             agent.in_flight = None
             try:
-                self._turn_ended(agent, uid, result, traceback, raised)
+                if uid is None:
+                    self._primed(agent, result if raised else None)
+                else:
+                    self._turn_ended(agent, uid, result, traceback, raised)
             except Exception as exc:
                 logger.exception(f"Agent backend {self.name!r}: cannot map the result of {key}")
-                self._fail_turn(uid, f"cannot read the turn's result: {exc}", exc)
+                if uid is not None:
+                    self._fail_turn(uid, f"cannot read the turn's result: {exc}", exc)
             self._in_flight_ended(agent)
 
     def _deliver_cancelled(self, cancelled: list) -> None:
@@ -762,7 +852,9 @@ class DragonBatchAgentBackend(AgentBackend):
             agent, uid = entry
             agent.in_flight = None
             text = str(error) or "session cancelled"
-            if agent.state is AgentState.STOPPING:
+            if uid is None:
+                self._primed(agent, error)
+            elif agent.state is AgentState.STOPPING:
                 self._fail_turn(uid, "agent stopped", error)
             else:
                 message = f"agent {agent.agent_id!r} session ended: {text}"
@@ -814,8 +906,13 @@ class DragonBatchAgentBackend(AgentBackend):
             agent.in_flight = None
             _, uid = self._in_flight.pop(key)
             self._monitor.discard(key)
-            abandoned.append(uid)
-            self._fail_turn(uid, "agent stopped")
+            if uid is not None:
+                abandoned.append(uid)
+                self._fail_turn(uid, "agent stopped")
+            elif not agent.started.done():
+                agent.started.set_result(
+                    RuntimeError(f"agent {agent.agent_id!r} was stopped before it started")
+                )
         if abandoned:
             logger.warning(
                 f"Agent backend {self.name!r}: {len(abandoned)} turn(s) still running at the stop "
@@ -831,6 +928,7 @@ class DragonBatchAgentBackend(AgentBackend):
             agent.session = None
             if agent.state is AgentState.STOPPING:
                 agent.state = AgentState.STOPPED
+                self._release_pipeline(agent)
         for agent_id, error in errors.items():
             logger.warning(
                 f"Session of agent {agent_id!r} not closed ({type(error).__name__}: {error}); it "
