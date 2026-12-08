@@ -255,19 +255,23 @@ def _function_name(function: object) -> tuple[object, object]:
 
     A repeat that rebuilds its function (a closure, a lambda, a partial) has another object but the
     same name. A partial is named by the function it wraps, a callable object by its class. Names
-    are plain strings, unlike ids, which a later function can reuse.
+    are plain strings, unlike ids, which a later function can reuse. Never raises: it runs when a
+    task ends, before the task's future is settled.
     """
     if function is None:
         return None, None
-    while isinstance(function, functools.partial):
-        function = function.func
-    qualname = getattr(function, "__qualname__", None)
-    if not isinstance(qualname, str):
-        if isinstance(function, str):
-            return None, function
-        function = type(function)
-        qualname = function.__qualname__
-    return getattr(function, "__module__", None), qualname
+    try:
+        while isinstance(function, functools.partial):
+            function = function.func
+        qualname = getattr(function, "__qualname__", None)
+        if not isinstance(qualname, str):
+            if isinstance(function, str):
+                return None, function
+            function = type(function)
+            qualname = function.__qualname__
+        return getattr(function, "__module__", None), qualname
+    except Exception:
+        return None, None
 
 
 def _warn_if_different(task: dict | BaseTask, function: object, executable: object) -> None:
@@ -334,6 +338,9 @@ class Session:
         # submit_tasks() -- kept separate so routing stays O(1) per task
         # regardless of how many DataBackend instances are also registered.
         self._exec_backends: dict[str, BaseBackend] = {}
+        # The uids of the tasks that submit_tasks calls are handing to their backends, with a
+        # future each call settles when its backends have answered.
+        self._submitting: dict[str, asyncio.Future] = {}
         for backend in backends_list:
             self.add_backend(backend)
 
@@ -401,6 +408,15 @@ class Session:
         if not self._exec_backends:
             raise RuntimeError("No task-executing backend configured in Session")
 
+        # Another call may be handing a task with one of these uids to its backend. Wait for
+        # its answer: a repeat then attaches to a task the backend accepted, and a task it
+        # rejected has been released, so this call runs its own.
+        while self._submitting:
+            busy = {self._submitting[t["uid"]] for t in tasks if t["uid"] in self._submitting}
+            if not busy:
+                break
+            await asyncio.wait(busy)
+
         # Group tasks by their explicit backend target
         tasks_by_backend: dict[str, list] = {}
         futures = []
@@ -418,6 +434,11 @@ class Session:
 
         # Submit each group to its respective backend concurrently
         submissions: list[asyncio.Future] = []
+        answered = None
+        if added:
+            answered = asyncio.get_running_loop().create_future()
+            for task in added:
+                self._submitting[task["uid"]] = answered
         try:
             for name, backend_tasks in tasks_by_backend.items():
                 backend = self._exec_backends[name]
@@ -429,7 +450,13 @@ class Session:
             if submissions:
                 await asyncio.gather(*submissions, return_exceptions=True)
         finally:
-            error = self._release_unsubmitted(list(tasks_by_backend.values()), submissions)
+            try:
+                error = self._release_unsubmitted(list(tasks_by_backend.values()), submissions)
+            finally:
+                if answered is not None:
+                    for task in added:
+                        self._submitting.pop(task["uid"], None)
+                    answered.set_result(None)
         if error is not None:
             raise error
 
@@ -467,6 +494,8 @@ class Session:
                 self._state_manager.release(task)
             if error is None:
                 error = failure
+            elif failure is not None:
+                logger.error(f"Another backend also failed to take its tasks: {failure!r}")
         return error
 
     def _route(

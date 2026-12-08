@@ -466,6 +466,67 @@ async def test_a_caller_cancelled_while_submitting_releases_the_tasks_not_yet_su
 
 
 @pytest.mark.asyncio
+async def test_a_backend_that_rejects_quickly_does_not_cut_a_slower_one_short(tmp_path, caplog):
+    slow = GatedBackend("slow")
+    slow.gate = asyncio.Event()
+    fast = GatedBackend("fast", reject=ValueError("no function or executable"))
+    late = GatedBackend("late", reject=BackendError("late", "client is down"))
+    session = Session(backends=[slow, fast, late], work_dir=str(tmp_path))
+    kept = ComputeTask(uid="sim-1", function=double, args=(2,), backend="slow")
+    lost = ComputeTask(uid="sim-2", function=double, args=(2,), backend="fast")
+    also = ComputeTask(uid="sim-3", function=double, args=(2,), backend="late")
+
+    caller = asyncio.create_task(session.submit_tasks([kept, lost, also]))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not caller.done()  # it waits for every backend's answer, not the first error
+    slow.gate.set()
+    with caplog.at_level(logging.ERROR, logger="rhapsody.api.session"):
+        with pytest.raises(ValueError, match="no function or executable"):
+            await caller
+
+    assert slow.received == [kept]
+    assert list(session._state_manager._running) == ["sim-1"]
+    assert "client is down" in caplog.text  # the other error is logged, not lost
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
+async def test_a_call_waits_for_another_call_still_submitting_its_uid(tmp_path, accepted):
+    backend = GatedBackend()
+    backend.gate = asyncio.Event()
+    session = Session(backends=[backend], work_dir=str(tmp_path))
+    first = ComputeTask(uid="sim-1", function=double, args=(2,))
+    second = ComputeTask(uid="sim-1", function=double, args=(2,))
+
+    first_call = asyncio.create_task(session.submit_tasks([first]))
+    await asyncio.sleep(0)
+    second_call = asyncio.create_task(session.submit_tasks([second]))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not second_call.done()
+    assert second.state is None  # not attached while the first call waits for its backend
+
+    if not accepted:
+        backend.reject = BackendError("recording", "client is down")
+    backend.gate.set()
+    if accepted:
+        await first_call
+    else:
+        with pytest.raises(BackendError):
+            await first_call
+        backend.reject = None
+    await asyncio.wait_for(second_call, timeout=1)
+
+    ran = first if accepted else second
+    assert backend.received == [ran]
+    assert backend.received[0] is ran
+    backend.report(ran, "DONE", return_value=4)
+    assert await asyncio.wait_for(second, timeout=1) is ran
+    assert second.return_value == 4
+
+
+@pytest.mark.asyncio
 async def test_a_submit_that_fails_before_its_backends_start_releases_every_task(tmp_path):
     first, second = GatedBackend("first"), GatedBackend("second")
     session = Session(backends=[first, second], work_dir=str(tmp_path))
@@ -553,6 +614,73 @@ async def test_each_repeat_of_a_failed_task_gets_its_own_exception(backend, sess
         assert repeat.exception.__traceback__ is None
         with pytest.raises(ValueError):
             await repeat
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_repeat_of_a_rejected_uid_runs_on_a_real_backend(tmp_path):
+    marker_dir = tmp_path / "runs"
+    marker_dir.mkdir()
+    real = await DaskLikeBackend(ThreadPoolExecutor(max_workers=2))
+    async with Session(backends=[real], work_dir=str(tmp_path)) as session:
+        rejected, resolved = await asyncio.gather(
+            session.submit_tasks([{"uid": "sim-1"}]),
+            session.submit_tasks(
+                [{"uid": "sim-1", "function": count_run, "args": (str(marker_dir), 7)}]
+            ),
+            return_exceptions=True,
+        )
+        assert isinstance(rejected, ValueError)
+        task = await asyncio.wait_for(resolved[0], timeout=10)
+
+    assert task["return_value"] == 7
+    assert len(os.listdir(marker_dir)) == 1
+
+
+@pytest.mark.asyncio
+async def test_dask_submits_none_of_a_call_it_rejects(tmp_path):
+    marker_dir = tmp_path / "runs"
+    marker_dir.mkdir()
+    real = await _dask()
+    async with Session(backends=[real], work_dir=str(tmp_path)) as session:
+
+        def good():
+            return {"uid": "sim-1", "function": count_run, "args": (str(marker_dir), 42)}
+
+        with pytest.raises(ValueError, match="either 'function' or 'executable'"):
+            await session.submit_tasks([good(), {"uid": "sim-2"}])
+        await asyncio.sleep(0.5)
+        assert os.listdir(marker_dir) == []
+
+        (fut,) = await session.submit_tasks([good()])
+        assert (await asyncio.wait_for(fut, timeout=30))["return_value"] == 42
+        (again,) = await session.submit_tasks([good()])
+        assert again.done()
+
+    assert len(os.listdir(marker_dir)) == 1
+
+
+class NamelessCallable:
+    """A callable whose name lookup raises, as a broken proxy might."""
+
+    def __call__(self, x):
+        return x
+
+    def __getattribute__(self, name):
+        if name == "__qualname__":
+            raise RuntimeError("no name")
+        return object.__getattribute__(self, name)
+
+
+@pytest.mark.asyncio
+async def test_a_function_without_a_readable_name_still_settles_its_task(backend, session):
+    first = ComputeTask(uid="sim-1", function=NamelessCallable(), args=(2,))
+    (fut,) = await session.submit_tasks([first])
+    backend.report(first, "DONE", return_value=2)
+
+    assert fut.done()
+    repeat = ComputeTask(uid="sim-1", function=NamelessCallable(), args=(2,))
+    await session.submit_tasks([repeat])
+    assert repeat.return_value == 2
 
 
 def make_closure():

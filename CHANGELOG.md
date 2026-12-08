@@ -19,13 +19,19 @@
   `exit_code`, and a future that is already done. A repeat with another function (by module and
   qualified name) or executable logs a warning and still attaches. A task its backend rejects is
   not kept: its uid runs when submitted again, and that run settles the rejected task's future,
-  as before. Repeats send no telemetry task events. To run the same work again, give it a new
-  uid. The Advanced Usage guide has the details.
+  as before. A call that repeats a uid another call is still submitting waits for the backend's
+  answer. Repeats send no telemetry task events. To run the same work again, give it a new uid.
+  The Advanced Usage guide has the details.
+- **`submit_tasks()` waits for every backend of a call before it raises.** It raises the first
+  error in the order of the backends and logs the others, which were lost before.
 
 ### Fixed
 
 - **`wait_tasks()` on an ended task no longer keeps a future for it.** Each call gets a new future
   that is already done.
+- **`DaskExecutionBackend` checks every task of a call before submitting any.** A call with a task
+  that has neither a function nor an executable now submits none of its tasks. Before, the tasks
+  ahead of it ran, although the call raised.
 
 ## [0.8.0] 2026-11-29
 
