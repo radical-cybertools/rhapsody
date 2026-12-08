@@ -91,15 +91,15 @@ class DragonAgentOptions:
         max_history_messages: Most conversation messages kept between turns, the system prompt
             not counted; ``None`` keeps all.
         tool_context: A picklable value the agent's tools can read during its turns.
-        chat_template_kwargs: Arguments for the model's chat template, sent with every model call
-            the agent makes, for example ``{"enable_thinking": False}``. ``None`` or an empty
-            mapping sends none, and is not passed to Dragon.
         reply_format_prompt: The text that tells the model Dragon's JSON reply format, added
             after the agent's role in its tool loop. ``""`` adds none, so the role must describe
             the format; ``None`` (not passed to Dragon) means Dragon's default.
+        chat_template_kwargs: Arguments for the model's chat template, sent with every model call
+            the agent makes, for example ``{"enable_thinking": False}``. ``None`` or an empty
+            mapping sends none, and is not passed to Dragon.
 
-    Only Dragon builds whose ``AgentSpec`` has ``chat_template_kwargs`` and
-    ``reply_format_prompt`` take them; Dragon checks their values when the agent starts. An
+    Only Dragon builds whose ``AgentSpec`` has ``reply_format_prompt`` and
+    ``chat_template_kwargs`` take them; Dragon checks their values when the agent starts. An
     agent that sets one on a Dragon without it does not start: ``NotImplementedError``, contract
     decision D5.
     """
@@ -110,8 +110,8 @@ class DragonAgentOptions:
     runtime: Any = None
     max_history_messages: int | None = None
     tool_context: Any = None
-    chat_template_kwargs: Mapping[str, Any] | None = None
     reply_format_prompt: str | None = None
+    chat_template_kwargs: Mapping[str, Any] | None = None
 
 
 def _dragon_types() -> SimpleNamespace:

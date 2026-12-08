@@ -402,7 +402,8 @@ class FakeDragonSpec:
             raise ValueError(f"AgentSpec {self.agent_id!r}: max_history_messages must be >= 1")
 
 
-# Keys Dragon sets from other request fields; its AgentSpec refuses them in chat_template_kwargs.
+# dragon.ai.inference.protocol.RESERVED_CHAT_TEMPLATE_KWARGS: keys Dragon sets from other request
+# fields, which an AgentSpec's chat_template_kwargs must not set.
 DRAGON_RESERVED_TEMPLATE_KEYS = frozenset(
     {
         "conversation",
@@ -418,35 +419,44 @@ DRAGON_RESERVED_TEMPLATE_KEYS = frozenset(
 
 @dataclass
 class FakeDragonSpecWithTemplate(FakeDragonSpec):
-    """Dragon's ``AgentSpec`` in builds that take per-agent chat template arguments and a reply
-    format prompt: :class:`FakeDragonSpec` plus the two fields, last and optional, with Dragon's
-    checks of them as Dragon words them. Builds without them (PyPI ``dragonhpc`` 0.15.0) are
+    """Dragon's ``AgentSpec`` in builds that take a reply-format prompt and per-agent chat
+    template arguments: :class:`FakeDragonSpec` plus the two fields, last and optional, in
+    Dragon's order, with Dragon's checks of them (``spec.py`` and ``check_chat_template_kwargs``)
+    as Dragon words them. Builds without them (PyPI ``dragonhpc`` 0.15.0) are
     :class:`FakeDragonSpec`."""
 
-    chat_template_kwargs: dict | None = None
     reply_format_prompt: str | None = None
+    chat_template_kwargs: dict | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        name = f"AgentSpec {self.agent_id!r}"
-        kwargs = self.chat_template_kwargs
-        if kwargs is not None:
-            if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
-                raise TypeError(
-                    f"{name}: chat_template_kwargs must be a dict or None, got "
-                    f"{type(kwargs).__name__}"
-                )
-            reserved = sorted(DRAGON_RESERVED_TEMPLATE_KEYS & set(kwargs))
-            if reserved:
-                raise ValueError(
-                    f"{name}: chat_template_kwargs must not set {reserved[0]}; use the request "
-                    "fields instead"
-                )
         prompt = self.reply_format_prompt
         if prompt is not None and not isinstance(prompt, str):
             raise TypeError(
-                f"{name}: reply_format_prompt must be a str or None, got {type(prompt).__name__}"
+                f"AgentSpec {self.agent_id!r}: reply_format_prompt must be a str or None"
             )
+        try:
+            self.chat_template_kwargs = _check_template_kwargs(self.chat_template_kwargs)
+        except (TypeError, ValueError) as exc:
+            raise type(exc)(f"AgentSpec {self.agent_id!r}: {exc}") from None
+
+
+def _check_template_kwargs(value: Any) -> dict | None:
+    """Dragon's ``check_chat_template_kwargs``: a copy, None for None or ``{}``, or raise."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise TypeError(f"chat_template_kwargs must be a dict or None, got {type(value).__name__}")
+    for key in value:
+        if not isinstance(key, str):
+            raise TypeError(f"chat_template_kwargs keys must be strings, got {key!r}")
+    reserved = sorted(DRAGON_RESERVED_TEMPLATE_KEYS.intersection(value))
+    if reserved:
+        raise ValueError(
+            f"chat_template_kwargs must not set {', '.join(reserved)}; use the request fields "
+            "instead"
+        )
+    return dict(value) or None
 
 
 @dataclass

@@ -9,6 +9,7 @@ Dragon's ``AgentSpec`` and ``MCPServerConfig`` that the backend builds from RHAP
 import asyncio
 import contextvars
 import dataclasses
+import functools
 import logging
 import os
 import pickle
@@ -861,19 +862,30 @@ async def test_dragons_own_spec_check_is_reported_for_that_agent(agents):
 
 @pytest.fixture
 def template_dragon(monkeypatch, hooks):
-    """A Dragon whose ``AgentSpec`` takes ``chat_template_kwargs`` and ``reply_format_prompt``."""
-    dragon_types = SimpleNamespace(
-        AgentSpec=FakeDragonSpecWithTemplate, MCPServerConfig=FakeMCPServerConfig
-    )
+    """A Dragon whose ``AgentSpec`` takes ``chat_template_kwargs`` and ``reply_format_prompt``.
+
+    Returns the keywords each ``AgentSpec`` was built with: Dragon turns ``{}`` into None itself,
+    so only they show what the backend sent.
+    """
+    sent = []
+
+    @functools.wraps(FakeDragonSpecWithTemplate)  # inspect.signature() sees Dragon's fields
+    def agent_spec(**kwargs):
+        sent.append(kwargs)
+        return FakeDragonSpecWithTemplate(**kwargs)
+
+    dragon_types = SimpleNamespace(AgentSpec=agent_spec, MCPServerConfig=FakeMCPServerConfig)
     monkeypatch.setattr(dragon_module, "_dragon_types", lambda: dragon_types)
+    return sent
 
 
-async def test_template_fields_unset_reach_dragon_as_its_defaults(agents, template_dragon):
+async def test_template_fields_unset_are_not_sent_to_dragon(agents, template_dragon):
     assert await agents.start_agents([AgentSpec("a0", options=DragonAgentOptions())]) == {}
 
     spec = dragon_spec_of(agents, "a0")
     assert type(spec) is FakeDragonSpecWithTemplate
     assert (spec.chat_template_kwargs, spec.reply_format_prompt) == (None, None)
+    assert not {"chat_template_kwargs", "reply_format_prompt"} & set(template_dragon[0])
 
 
 @pytest.mark.parametrize(
@@ -919,6 +931,7 @@ async def test_empty_template_kwargs_are_left_out_as_none_is(agents, template_dr
 
     assert await agents.start_agents([AgentSpec("a0", options=options)]) == {}
 
+    assert "chat_template_kwargs" not in template_dragon[0]
     assert dragon_spec_of(agents, "a0").chat_template_kwargs is None
 
 
@@ -983,7 +996,7 @@ async def test_a_dragon_without_the_template_fields_refuses_an_agent_that_sets_o
     ("options", "error", "words"),
     [
         (DragonAgentOptions(chat_template_kwargs=["enable_thinking"]), TypeError, "must be a dict"),
-        (DragonAgentOptions(chat_template_kwargs={1: True}), TypeError, "must be a dict"),
+        (DragonAgentOptions(chat_template_kwargs={1: True}), TypeError, "keys must be strings"),
         (DragonAgentOptions(chat_template_kwargs={"messages": []}), ValueError, "messages"),
         (DragonAgentOptions(reply_format_prompt=["text"]), TypeError, "must be a str"),
     ],
@@ -1015,7 +1028,7 @@ def test_options_with_template_fields_pickle():
 def test_template_fields_come_last_and_default_to_none():
     names = [f.name for f in dataclasses.fields(DragonAgentOptions)]
 
-    assert names[-2:] == ["chat_template_kwargs", "reply_format_prompt"]
+    assert names[-2:] == ["reply_format_prompt", "chat_template_kwargs"]  # Dragon's order
     assert (
         DragonAgentOptions().chat_template_kwargs,
         DragonAgentOptions().reply_format_prompt,
