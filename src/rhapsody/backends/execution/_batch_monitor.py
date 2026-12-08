@@ -41,6 +41,9 @@ class BatchMonitor:
         report_cancel_errors: False (the default) hands ``deliver_cancelled`` the uids; True
             hands it ``(uid, exception)`` pairs, the exception being the ``TaskCancelledError``
             that ``get()`` raised.
+        unregistered_level: The log level of the line for a polled tuid dropped unregistered:
+            WARNING by default; DEBUG for an owner that expects such completions, as the Dragon
+            batch agent backend does for the start tasks Dragon's ``start_agents`` never returns.
     """
 
     def __init__(

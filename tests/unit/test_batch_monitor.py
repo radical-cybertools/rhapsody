@@ -488,3 +488,22 @@ async def test_register_and_discard_of_100k_tasks_leave_no_records(monitors):
     assert elapsed < 5.0  # O(1) each: 200k operations, not 100k scans
     assert (monitor._monitored_batches, monitor._tuid_of) == ({}, {})
     await wait_until(lambda: not monitor._cancelled_tuids, timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    "level", [logging.WARNING, logging.DEBUG], ids=["default", "owner-s-level"]
+)
+async def test_a_completion_never_registered_is_logged_at_the_owner_s_level(
+    monitors, caplog, level
+):
+    batch = FakeBatch()
+    kwargs = {} if level == logging.WARNING else {"unregistered_level": level}
+    monitor = monitors(batch, pending_timeout=0.1, **kwargs)
+    caplog.set_level(logging.DEBUG, logger=logger.name)
+    Recorder().start(monitor)
+
+    batch.completed_tuids.put("tuid-stray")
+    await wait_until(lambda: "never registered" in caplog.text, timeout=3.0)
+
+    [record] = [r for r in caplog.records if "never registered" in r.getMessage()]
+    assert record.levelno == level

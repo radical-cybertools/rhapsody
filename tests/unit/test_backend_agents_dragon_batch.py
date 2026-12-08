@@ -271,6 +271,26 @@ async def test_start_refuses_one_id_twice_in_one_call(agents):
     assert agents.agents == {}
 
 
+async def test_stops_and_shutdown_go_through_dragon_s_stop_agents(agents, hooks, monkeypatch):
+    stopped = []
+    dragon = dragon_module._dragon_types()
+
+    def recording_stop_agents(sessions, timeout=None):
+        stopped.append(sorted(sessions))
+        return fake_stop_agents(sessions, timeout)
+
+    recording = SimpleNamespace(**{**vars(dragon), "stop_agents": recording_stop_agents})
+    monkeypatch.setattr(dragon_module, "_dragon_types", lambda: recording)
+    await start(agents, "a0", "a1")
+    await agents.submit_tasks([turn("t0", "a0"), turn("t1", "a1")])
+    await wait_until(lambda: agents.callbacks.terminal_count() == 2)
+
+    assert await agents.stop_agents(["a0"]) == {}
+    assert stopped == [["a0"]]
+    await agents.shutdown()
+    assert stopped == [["a0"], ["a1"]]
+
+
 async def test_restart_after_stop_same_id(agents):
     await start(agents, "a0")
     await agents.submit_tasks([turn("t0", "a0")])

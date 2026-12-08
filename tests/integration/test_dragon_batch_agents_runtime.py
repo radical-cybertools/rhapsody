@@ -64,8 +64,8 @@ from rhapsody.backends.agents.config import TurnResult  # noqa: E402
 from rhapsody.backends.agents.dragon import AgentState  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentOptions  # noqa: E402
 from rhapsody.backends.agents.dragon import RuntimeOptions  # noqa: E402
-from rhapsody.backends.agents.dragon import _dragon_types  # noqa: E402
 from rhapsody.backends.agents.dragon_batch import DragonBatchAgentBackend  # noqa: E402
+from rhapsody.backends.agents.dragon_batch import _dragon_types  # noqa: E402
 from rhapsody.backends.ai import vllm as vllm_mod  # noqa: E402
 from rhapsody.backends.ai.config import BatchingConfig  # noqa: E402
 from rhapsody.backends.ai.config import ModelConfig  # noqa: E402

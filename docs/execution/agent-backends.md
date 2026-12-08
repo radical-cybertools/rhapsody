@@ -28,6 +28,10 @@ D1–D7 are also in the docstring of `rhapsody.backends.agents.contract`.
                                     dragon.ai.agent.batch                    LoopRunner / LangGraph
 ```
 
+A second Dragon engine, `DragonBatchAgentBackend` (`dragon_batch.py`), subclasses the contract the
+same way and runs Dragon's agents through Dragon's own agent batch API, with Dragon's own model
+client: [Dragon Batch Agent Backend](dragon-batch-agents.md).
+
 ## The types
 
 ```python

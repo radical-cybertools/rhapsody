@@ -1,9 +1,10 @@
-"""In-process fake of the Dragon Batch pieces DragonAgentBackend uses; no Dragon import.
+"""In-process fake of the Dragon Batch pieces the Dragon agent backends use; no Dragon import.
 
 The agent pieces of the batch backend (``dragon.ai.agent.batch``): :func:`fake_start_agents` and
 :func:`fake_stop_agents` copy Dragon's ``start_agents`` and ``stop_agents`` (``session.py``).
 
-It copies the behaviours of ``dragon.workflows.batch`` (Dragon 0.15.0, with its agent batch package)
+It copies the behaviours of ``dragon.workflows.batch`` (a Dragon 0.15.0 build with its agent batch
+package; the line numbers below are approximate)
 that the agent backends depend on; each one names the place in ``batch.py`` it copies:
 
 - ``options(**kw).generator(target, *args)`` makes a :class:`FakeGenerator` and records ``kw``.
@@ -427,7 +428,7 @@ class FakeDragonSpecWithTemplate(FakeDragonSpec):
     """Dragon's ``AgentSpec`` in builds that take a reply-format prompt and per-agent chat
     template arguments: :class:`FakeDragonSpec` plus the two fields, last and optional, in
     Dragon's order, with Dragon's checks of them (``spec.py`` and ``check_chat_template_kwargs``)
-    as Dragon words them. Earlier builds, without them (Dragon 0.15.0 builds without them), are
+    as Dragon words them. Earlier builds, without them, are
     :class:`FakeDragonSpec`."""
 
     reply_format_prompt: str | None = None

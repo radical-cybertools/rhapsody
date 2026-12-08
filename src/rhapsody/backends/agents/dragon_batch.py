@@ -131,8 +131,9 @@ class DragonBatchAgentBackend(AgentBackend):
             cannot cancel a call.
         io_bound: Run the sessions as Batch runtime ``io_bound`` generators (a running turn holds
             an I/O slot, not a core).
-        start_timeout: Kept for callers of earlier versions, and checked; unused, since Dragon's
-            ``start_agents`` returns without waiting for the sessions to start.
+        start_timeout: Taken, and checked, so that this class takes ``DragonAgentBackend``'s
+            arguments; unused, since Dragon's ``start_agents`` returns without waiting for the
+            sessions to start.
         stop_timeout: Default seconds :meth:`stop_agents` and :meth:`shutdown` let running turns
             finish.
         join_timeout: Seconds the cloned handle's ``join()`` may take at shutdown.

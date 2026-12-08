@@ -24,7 +24,12 @@ agent starts.
 | A session that ends during a turn | the turn has a `TurnResult` with `session_ended=True` | the turn fails with no `return_value` |
 | `inference_backend` | required | optional when every agent gives its own `inference_queues` |
 
-Both take the same `DragonAgentOptions` and run on the same Batch runtime.
+Both take the same `DragonAgentOptions`. Do not run both on one Batch runtime:
+`DragonAgentBackend` installs its model client in Dragon's agent runtime for the whole process
+(`AgentRuntime.set_factories`), so a batch agent placed in a process where it ran would use that
+client and ignore its `inference_queues`, and, the other way round, `DragonAgentBackend`'s agents
+fail to start in a process where a batch agent made the runtime first. Give each its own
+`DragonExecutionBackend`.
 
 ```python
 from rhapsody.api import AITask, Session
@@ -54,7 +59,8 @@ Install it with the `dragon` extra and a Dragon that has `dragon.ai.agent.batch`
 script with the Dragon launcher: `dragon my_workflow.py`.
 `DragonBatchAgentBackend.is_available()` reports whether the agent package imports.
 A complete script, with compute tasks, agents and a plain `AITask` in one `Session`, is
-[`examples/08-workload-ai-hpc-agents.py`](https://github.com/radical-cybertools/rhapsody/blob/main/examples/08-workload-ai-hpc-agents.py).
+[`examples/08-workload-ai-hpc-agents.py`](https://github.com/radical-cybertools/rhapsody/blob/main/examples/08-workload-ai-hpc-agents.py),
+written for `DragonAgentBackend`: replace the class (its turns then report no `usage`).
 
 ## How it fits
 
@@ -164,8 +170,7 @@ options = DragonAgentOptions(
   `start_agents` reports a `NotImplementedError` naming the field (contract decision D5). The
   backend finds out by reading the keywords of Dragon's `AgentSpec` constructor, once per
   process; a constructor that takes any keyword (`**kwargs`) gets the field, and Dragon decides.
-- Both of RHAPSODY's model clients send an agent's `chat_template_kwargs` on (see
-  [Experimental model client](#experimental-model-client)).
+- Dragon's own model client sends an agent's `chat_template_kwargs` with each of its calls.
 
 ## MCP servers
 
@@ -212,8 +217,8 @@ give it another map, set `DragonAgentOptions(inference_queues=...)`.
   host by host. With one Batch runtime per node, the backend's map has that one host.
 - Dragon keeps one model client per `(pipeline, host)` in each process, made from the first agent
   that asks for it. Agents whose maps differ need different `DragonAgentOptions.pipeline` names
-  (default `"default"`), as do the agents of two backends on one Batch runtime: otherwise later
-  agents use the first agent's client, and its queue, without an error.
+  (default `"default"`): otherwise later agents use the first agent's client, and its queue,
+  without an error.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
@@ -222,6 +227,13 @@ Agents may share the Batch runtime of the backend that runs your other tasks, or
 `DragonExecutionBackend` (say, `hpc-agents`). For runs with MPI jobs, give them their own: a
 session holds its node from jobs that the scheduler places, and the two kinds of work then do not
 compete for the same pools.
+
+Dragon's `start_agents` opens the sessions with Batch's default output handling. With the
+execution backend's task logs on (`DragonExecutionBackend`'s default), Batch keeps an output and an
+error file for each call of a session, each turn included, under the run's `runinfo/`; the
+execution backend removes that directory at its shutdown. `DragonAgentBackend` sends its sessions'
+output to `/dev/null` instead. For many agents, or a run directory on a shared file system, give
+the agents' execution backend `batch_kwargs={"task_logs": False}`.
 
 ## Turns
 
