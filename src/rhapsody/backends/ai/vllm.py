@@ -62,7 +62,7 @@ _STOPPED_DURING_START = "shutdown() was called while the backend was starting"
 
 def _log_error_nobody_reads(error: BaseException) -> None:
     """Log the error of a start whose caller was cancelled: that caller raises CancelledError."""
-    logger.warning(f"The start whose caller was cancelled failed: {error!r}", exc_info=error)
+    logger.warning(f"The start whose caller was cancelled ended with {error!r}", exc_info=error)
 
 
 class _PipelineBuild:
@@ -594,6 +594,8 @@ class DragonVllmInferenceBackend(BaseBackend):
         try:
             await self._start()
         except BaseException as error:
+            if isinstance(error, GeneratorExit):
+                raise  # closed with its event loop: nothing runs here, the loading thread cleans up
             logger.warning(f"The start did not finish ({type(error).__name__}); cleaning up")
             cleanup = self._teardown_once()
             while True:
@@ -623,8 +625,9 @@ class DragonVllmInferenceBackend(BaseBackend):
                 raise RuntimeError(_STOPPED_DURING_START) from None
             raise
         finally:
-            if self._start_task is asyncio.current_task():
-                self._start_task = None
+            with contextlib.suppress(RuntimeError):  # closed with its event loop: no current task
+                if self._start_task is asyncio.current_task():
+                    self._start_task = None
 
     def _error_of(self, start: asyncio.Task) -> Optional[BaseException]:
         """The error a finished start ended with, or would have, had its caller not been cancelled;

@@ -20,10 +20,14 @@
     warning if its caller was cancelled (`initialize()` then raises `CancelledError`).
   - A pipeline still starting after those 10 minutes is cleaned up by the thread that builds it,
     when that thread ends: it destroys the pipeline (waiting at most 120 s), or closes the input
-    queue if `Inference()` or `destroy()` failed, and logs the start's error. So it does if the
-    event loop closed while the cleanup still waited. The program waits for that thread at exit.
-    A restart in the meantime builds a second pipeline beside it, which competes for the same
-    GPUs.
+    queue if `Inference()` or `destroy()` failed, and logs the start's error. It does so also if
+    the event loop closed while the cleanup still waited. At exit the program waits for that
+    thread, as it did before: as long as vLLM takes to load (for ever if `Inference.initialize()`
+    never returns), plus at most 120 s for `destroy()`. A restart in the meantime builds a second
+    pipeline beside it, which competes for the same GPUs.
+  - Not covered: a program that stops its event loop with the start still pending and closes the
+    loop only after vLLM finished loading. Nothing destroys that pipeline: no task can run on a
+    stopped loop, and the loading thread cannot tell it from a loop that will run again.
   - `shutdown()` during a start stops it and waits for its cleanup; `initialize()` then raises
     `RuntimeError`. One teardown runs at a time: two `shutdown()` calls at once destroy the
     pipeline once. If the call that began the teardown is cancelled, the others finish it and

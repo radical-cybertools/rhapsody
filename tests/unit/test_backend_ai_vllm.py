@@ -15,6 +15,7 @@ import contextlib
 import gc
 import queue as stdlib_queue
 import socket
+import sys
 import threading
 import time
 from unittest.mock import AsyncMock
@@ -2135,6 +2136,16 @@ def test_a_pipeline_up_after_the_loop_closed_during_the_wait_is_still_destroyed(
         time.sleep(0.01)
     assert pipeline.destroy_calls == 1
     assert not pipeline.destroyed_while_starting
+    # The start, still pending on the closed loop, is closed when collected: quietly.
+    unraisable = []
+    previous_hook = sys.unraisablehook
+    sys.unraisablehook = lambda report: unraisable.append(repr(report.exc_value))
+    try:
+        main = backend = None  # drop the last references to the start
+        gc.collect()
+    finally:
+        sys.unraisablehook = previous_hook
+    assert unraisable == []
 
 
 @pytest.mark.asyncio
@@ -2149,8 +2160,10 @@ async def test_a_start_that_fails_as_the_cleanup_gives_up_leaves_no_error_unread
 
     def abandon_as_the_thread_ends(build):
         release.set()
-        assert pipeline.init_ended.wait(5)
-        time.sleep(0.05)  # past Inference.initialize(), into the end of the thread
+        deadline = time.monotonic() + 5
+        while not build._ended and time.monotonic() < deadline:  # the thread is at its very end
+            time.sleep(0.001)
+        assert build._ended
         return abandon(build)
 
     monkeypatch.setattr(vllm_mod._PipelineBuild, "abandon", abandon_as_the_thread_ends)
