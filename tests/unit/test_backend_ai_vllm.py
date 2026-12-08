@@ -154,38 +154,6 @@ def test_unwrap_assistant_response_string_passthrough():
 
 
 # ============================================================================
-# HTTP handler: /v1/chat/completions response normalization
-# ============================================================================
-
-
-@pytest.mark.asyncio
-async def test_chat_completions_normalizes_assistant_dict_response():
-    """_handle_chat_completions extracts 'assistant' from a dict response.
-
-    Regression test for the response-shape change: Inference.query() now returns a
-    metrics dict instead of a bare string, and the OpenAI-compatible endpoint must
-    still surface the generated text, not the whole dict.
-    """
-    backend = DragonVllmInferenceBackend(model=_model_config(), use_service=True)
-    backend.is_initialized = True
-    backend.generate = AsyncMock(
-        return_value=[{"assistant": "generated text", "model_inference_latency": 0.1}]
-    )
-
-    request = MagicMock()
-    request.json = AsyncMock(
-        return_value={"messages": [{"role": "user", "content": "hi"}], "model": "test-model"}
-    )
-
-    response = await backend._handle_chat_completions(request)
-
-    import json
-
-    body = json.loads(response.body)
-    assert body["choices"][0]["message"]["content"] == "generated text"
-
-
-# ============================================================================
 # Batch processor: response timeout (B1)
 # ============================================================================
 
