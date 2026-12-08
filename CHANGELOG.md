@@ -86,9 +86,34 @@
   `DragonExecutionBackend` and `DragonVllmInferenceBackend` (async streaming) in one `Session`.
   Agents analyse the results of compute tasks over two turns, using their memory of the first,
   while a plain `AITask` shares the vLLM pipeline.
+- **Tool calls on `DragonVllmInferenceBackend`'s `/v1/chat/completions`.** The route answers as
+  `vllm serve` (vLLM 0.19) does, so agents written against `vllm serve` (Flowgentic's
+  `HTTPTransport`, for example) run unchanged. It renders the conversation and the tools with the
+  model's chat template and sends Dragon the prompt's token ids, with the request's sampling
+  parameters (`temperature`, `seed`, `max_tokens` and the others) and, for
+  `tool_choice: "required"` or a named tool, a JSON schema for structured output. The reply has
+  `tool_calls` with `finish_reason: "tool_calls"`, the reasoning apart from the content, and token
+  counts in `usage`. New constructor parameters `tool_call_parser` (`"hermes"` for Qwen3) and
+  `reasoning_parser` (`"qwen3"`) name vLLM's parsers. The route works in all three inference
+  modes; in pre-batch mode Dragon gets each prompt as text that vLLM tokenizes back to the same
+  token ids. Per-request sampling needs Dragon's lux-integration build: with PyPI
+  `dragonhpc==0.15.0` the route refuses a request that sets a sampling parameter. "Chat
+  Completions" in `docs/ai/index.md` lists where the route differs from `vllm serve`.
 
 ### Changed
 
+- **`/v1/chat/completions` no longer flattens the conversation into "System:/User:" text** or
+  drops tools, tool messages, `temperature` and `max_tokens`, and `usage` counts tokens, not
+  words. A request with a field the route cannot honour (streaming, `n` > 1, logprobs and others)
+  gets HTTP 400 instead of being ignored. The route needs vLLM and transformers where the backend
+  runs, and loads them with the model's tokenizer (about 0.8 GB) in the backend's process: when
+  the HTTP server starts if `tool_call_parser` or `reasoning_parser` is set, otherwise on the
+  first chat request. `ModelConfig.system_prompt` no longer applies to chat requests: their
+  messages are the whole conversation. With guardrails on, the route refuses chat requests
+  (HTTP 400) in every mode: in pre-batch mode Dragon's guardrails worker drops the JSON schema and
+  answers refused prompts before the others, so replies would reach the wrong requests.
+- **`max_batch_wait_ms` is documented as the time a pre-batch waits after its first request,** and
+  0 sends it at once. A negative or non-number value raises `ValueError`.
 - **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
   agent API is now an engine-neutral contract that Dragon implements first and other engines
   (Flowgentic, LangGraph) can implement in their own packages. See

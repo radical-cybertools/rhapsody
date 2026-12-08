@@ -162,8 +162,10 @@ inference_backend = await DragonVllmInferenceBackend(
 | `port` | int | 8000 | HTTP server port (if `use_service=True`) |
 | `use_service` | bool | True | Enable HTTP server with OpenAI-compatible API |
 | `max_batch_size` | int | 1024 | Pre-batch only: maximum requests RHAPSODY accumulates client-side per pipeline call |
-| `max_batch_wait_ms` | int | 500 | Pre-batch only: maximum time to wait for client-side batch accumulation |
+| `max_batch_wait_ms` | int | 500 | Pre-batch only: how long a batch waits for more requests after its first one; 0 sends it at once |
 | `max_inflight_requests` | int | 1024 | Dynamic batching and async streaming: prompts in flight at once; more wait |
+| `tool_call_parser` | str | None | vLLM's tool parser for `/v1/chat/completions` (`"hermes"` for Qwen3); see [Chat Completions](#chat-completions) |
+| `reasoning_parser` | str | None | vLLM's reasoning parser for `/v1/chat/completions` (`"qwen3"`) |
 
 `ModelConfig`/`HardwareConfig`/`BatchingConfig`/`GuardrailsConfig`/`DynamicWorkerConfig` are `dragon.ai.inference` dataclasses — see the [Dragon AI inference API reference](https://dragonhpc.github.io/dragon/doc/_build/html/ref/ai/inference/index.html) for the full field list on each.
 
@@ -218,7 +220,7 @@ The backend runs in one of three modes, set by `batching` and `ModelConfig(use_a
 
 RHAPSODY accumulates requests and sends them to the pipeline as one batch:
 
-1. Accumulates requests for up to `max_batch_wait_ms` milliseconds
+1. Accumulates requests for up to `max_batch_wait_ms` milliseconds after the first one (0: sends at once; requests that arrive while a batch is in flight form the next one)
 2. Processes immediately when batch reaches `max_batch_size`
 3. Submits combined batch to vLLM pipeline
 4. Distributes responses back to individual requests
@@ -264,3 +266,38 @@ llm = await DragonVllmInferenceBackend(
 )
 queue = llm.input_queue()  # for an agent backend's agents
 ```
+
+### Chat Completions
+
+With `use_service=True`, `POST /v1/chat/completions` answers the requests `vllm serve` (vLLM 0.19) answers, the way it answers them, so an agent written against `vllm serve` runs unchanged, tool calls included:
+
+```python
+llm = await DragonVllmInferenceBackend(
+    model=ModelConfig(model_name="Qwen/Qwen3-8B", hf_token="...", tp_size=1, max_model_len=8192),
+    port=8000,
+    max_batch_wait_ms=0,
+    tool_call_parser="hermes",   # vllm serve --enable-auto-tool-choice --tool-call-parser hermes
+    reasoning_parser="qwen3",    # vllm serve --reasoning-parser qwen3
+)
+```
+
+For each request the route:
+
+- **renders the conversation and the tools with the model's chat template,** as vLLM does, with the request's `chat_template_kwargs` (Qwen3's `enable_thinking`, for example), and sends Dragon the prompt's token ids;
+- **applies the request's sampling parameters** (`temperature`, `top_p`, `top_k`, `seed`, `stop`, the penalties, `max_tokens` or `max_completion_tokens`); a field the request leaves out takes the model's `generation_config.json` value, then vLLM's default, as `vllm serve` does;
+- **turns `tool_choice: "required"` or a named tool into a JSON schema** for structured output, as vLLM does, and `response_format` of type `json_schema` likewise;
+- **reads the reply:** tool calls with `finish_reason: "tool_calls"` (the JSON array of a `"required"` call, the named tool's arguments, or vLLM's tool parser for `"auto"`), reasoning with vLLM's reasoning parser, and `usage` with the prompt's and the reply's token counts.
+
+The route works in all three [inference modes](#inference-modes). In pre-batch mode a batch holds only requests with the same sampling parameters and schema (requests that leave out `max_tokens` share one, the largest: vLLM stops each reply where the context ends), and Dragon gets each prompt as the text that vLLM tokenizes back to those token ids, because a pre-batch item takes text prompts only (for a model whose template starts with the BOS its tokenizer adds again, the text leaves that BOS out; a prompt no text reproduces is sent alone, as its token ids). Set `max_batch_wait_ms=0` so that a request alone is not held back. The backend loads the model's tokenizer and vLLM's parsers once, in a thread, so vLLM and transformers must be importable where the backend runs; they take about 0.8 GB in its process. It loads them when its HTTP server starts if `tool_call_parser` or `reasoning_parser` is set, and otherwise when the first chat request comes, which waits for them.
+
+Where the route differs from `vllm serve`:
+
+- **It refuses what it cannot do (HTTP 400) instead of ignoring it:** streaming, `n` > 1, logprobs, beam search, `min_p`, `logit_bias` and vLLM's other extra sampling fields, a `response_format` other than `text` and `json_schema`, and a request's own chat template.
+- **Per-request sampling needs Dragon's lux-integration build,** as dynamic batching and async streaming do. With PyPI `dragonhpc==0.15.0` (pre-batch mode only) the route refuses a request that sets a sampling parameter, `max_tokens` included; a request that sets none gets the pipeline's `ModelConfig` values, and the route counts the reply's tokens itself and infers its finish reason.
+- **`skip_special_tokens` and the other output options are the pipeline's** (`ModelConfig`), not the request's.
+- **With a JSON schema (`tool_choice: "required"`, a named tool, `response_format` `json_schema`), the schema holds from the reply's first token.** `vllm serve --reasoning-parser` lets a thinking model reason first; Dragon's engine has no reasoning parser, so with thinking on the model answers without reasoning, and the reply has no `reasoning`. With thinking off, as agents send it, the replies are the same.
+- **The reply's `model` is the request's;** the route serves one model and does not check the name. `stop_reason` is always `null`.
+- **Messages with several content parts are joined into one text** (vLLM's "string" content format), as Qwen3's template needs.
+- **With guardrails on, the route refuses every request.** In dynamic batching and async streaming Dragon would check the token ids instead of the text. In pre-batch mode its guardrails worker drops the JSON schema and answers the prompts it refuses before the others, so replies would reach the wrong requests.
+- **`ModelConfig.system_prompt` does not apply to chat requests:** the request's messages are the whole conversation, as with `vllm serve`.
+- **Request fields are checked strictly:** a string where vLLM's request model would accept a number (`"seed": "5"`) gets 400. With `tool_call_parser` or `reasoning_parser` set, vLLM's own request model also checks each request before it is sent. Fields of `chat_template_kwargs` the template does not use reach the template, which ignores them; vLLM drops them first; the prompt is the same.

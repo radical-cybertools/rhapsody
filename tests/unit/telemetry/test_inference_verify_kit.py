@@ -268,12 +268,19 @@ async def test_string_and_list_prompts_are_both_in_the_workload(monkeypatch, tmp
 async def test_http_requests_count_as_api_requests(monkeypatch, tmp_path):
     import socket
 
+    from fake_chat import chat_support
+
     from rhapsody.api import Session
+    from rhapsody.backends.ai import vllm as vllm_mod
 
     kit = _load_kit()
-    async with running_backend(
-        monkeypatch, pipeline=FakePipeline(respond=_respond), max_batch_size=4
-    ) as (backend, _states):
+    # The chat route's model pieces (tokenizer, parsers) are fakes; Dragon answers its token ids.
+    monkeypatch.setattr(vllm_mod, "_load_chat_support", lambda *args: chat_support())
+    pipeline = FakePipeline(respond=_respond, chat_respond=lambda p, item: _respond("chat"))
+    async with running_backend(monkeypatch, pipeline=pipeline, max_batch_size=4) as (
+        backend,
+        _states,
+    ):
         with socket.socket() as sock:  # a free port
             sock.bind(("127.0.0.1", 0))
             backend.port = sock.getsockname()[1]
