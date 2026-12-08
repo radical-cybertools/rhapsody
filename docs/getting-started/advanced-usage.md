@@ -104,6 +104,83 @@ RhapsodyError
 
 ---
 
+## A uid Names One Task
+
+A uid names one task in a `Session`. Submitting a task with the uid of a task the
+Session already has doesn't run it again: the new task is a repeat, and it attaches
+to that task. A repeat never reaches a backend.
+
+- **While the task runs**, the repeat shares its future. When the task ends, the
+  repeat gets its results.
+- **After the task has ended**, the repeat gets its results at once, with a future
+  that is already done. This holds for FAILED and CANCELED tasks too.
+- **Two tasks with one uid in one call:** the second is a repeat of the first.
+- **The uid decides, not the description.** A repeat with another function or
+  executable still attaches, and the Session logs a warning. Functions are compared
+  by module and qualified name, so a repeat that rebuilds the same function (a
+  closure, a lambda, a `functools.partial`) doesn't warn.
+- **A task its backend rejects is not kept.** If the backend's `submit_tasks()`
+  raises, or the caller is cancelled before the backend has the task, the uid is
+  free again: the next task with that uid runs, and its outcome also settles the
+  rejected task's future. Two exceptions:
+  - A backend that raises after taking some of a call's tasks may still run
+    those. They are released too, so submitting them again may run them twice.
+  - A task the backend reports as ended keeps that outcome, even if the backend
+    then raises. Some backends report the tasks a cancelled call didn't reach as
+    CANCELED.
+- **Two calls at once:** a call that repeats a uid another call is still handing
+  to its backend waits for the backend's answer. It then attaches if the backend
+  took the task, and runs its own task if the backend rejected it. The whole call
+  waits, its other tasks too. Calls that repeat a uid that its backend keeps
+  rejecting get their answers one after another. So a backend must not hand the
+  tasks it is given back to the same Session: that call would wait for itself.
+
+So a call that may be sent twice, such as an agent's tool call after the agent
+resumes, can reuse its uid safely:
+
+```python
+async with Session(backends=[backend]) as session:
+    sim = ComputeTask(uid=f"sim-{thread_id}-{call_id}", function=simulate, args=(params,))
+    await session.submit_tasks([sim])
+
+    # Later, the same call again: nothing runs a second time.
+    again = ComputeTask(uid=f"sim-{thread_id}-{call_id}", function=simulate, args=(params,))
+    await session.submit_tasks([again])
+    await again
+    assert again.return_value == sim.return_value
+```
+
+The results a repeat gets are `state`, `return_value`, `response`, `exception`,
+`stdout`, `stderr` and `exit_code`. Awaiting a repeat of a running task returns
+the first task object; awaiting a repeat of an ended task returns the repeat.
+For a failed task, each repeat that comes after the end gets its own copy of the
+exception, without the traceback. The first task keeps the original. A task that already has
+a final state keeps its own fields. Telemetry records the first task only.
+
+To run the same work again, give it a new uid.
+
+### How long the Session keeps ended tasks
+
+The Session keeps the outcomes of the last 100,000 ended tasks, oldest dropped
+first. A task submitted with a uid the Session has dropped runs again.
+`retained_tasks` changes the bound:
+
+```python
+Session(backends=[backend], retained_tasks=1_000_000)  # more
+Session(backends=[backend], retained_tasks=None)       # all, for the Session's life
+Session(backends=[backend], retained_tasks=0)          # none: only running tasks attach
+```
+
+An ended task costs a few hundred bytes plus its return value and output: 100,000
+no-op tasks take about 21 MB. A long-lived Session that runs millions of tasks
+should keep the default or set a lower bound. The Session keeps each running task
+until it ends, whatever the bound.
+
+A uid is per Session, in one process. A repeat submitted to another Session runs
+again.
+
+---
+
 ## Sync and Async Callable Tasks
 
 `ComputeTask` accepts **any Python callable** — both regular (synchronous) and
@@ -760,6 +837,7 @@ session = Session(
     backends=[backend],   # list of execution / inference backends
     uid="my-session",     # optional identifier (default: "rhapsody.session.<8 hex chars>")
     work_dir="/path",     # optional working directory (default: cwd)
+    retained_tasks=100_000,  # ended tasks kept for repeats of their uid (None: all)
 )
 
 # Add a backend after construction
