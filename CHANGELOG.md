@@ -12,6 +12,13 @@
   key. So the task metrics now have one series per function name instead of a single
   `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
   filters on `executable="None"` stops matching.
+- **`Session(backends=[backend])` before `await backend` raised `ValueError: Backend '…' not
+  registered`** — the Dask, Concurrent, Noop and ORBIT backends registered their task states only
+  when awaited, and `get_task_states_map()`, which `Session` calls when it adds a backend, needs
+  them. It worked only if a backend of the same class had already been awaited in the process, so
+  the tutorial's first example failed in a fresh kernel and a Dask unit test failed when run alone
+  or under `pytest -n`. `get_task_states_map()` now registers the default task states when they are
+  missing, and keeps states already registered.
 
 ## [0.8.0] 2026-11-29
 

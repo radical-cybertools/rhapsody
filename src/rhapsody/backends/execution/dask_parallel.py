@@ -271,12 +271,19 @@ class DaskExecutionBackend(BaseBackend):
         return list(hosts.values())
 
     def get_task_states_map(self) -> StateMapper:
-        """Retrieve a mapping of task IDs to their current states.
+        """Retrieve the mapping of this backend's task states.
+
+        Works before the backend is awaited: the default task states are registered here when
+        they are not registered yet. States already registered are kept.
 
         Returns:
             StateMapper: Object containing the mapping of task states for this backend.
         """
-        return StateMapper(backend=self)
+        try:
+            return StateMapper(backend=self)
+        except ValueError:
+            StateMapper.register_backend_tasks_states_with_defaults(backend=self)
+            return StateMapper(backend=self)
 
     async def cancel_task(self, uid: str) -> bool:
         """Cancel a task by its UID.

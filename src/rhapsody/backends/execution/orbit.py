@@ -907,7 +907,12 @@ class OrbitExecutionBackend(BaseBackend):
         pass
 
     def get_task_states_map(self):
-        return StateMapper(backend=self)
+        # Works before the backend is awaited: register the default task states if needed.
+        try:
+            return StateMapper(backend=self)
+        except ValueError:
+            StateMapper.register_backend_tasks_states_with_defaults(backend=self)
+            return StateMapper(backend=self)
 
     def build_task(self, uid, task_desc, task_specific_kwargs):
         pass
