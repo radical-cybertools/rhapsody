@@ -12,8 +12,19 @@
   traceback already ends with it. Each is set only when known. The texts are capped at 2048
   characters each and keep their tail. The details reach the JSONL checkpoint (event and span
   records), the task span and `export_as_otlp()`; the span's status description stays the short
-  `error_type`. Metric attributes are unchanged. A failed task can take up to about 6 KB more in
-  memory and in each record; see "TaskFailed" in the telemetry reference.
+  `error_type`. Metric attributes are unchanged. A failed task can take up to 6,144 more
+  characters in memory and in each record; see "TaskFailed" in the telemetry reference.
+
+### Fixed
+
+- **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
+  `function=` also stores `executable=None`, and the telemetry label took the executable whenever
+  the key was present. Every function task's events, task spans and task metrics carried
+  `executable="None"`. The label now skips a `None` executable and uses the function's name (the
+  class name for a callable instance), as it already did for task dicts without an `executable`
+  key. So the task metrics now have one series per function name instead of a single
+  `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
+  filters on `executable="None"` stops matching.
 
 ## [0.8.0] 2026-11-29
 
