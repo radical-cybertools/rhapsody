@@ -17,6 +17,7 @@ import functools
 import json
 import logging
 import time
+import traceback
 import weakref
 from contextlib import contextmanager
 from pathlib import Path
@@ -1143,6 +1144,15 @@ class TelemetryManager:
                     "incomplete_lifecycle": True,
                 }
             attrs.update(_observed_attributes(task))
+            # The message, exit code and traceback or stderr, so a failure can be debugged
+            # from the telemetry record after the run (the task object may be gone by then).
+            # Guarded: this runs before the session resolves the task's future.
+            try:
+                attrs.update(_failure_details(task, exc))
+            except Exception:
+                logger.debug(
+                    "Could not read the failure details of task %s", task_id, exc_info=True
+                )
             self.emit(
                 make_event(
                     TaskFailed,
@@ -1479,7 +1489,11 @@ class TelemetryManager:
             if event.attributes.get("incomplete_lifecycle"):
                 attrs["incomplete_lifecycle"] = True
             _add_observed(attrs, event.attributes)
+            for key in _FAILURE_DETAIL_KEYS:
+                if key in event.attributes:
+                    attrs[key] = event.attributes[key]
             span.set_attributes(attrs)
+            # The description stays the short type name; the details are attributes.
             span.set_status(trace_mod.StatusCode.ERROR, error_type)
             span.end()
             self._completed_span_ctx[event.task_id] = span.get_span_context()
@@ -1689,9 +1703,10 @@ def _add_observed(attrs: dict, attributes: dict) -> None:
 
 def _task_executable(task: dict) -> str:
     """Extract the executable/function identifier from a task dict."""
-    # ComputeTask stores executable directly
-    if "executable" in task:
-        return str(task["executable"])
+    # ComputeTask stores both executable and function, one of them None: skip a None executable.
+    executable = task.get("executable")
+    if executable is not None:
+        return str(executable)
     # FunctionTask stores func reference. The label must not vary per task (it is a
     # metric attribute): unwrap partials, and never use str(func), which embeds an address.
     func = task.get("func") or task.get("function")
@@ -1704,3 +1719,99 @@ def _task_executable(task: dict) -> str:
     if model:
         return str(model)
     return ""
+
+
+# Failure details on a TaskFailed event. Each text is capped at this many characters and keeps
+# its tail, where a traceback or stderr ends with the error.
+_ERROR_MESSAGE_MAX_CHARS = 2048
+_ERROR_OUTPUT_MAX_CHARS = 2048  # traceback and stderr, each
+_TRUNCATION_MARKER = "[truncated] ..."
+_FAILURE_DETAIL_KEYS = ("error_message", "exit_code", "traceback", "stderr")
+# stderr is left out when the stored message or traceback already ends with it, or, for a longer
+# stderr, with its last this-many characters: stored, it would then add at most 113 characters the
+# record lacks (its stored tail is 2048 less the marker: 2033). dragon_native's exit error, for
+# one, ends with the last 2000 characters of stderr.
+_STDERR_REPEAT_CHARS = _ERROR_OUTPUT_MAX_CHARS - 128
+
+
+def _tail(text: str, limit: int) -> str:
+    """Return ``text``, or the marker and its last characters, in at most ``limit`` characters."""
+    if len(text) <= limit:
+        return text
+    keep = limit - len(_TRUNCATION_MARKER)
+    return _TRUNCATION_MARKER + text[len(text) - keep :]
+
+
+def _failure_details(task: dict, exc: Any) -> dict:
+    """Return the attributes that describe why a task failed, for its TaskFailed event.
+
+    - ``error_message``: ``str(exception)``, whenever the task has an exception (a backend may
+      set a plain string).
+    - ``exit_code``: the task's exit code, when the backend set one.
+    - ``traceback``: the traceback text a backend stored on the task, else the formatted
+      traceback of the exception. A backend stores the text when the exception crossed a
+      process boundary; the exception's own traceback then shows only where it was re-raised.
+    - ``stderr``: the task's stderr, unless the message or the traceback already ends with it
+      (see ``_STDERR_REPEAT_CHARS``). A backend that redirects stderr to a file stores the
+      file's path here.
+
+    Texts keep their tail within the caps above. Never raises: this runs in the task state
+    callback.
+    """
+    details: dict = {}
+    if exc is not None:
+        message = _safe_str(exc)
+        if message is None:
+            message = f"<unprintable {type(exc).__name__}>"
+        details["error_message"] = _tail(message, _ERROR_MESSAGE_MAX_CHARS)
+
+    exit_code = task.get("exit_code")
+    if exit_code is not None:
+        try:
+            details["exit_code"] = int(exit_code)
+        except Exception:
+            logger.debug("Task %s exit code %r is not a number", task.get("uid"), exit_code)
+
+    tb_text = task.get("traceback")
+    if not (isinstance(tb_text, str) and tb_text.strip()):
+        tb_text = None
+        if isinstance(exc, BaseException) and exc.__traceback__ is not None:
+            try:
+                tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            except Exception:
+                logger.debug(
+                    "Could not format the traceback of task %s", task.get("uid"), exc_info=True
+                )
+    if tb_text:
+        details["traceback"] = _tail(tb_text, _ERROR_OUTPUT_MAX_CHARS)
+
+    stderr = task.get("stderr")
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    if isinstance(stderr, str) and stderr.strip() and not _repeats(stderr, details):
+        details["stderr"] = _tail(stderr, _ERROR_OUTPUT_MAX_CHARS)
+
+    return details
+
+
+def _repeats(stderr: str, details: dict) -> bool:
+    """Whether the stored message or traceback already ends with ``stderr``.
+
+    A stderr longer than ``_STDERR_REPEAT_CHARS`` counts as repeated when they end with its last
+    ``_STDERR_REPEAT_CHARS`` characters. Only the end is matched: where a backend copies one text
+    into another (the message or a traceback into stderr, stderr into the message), the copy is
+    the whole field or its end, and a short stderr found elsewhere in the message may be output
+    of its own.
+    """
+    tail = stderr.strip()[-_STDERR_REPEAT_CHARS:]
+    return any(
+        details.get(key, "").rstrip().endswith(tail) for key in ("error_message", "traceback")
+    )
+
+
+def _safe_str(value: Any) -> str | None:
+    """``str(value)``, or None if its ``__str__`` raises."""
+    try:
+        return str(value)
+    except Exception:
+        return None
