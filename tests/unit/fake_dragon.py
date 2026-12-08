@@ -141,6 +141,51 @@ class FakePipeline:
             raise RuntimeError("destroy() hung: a worker is blocked on a response queue")
 
 
+class FakeInference:
+    """Stand-in for Dragon's ``Inference`` class, for tests of the backend's start and shutdown.
+
+    Call it like the class (``Inference(config, input_queue)``); it counts the calls and returns
+    itself. ``initialize()`` waits for ``release`` (a ``threading.Event``), as the real one waits for
+    vLLM to load, then raises ``init_error`` if there is one. ``destroy()`` records whether
+    ``initialize()`` was still running, which must never happen. ``query()`` answers every prompt.
+    """
+
+    def __init__(self, release=None, init_error=None):
+        self.release = release
+        self.init_error = init_error
+        self.made = 0  # constructor calls
+        self.entered = threading.Event()  # initialize() is running
+        self.init_ended = threading.Event()
+        self.destroy_calls = 0
+        self.destroyed_while_starting = False
+
+    def __call__(self, config, input_queue):
+        self.made += 1
+        self.input_queue = input_queue
+        return self
+
+    def initialize(self):
+        self.entered.set()
+        try:
+            if self.release is not None:
+                self.release.wait(timeout=10)
+            if self.init_error is not None:
+                raise self.init_error
+        finally:
+            self.init_ended.set()
+
+    def query(self, args):
+        prompts, response_queue = args
+        for prompt in prompts:
+            response_queue.put({"assistant": f"re: {prompt}"})
+
+    def destroy(self):
+        self.destroy_calls += 1
+        self.destroyed_while_starting = (
+            self.destroyed_while_starting or not self.init_ended.is_set()
+        )
+
+
 @contextlib.asynccontextmanager
 async def running_backend(
     monkeypatch,
