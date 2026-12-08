@@ -401,6 +401,18 @@ def test_fleet_client_without_tools_sends_no_tool_choice():
     assert "response_format" not in fleet.calls[0].kwargs
 
 
+@pytest.mark.parametrize("request_kwargs", [None, {"temperature": 0}], ids=["none", "temperature"])
+def test_fleet_client_sends_no_extra_body_when_no_field_needs_one(request_kwargs):
+    """A call's ``extra_body`` replaces the one a fleet transport holds itself (Flowgentic's do), so
+    a call that needs none must not send even an empty one."""
+    fleet = FakeFleet()
+    client = FleetChatClient(fleet, UsageRecorder(), request_kwargs=request_kwargs)
+
+    in_turn("a-1")(client.chat([{"role": "user", "content": "x"}], tools=TOOLS, json_schema=SCHEMA))
+
+    assert "extra_body" not in fleet.calls[0].kwargs
+
+
 def test_fleet_client_puts_continue_final_message_in_vllms_extra_body():
     fleet = FakeFleet()
     client = FleetChatClient(fleet, UsageRecorder(), request_kwargs={"extra_body": {"top_k": 50}})

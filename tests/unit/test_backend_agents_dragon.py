@@ -855,9 +855,9 @@ async def test_dragons_own_spec_check_is_reported_for_that_agent(agents):
     assert agents.agent_state("a1") is AgentState.ALIVE
 
 
-# chat_template_kwargs and reply_format_prompt exist only in Dragon builds whose AgentSpec has
-# them (FakeDragonSpecWithTemplate); the hooks fixture gives a build without them (FakeDragonSpec,
-# as PyPI dragonhpc 0.15.0).
+# reply_format_prompt and chat_template_kwargs exist only in Dragon builds whose AgentSpec has
+# them (FakeDragonSpecWithTemplate); the hooks fixture gives an earlier build without them
+# (FakeDragonSpec, as lux-integration @ 7c1f1abc7).
 
 
 @pytest.fixture
@@ -920,9 +920,10 @@ async def test_template_kwargs_are_copied_for_each_agent(agents, template_dragon
     await agents.start_agents([AgentSpec("a0", options=options), AgentSpec("a1", options=options)])
     shared["enable_thinking"] = True
 
-    sent = [dragon_spec_of(agents, i).chat_template_kwargs for i in ("a0", "a1")]
+    sent = [kwargs["chat_template_kwargs"] for kwargs in template_dragon]
     assert sent == [{"enable_thinking": False}] * 2
-    assert sent[0] is not sent[1]
+    assert sent[0] is not sent[1]  # what RHAPSODY passed, before Dragon's own copy
+    assert all(kwargs is not shared for kwargs in sent)
 
 
 async def test_empty_template_kwargs_are_left_out_as_none_is(agents, template_dragon):
@@ -996,11 +997,18 @@ async def test_a_dragon_without_the_template_fields_refuses_an_agent_that_sets_o
     ("options", "error", "words"),
     [
         (DragonAgentOptions(chat_template_kwargs=["enable_thinking"]), TypeError, "must be a dict"),
+        (DragonAgentOptions(chat_template_kwargs=[]), TypeError, "must be a dict"),  # falsy, not {}
         (DragonAgentOptions(chat_template_kwargs={1: True}), TypeError, "keys must be strings"),
         (DragonAgentOptions(chat_template_kwargs={"messages": []}), ValueError, "messages"),
         (DragonAgentOptions(reply_format_prompt=["text"]), TypeError, "must be a str"),
     ],
-    ids=["kwargs-list", "kwargs-int-key", "kwargs-reserved-key", "prompt-list"],
+    ids=[
+        "kwargs-list",
+        "kwargs-empty-list",
+        "kwargs-int-key",
+        "kwargs-reserved-key",
+        "prompt-list",
+    ],
 )
 async def test_dragons_own_template_checks_are_reported_for_that_agent(
     agents, template_dragon, options, error, words
@@ -1012,6 +1020,23 @@ async def test_dragons_own_template_checks_are_reported_for_that_agent(
     assert type(failures["a0"]) is error
     assert words in str(failures["a0"]) and "'a0'" in str(failures["a0"])
     assert agents.agent_state("a1") is AgentState.ALIVE
+
+
+async def test_a_dragon_spec_taking_any_keyword_gets_the_fields(agents, monkeypatch):
+    """A constructor with ``**kwargs`` may take the fields: they go to Dragon, which decides."""
+    built = []
+
+    def agent_spec(agent_id, inference_queues, **kwargs):
+        built.append(kwargs)
+        return FakeDragonSpec(agent_id=agent_id, inference_queues=inference_queues)
+
+    dragon_types = SimpleNamespace(AgentSpec=agent_spec, MCPServerConfig=FakeMCPServerConfig)
+    monkeypatch.setattr(dragon_module, "_dragon_types", lambda: dragon_types)
+    options = DragonAgentOptions(reply_format_prompt="", chat_template_kwargs={"x": 1})
+
+    assert await agents.start_agents([AgentSpec("a0", options=options)]) == {}
+
+    assert (built[0]["reply_format_prompt"], built[0]["chat_template_kwargs"]) == ("", {"x": 1})
 
 
 def test_options_with_template_fields_pickle():

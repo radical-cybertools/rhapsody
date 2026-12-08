@@ -422,7 +422,7 @@ class FakeDragonSpecWithTemplate(FakeDragonSpec):
     """Dragon's ``AgentSpec`` in builds that take a reply-format prompt and per-agent chat
     template arguments: :class:`FakeDragonSpec` plus the two fields, last and optional, in
     Dragon's order, with Dragon's checks of them (``spec.py`` and ``check_chat_template_kwargs``)
-    as Dragon words them. Builds without them (PyPI ``dragonhpc`` 0.15.0) are
+    as Dragon words them. Earlier builds, without them (lux-integration @ 7c1f1abc7), are
     :class:`FakeDragonSpec`."""
 
     reply_format_prompt: str | None = None

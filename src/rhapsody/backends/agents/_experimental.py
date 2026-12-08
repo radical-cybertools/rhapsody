@@ -383,7 +383,9 @@ class FleetChatClient:
     ``response_format``, and the tools with ``tool_choice="none"``. An agent's
     ``chat_template_kwargs`` (``DragonAgentOptions``), which an OpenAI client takes no keyword
     for, go in ``extra_body["chat_template_kwargs"]``, where vLLM reads them, merged over the
-    configuration's, the agent's keys winning.
+    configuration's, the agent's keys winning. A call's ``extra_body`` replaces the one a
+    Flowgentic transport holds itself, so vLLM fields every call needs go in
+    ``request_kwargs["extra_body"]``; a call that needs none sends none.
     """
 
     def __init__(

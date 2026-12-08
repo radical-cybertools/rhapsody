@@ -95,8 +95,8 @@ spec = AgentSpec(
 | `runtime` | `None`: Dragon's default `RuntimeOptions()` | `runtime` |
 | `max_history_messages` | `None`: keep all | `max_history_messages` |
 | `tool_context` | `None` | `tool_context` |
-| `chat_template_kwargs` | `None`: none sent | `chat_template_kwargs`, in some Dragon builds |
 | `reply_format_prompt` | `None`: Dragon's default | `reply_format_prompt`, in some Dragon builds |
+| `chat_template_kwargs` | `None`: none sent | `chat_template_kwargs`, in some Dragon builds |
 
 The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
 Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
@@ -109,38 +109,42 @@ in the client, goes to the Dragon Batch runtime's workers.
 - it has `initial_messages` (`NotImplementedError`): Dragon's `AgentSpec` takes no starting
   history yet (upstream request U11), and the contract's D5 says a backend refuses what it cannot
   honour;
-- it sets `chat_template_kwargs` or `reply_format_prompt` and the installed Dragon's `AgentSpec`
+- it sets `reply_format_prompt` or `chat_template_kwargs` and the installed Dragon's `AgentSpec`
   has no such field (`NotImplementedError`, D5; see below);
-- Dragon's `AgentSpec` refuses a value (`ValueError`), for example `max_history_messages=0`.
+- Dragon's `AgentSpec` refuses a value (`ValueError` or `TypeError`), for example
+  `max_history_messages=0`.
 
 ### Chat template arguments and the reply-format prompt
 
 Two fields exist only in Dragon builds whose `AgentSpec` has them. RHAPSODY passes each to Dragon
-only when it is set, so Dragon builds without them, such as PyPI `dragonhpc` 0.15.0, keep running
+only when it is set, so earlier lux-integration builds, whose `AgentSpec` lacks them, keep running
 agents that leave them unset.
 
 ```python
 options = DragonAgentOptions(
-    chat_template_kwargs={"enable_thinking": False},  # with every model call of this agent
     reply_format_prompt=None,  # Dragon's default reply-format prompt
+    chat_template_kwargs={"enable_thinking": False},  # with every model call of this agent
 )
 ```
 
+- `reply_format_prompt`: the text that tells the model Dragon's JSON reply format, added after the
+  agent's role in its tool loop. `None` means Dragon's default. `""` is a value, not unset: Dragon
+  then adds no reply-format prompt, so the role must describe the format itself. An agent without
+  tools makes plain model calls, which carry no reply-format prompt. In builds with this field,
+  Dragon's default for batch agents is a prompt on the reply format only, after the role; Dragon's
+  `DEFAULT_REASONING_PROMPT` (`dragon.ai.agent.reasoning`) is the earlier prompt, if a role relies
+  on its wording.
 - `chat_template_kwargs`: arguments for the model's chat template, such as
   `{"enable_thinking": False}`. Dragon sends them with every model call the agent makes, and the
   inference pipeline passes them to the chat template. `None` and `{}` send none, and RHAPSODY
   leaves both out of Dragon's spec. A mapping is passed as a plain `dict` of the agent's own.
-- `reply_format_prompt`: the text that tells the model Dragon's JSON reply format, added after the
-  agent's role in its tool loop. `None` means Dragon's default. `""` is a value, not unset: Dragon
-  then adds no reply-format prompt, so the role must describe the format itself. An agent without
-  tools makes plain model calls, which carry no reply-format prompt.
 - Dragon checks the values when the agent starts, and `start_agents` reports what it refuses for
   that agent, for example a `chat_template_kwargs` that is not a dict (`TypeError`) or that sets a
   key Dragon fills itself, such as `messages` (`ValueError`).
 - On a Dragon whose `AgentSpec` lacks a field that an agent sets, the agent does not start:
   `start_agents` reports a `NotImplementedError` naming the field (contract decision D5). The
   backend finds out by reading the keywords of Dragon's `AgentSpec` constructor, once per
-  process.
+  process; a constructor that takes any keyword (`**kwargs`) gets the field, and Dragon decides.
 - Both of RHAPSODY's model clients send an agent's `chat_template_kwargs` on (see
   [Experimental model client](#experimental-model-client)).
 
@@ -255,8 +259,10 @@ until Dragon lets each agent choose its client and returns token usage. While it
   agent sets them on a Dragon that has the field. The default client merges them into
   `ModelClientConfig.options["chat_kwargs"]["chat_template_kwargs"]`, and the fleet client into
   `extra_body["chat_template_kwargs"]` of its `options["request_kwargs"]`, the field vLLM reads;
-  the agent's keys win. A client of your own (`ModelClientConfig.factory`) must accept the
-  keyword and send it on;
+  the agent's keys win. A call's `extra_body` replaces the one a Flowgentic transport holds
+  itself, so give the fleet client vLLM fields every call needs in
+  `options["request_kwargs"]["extra_body"]`, not on the transports. A client of your own
+  (`ModelClientConfig.factory`) must accept the keyword and send it on;
 - the starts of the agents placed in one process are serialised by the module's install lock
   (and by the GIL). Each start holds the lock for microseconds: it installs the client and takes
   a reference to the process's agent runtime. The first agent's start also creates that runtime,

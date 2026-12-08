@@ -128,9 +128,19 @@ _OPTIONAL_DRAGON_FIELDS = ("chat_template_kwargs", "reply_format_prompt")
 
 
 @functools.cache
-def _keywords_of(spec_type: type) -> frozenset[str]:
-    """The keywords Dragon's ``AgentSpec`` constructor takes, read once per type."""
-    return frozenset(inspect.signature(spec_type).parameters)
+def _keywords_of(spec_type: type) -> frozenset[str] | None:
+    """The keywords Dragon's ``AgentSpec`` constructor takes, read once per type.
+
+    None when it takes any keyword (``**kwargs``) or its signature cannot be read: then a field goes
+    to Dragon, which decides.
+    """
+    try:
+        parameters = inspect.signature(spec_type).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return None
+    return frozenset(p.name for p in parameters)
 
 
 class _Agent:
@@ -424,7 +434,7 @@ class DragonAgentBackend(AgentBackend):
         - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
         - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
         - it has ``initial_messages``, which Dragon cannot take yet (``NotImplementedError``, D5);
-        - it sets ``chat_template_kwargs`` or ``reply_format_prompt`` and the installed Dragon's
+        - it sets ``reply_format_prompt`` or ``chat_template_kwargs`` and the installed Dragon's
           ``AgentSpec`` has no such field (``NotImplementedError``, D5);
         - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
         - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), Dragon
@@ -644,18 +654,16 @@ class DragonAgentBackend(AgentBackend):
             kwargs["chat_template_kwargs"] = template_kwargs
         if options.reply_format_prompt is not None:  # "" too: no reply-format prompt at all
             kwargs["reply_format_prompt"] = options.reply_format_prompt
-        unknown = [
-            name
-            for name in _OPTIONAL_DRAGON_FIELDS
-            if name in kwargs and name not in _keywords_of(dragon.AgentSpec)
-        ]
+        optional = [name for name in _OPTIONAL_DRAGON_FIELDS if name in kwargs]
+        takes = _keywords_of(dragon.AgentSpec) if optional else None  # None: takes any
+        unknown = [name for name in optional if takes is not None and name not in takes]
         if unknown:
-            names = " and ".join(unknown)
+            one = len(unknown) == 1
             raise NotImplementedError(
-                f"agent {agent_id!r}: DragonAgentOptions sets {names}, which the installed "
-                f"Dragon's AgentSpec does not take: leave {'it' if len(unknown) == 1 else 'them'} "
-                "None, or install a Dragon whose AgentSpec has the field. A backend refuses what "
-                "it cannot honour (contract decision D5)."
+                f"agent {agent_id!r}: DragonAgentOptions sets {' and '.join(unknown)}, which the "
+                f"installed Dragon's AgentSpec does not take: leave {'it' if one else 'them'} "
+                f"None, or install a Dragon whose AgentSpec has {'that field' if one else 'them'}. "
+                "A backend refuses what it cannot honour (contract decision D5)."
             )
         return dragon.AgentSpec(
             agent_id=agent_id,

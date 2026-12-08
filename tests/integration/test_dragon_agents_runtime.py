@@ -27,9 +27,9 @@ launcher, so CI (PyPI Dragon, plain pytest) skips it. Each test bounds its own t
 
 import asyncio
 import contextlib
+import dataclasses
 import faulthandler
 import importlib.util
-import inspect
 import os
 import queue
 import sys
@@ -79,11 +79,14 @@ LEFTOVER_TIMEOUT = 30.0  # seconds processes and /dev/shm entries may take to go
 PIPELINE_STOP_TIMEOUT = 30.0
 WORKERS_PER_NODE = 4
 FAKES_DIR = os.path.dirname(os.path.abspath(__file__))
-# DragonAgentOptions fields only some Dragon builds' AgentSpec has (I10).
-TEMPLATE_FIELDS = frozenset({"chat_template_kwargs", "reply_format_prompt"})
-HAS_TEMPLATE_FIELDS = TEMPLATE_FIELDS <= set(
-    inspect.signature(importlib.import_module("dragon.ai.agent.batch").AgentSpec).parameters
+# DragonAgentOptions fields only some Dragon builds' AgentSpec has (I10). Read from Dragon's
+# dataclass fields, not as the backend reads them, so a mistake there shows in I10.
+TEMPLATE_FIELDS = frozenset({"reply_format_prompt", "chat_template_kwargs"})
+DRAGON_SPEC_FIELDS = frozenset(
+    f.name for f in dataclasses.fields(importlib.import_module("dragon.ai.agent.batch").AgentSpec)
 )
+HAS_TEMPLATE_FIELDS = TEMPLATE_FIELDS <= DRAGON_SPEC_FIELDS
+LACKS_TEMPLATE_FIELDS = not TEMPLATE_FIELDS & DRAGON_SPEC_FIELDS
 
 
 # ============================================================================
@@ -807,7 +810,7 @@ async def test_template_fields_reach_dragon_and_each_agents_model_calls(pipeline
 
 
 @pytest.mark.skipif(
-    HAS_TEMPLATE_FIELDS,
+    not LACKS_TEMPLATE_FIELDS,
     reason="for a Dragon whose AgentSpec has no chat_template_kwargs or reply_format_prompt",
 )
 async def test_a_dragon_without_template_fields_refuses_only_agents_that_set_one(pipeline):
