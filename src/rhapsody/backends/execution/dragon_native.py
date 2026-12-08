@@ -884,8 +884,14 @@ class DragonNativeExecutionBackend(BaseBackend):
             if rec is not None:
                 rec.result = (ok, value, tb)
                 rec.result_event.set()
-                if rec.exited_at is None and not (rec.timed_out or rec.cancelled or rec.reported):
-                    rec.reported = "result"  # one that exited first is reported by the watcher
+                # One that exited first is reported by the watcher; one whose start has not
+                # returned yet, by _launch_process once its process is watched.
+                if (
+                    rec.puids
+                    and rec.exited_at is None
+                    and not (rec.timed_out or rec.cancelled or rec.reported)
+                ):
+                    rec.reported = "result"
                     self._submit_proc(self._report_on_result, rec)
 
     def _on_ready(self, msg) -> None:
@@ -1513,7 +1519,9 @@ class DragonNativeExecutionBackend(BaseBackend):
         """Start a process task's process and give it to the process watcher.
 
         Runs on a process thread. A task cancelled before its process started ends here; one
-        cancelled while it started is killed, and ends when its process exits.
+        cancelled while it started is killed, and ends when its process exits. A function process
+        can send its result before its start returns: its task is reported here, once its process
+        is watched, so that shutdown finds the process (``_let_exit``).
         """
         with self._lock:
             cancelled = rec.cancelled
@@ -1535,10 +1543,15 @@ class DragonNativeExecutionBackend(BaseBackend):
             if rec.timeout is not None and not cancelled:
                 rec.timer = next(self._timer_seq)
                 self._push_timer(rec.timeout, rec.timer, self._timeout_process, rec.uid)
+            report = rec.result_event.is_set() and not (cancelled or rec.reported)
+            if report:
+                rec.reported = "result"
         if wake:
             self._watch_wake.set()
         if cancelled:
             self._kill_process_task(rec)
+        elif report:
+            self._report_on_result(rec)
 
     def _watch_processes(self) -> None:
         """Find the process tasks whose process exited, all of them with one ``multi_join``.
@@ -1679,9 +1692,6 @@ class DragonNativeExecutionBackend(BaseBackend):
         """Kill the process of a task reported on its result, if it has not exited by now."""
         with self._lock:
             if self._stopping:
-                return
-            if not rec.puids:  # its result came before its start was recorded: wait again
-                self._push_timer(self._kill_grace, timer, self._after_result, rec)
                 return
             if not any(puid in self._watched for puid in rec.puids):
                 return  # it exited
