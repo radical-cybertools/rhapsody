@@ -69,7 +69,8 @@ except ImportError:
 # Try to import optional agent backends
 try:
     from .agents import DragonAgentBackend  # noqa: F401
+    from .agents import DragonBatchAgentBackend  # noqa: F401
 
-    __all__.append("DragonAgentBackend")
+    __all__ += ["DragonAgentBackend", "DragonBatchAgentBackend"]
 except ImportError:
     pass

@@ -30,7 +30,8 @@ __all__: list[str] = [
 try:
     from .dragon import DragonAgentBackend  # noqa: F401
     from .dragon import DragonAgentOptions  # noqa: F401
+    from .dragon_batch import DragonBatchAgentBackend  # noqa: F401
 
-    __all__ += ["DragonAgentBackend", "DragonAgentOptions"]
+    __all__ += ["DragonAgentBackend", "DragonAgentOptions", "DragonBatchAgentBackend"]
 except ImportError:  # pragma: no cover - an optional dependency of the backend is missing
     pass

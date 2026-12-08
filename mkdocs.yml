@@ -121,6 +121,7 @@ nav:
       - Dragon Native Backend: execution/dragon-native.md
       - Agent Backends (contract): execution/agent-backends.md
       - Dragon Agent Backend: execution/dragon-agents.md
+      - Dragon Batch Agent Backend: execution/dragon-batch-agents.md
   - Data:
       - Overview: data-backends/index.md
       - Redis Data Backend: data-backends/redis.md

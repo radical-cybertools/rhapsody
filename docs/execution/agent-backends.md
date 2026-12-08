@@ -73,7 +73,8 @@ object of that backend, passed as `AgentSpec.options` (for Dragon, `DragonAgentO
   parallel with each other.
 - Every turn ends DONE or FAILED; a FAILED turn has `task["exception"]`.
 - `task["response"]` is the answer. `task["usage"]` is a dict with the keys `USAGE_KEYS`:
-  `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls`, `partial`.
+  `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls`, `partial`, or None
+  for an engine that reports no token counts, as the Dragon batch backend's agents report none.
 - `task["return_value"]` is a RHAPSODY `TurnResult` only for a turn the engine ran. It is `None`
   for a turn refused, or failed before or outside the engine.
 
@@ -212,8 +213,9 @@ class TestMyAgentBackend(AgentBackendConformance):
 ```
 
 Some handles are optional. `unsupported` names the optional parts of the contract the engine
-does not implement, and the suite skips their checks: `"initial_messages"` (a starting history)
-and `"suspend"` (suspended turns, D3). The Dragon backend names both. `history(agent_id)` returns
+does not implement, and the suite skips their checks: `"initial_messages"` (a starting history),
+`"suspend"` (suspended turns, D3) and `"usage"` (token counts; the turns' `usage` is then None).
+The Dragon backend names the first two; the Dragon batch backend names all three. `history(agent_id)` returns
 the conversation the engine holds for an agent; the checks that compare conversations (a starting
 history kept as given, the round trip of `new_messages`) skip without it. An engine that suspends
 turns gives `suspend(prompt)`, which makes the turn with that prompt stop on two tool calls or
