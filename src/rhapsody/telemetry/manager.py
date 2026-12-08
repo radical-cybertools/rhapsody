@@ -1143,7 +1143,13 @@ class TelemetryManager:
                 }
             # The message, exit code and traceback or stderr, so a failure can be debugged
             # from the telemetry record after the run (the task object may be gone by then).
-            attrs.update(_failure_details(task, exc))
+            # Guarded: this runs before the session resolves the task's future.
+            try:
+                attrs.update(_failure_details(task, exc))
+            except Exception:
+                logger.debug(
+                    "Could not read the failure details of task %s", task_id, exc_info=True
+                )
             self.emit(
                 make_event(
                     TaskFailed,
@@ -1650,9 +1656,9 @@ _ERROR_OUTPUT_MAX_CHARS = 2048  # traceback and stderr, each
 _TRUNCATION_MARKER = "[truncated] ..."
 _FAILURE_DETAIL_KEYS = ("error_message", "exit_code", "traceback", "stderr")
 # stderr is left out when the stored message or traceback already ends with it, or, for a longer
-# stderr, with its last this-many characters: stored, it would then add at most about 100
-# characters the record lacks. dragon_native's exit error, for one, ends with the last 2000
-# characters of stderr.
+# stderr, with its last this-many characters: stored, it would then add at most 113 characters the
+# record lacks (its stored tail is 2048 less the marker: 2033). dragon_native's exit error, for
+# one, ends with the last 2000 characters of stderr.
 _STDERR_REPEAT_CHARS = _ERROR_OUTPUT_MAX_CHARS - 128
 
 

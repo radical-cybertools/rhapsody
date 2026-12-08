@@ -164,7 +164,7 @@ attributes = {
     # failure details, each only when known:
     "error_message": str,   # str(exception)
     "exit_code":     int,
-    "traceback":     str,   # formatted traceback, tail kept
+    "traceback":     str,   # the backend's traceback text, else the formatted one; tail kept
     "stderr":        str,   # task stderr, tail kept
     # optionally:
     "incomplete_lifecycle": True,
@@ -177,14 +177,14 @@ The failure details let you debug a failed task from the telemetry record after 
 |---|---|
 | `error_message` | The task has an exception: `str(exception)`. A backend may store the exception as a plain string; `error_type` is then `"str"`. |
 | `exit_code` | The backend set an exit code (executables; the concurrent backend also sets `1` for a function that raised). |
-| `traceback` | The backend stored the traceback text on the task (`task["traceback"]`), or else the exception carries its own traceback (raised in this process: function tasks). On the Dragon backends a function runs in another process: for now its traceback is in `stderr` when the task wrote nothing to stderr, and is not recorded otherwise; on `dragon`, `traceback` then shows only where the client re-raised the exception. |
-| `stderr` | The task has a non-empty `stderr` that the message or the traceback does not already end with (for a stderr longer than 1920 characters, its last 1920). A backend that redirects stderr to a file stores the file's path. |
+| `traceback` | The backend stored the traceback text on the task (`task["traceback"]`), or else the exception carries its own traceback (raised in this process: function tasks). On the Dragon backends a function runs in another process, and they do not store its traceback text on the task yet. That text is in `stderr` when the task wrote nothing to stderr, and is not recorded otherwise. `traceback` then holds what the exception brought back: nothing, the frames where the client re-raised it (`dragon`), or, when the task's code loads `tblib` in the worker (importing dask's `distributed` does), the worker's frames, which `stderr` then repeats. |
+| `stderr` | The task has a non-empty `stderr` that the message or the traceback does not already end with (for a stderr longer than 1920 characters, its last 1920). A backend that redirects stderr to a file stores the file's path. On `dragon_native`, an executable's exit error ends with its stderr, or with that path, so the text is in `error_message` and `stderr` is left out. |
 
 Each text is capped at 2048 characters and keeps its tail, where a traceback or stderr ends with the error; a truncated text starts with `[truncated] ...`. The details are also set on the task span. The span's status description stays the short `error_type`.
 
-Only failed tasks grow, by up to about 6 KB each at the caps:
+Only failed tasks grow, by up to 6,144 characters each at the caps (about 6 KB of ASCII text; other text takes more):
 
-- **Memory.** The manager keeps every event and finished span until the session ends, so the details stay in memory with them. 20,000 failed tasks at the caps took about 130 MB more.
+- **Memory.** The manager keeps every event and finished span for as long as it exists, so the details stay in memory with them. 20,000 failed tasks at the caps took about 130 MB more.
 - **Checkpoint.** A failed task's details are written in its event record and in its span record. With the default `checkpoint_interval=None`, spans are written once, at `stop()`. With an interval set, every snapshot writes all finished spans again, so the span records of failed tasks repeat once per snapshot.
 
 ---

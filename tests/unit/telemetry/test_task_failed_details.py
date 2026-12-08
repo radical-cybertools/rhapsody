@@ -249,8 +249,14 @@ def _worker_traceback(exc: BaseException) -> str:
 
 
 def _unpickled(exc: BaseException) -> BaseException:
-    """``exc`` as the client gets it back from a worker process: without a traceback."""
-    return pickle.loads(pickle.dumps(exc))
+    """``exc`` as the client gets it back from a worker process, without its traceback.
+
+    Stripped explicitly: with tblib active (dask's ``distributed`` installs it, and importing
+    rhapsody imports ``distributed`` when it is installed), pickle keeps the traceback.
+    """
+    copy = pickle.loads(pickle.dumps(exc))
+    copy.__traceback__ = None
+    return copy
 
 
 def _reraised(exc: BaseException) -> BaseException:
@@ -296,13 +302,9 @@ def _dragon_delivery(exc: BaseException, tb: str | None, stderr: str = "") -> di
     return {**task, "backend": "dragon"}
 
 
-def _copies(attrs: dict, text: str) -> list[str]:
-    """The texts of the record that end with ``text``."""
-    return [
-        k
-        for k in ("error_message", "traceback", "stderr")
-        if attrs.get(k, "").rstrip().endswith(text.rstrip())
-    ]
+def _holding_the_frames(attrs: dict) -> list[str]:
+    """The texts of the record that hold the frames of ``_raise_bad_input``."""
+    return [k for k in ("traceback", "stderr") if "in _raise_bad_input" in attrs.get(k, "")]
 
 
 class TestStderrIsStoredOnce:
@@ -326,7 +328,7 @@ class TestStderrIsStoredOnce:
     ):
         """With nothing on stderr, dragon_native stores the worker's traceback as stderr.
 
-        A long message that the traceback ends with must not hide the traceback's frames.
+        A 1.5 KB message, which the traceback ends with, leaves the frames in the record.
         """
         raised = _caught(_raise_bad_input, arg)
         tb = _worker_traceback(raised)
@@ -336,8 +338,8 @@ class TestStderrIsStoredOnce:
         attrs = event["attributes"]
         assert attrs["error_message"] == f"bad input {arg}"
         assert attrs["exit_code"] == 1
-        (copy,) = [k for k in _copies(attrs, tb) if k != "error_message"]
-        assert "in _raise_bad_input" in attrs[copy]
+        (copy,) = _holding_the_frames(attrs)
+        assert attrs[copy] == tb
 
     async def test_dragon_function_keeps_one_copy_of_the_worker_traceback(self):
         """Dragon gets the exception re-raised by ``batch_task.get()`` and, with nothing on stderr,
@@ -349,8 +351,8 @@ class TestStderrIsStoredOnce:
 
         attrs = event["attributes"]
         assert attrs["error_message"] == "bad input 3"
-        (copy,) = _copies(attrs, tb)
-        assert "in _raise_bad_input" in attrs[copy]
+        (copy,) = _holding_the_frames(attrs)
+        assert attrs[copy] == tb
 
     async def test_a_traceback_the_backend_stored_wins_over_a_local_reraise(self):
         """A task as dragon leaves it once it also stores the worker's traceback on the task and as
@@ -394,3 +396,26 @@ class TestStderrIsStoredOnce:
         }
         event, _, _ = await _fail(task)
         assert event["attributes"]["stderr"] == "disk full"
+
+    async def test_bytes_stderr_is_decoded(self):
+        task = {"uid": "t-bytes", "backend": "test", "exit_code": 2, "stderr": b"no space \xff\n"}
+        event, _, _ = await _fail(task)
+        assert event["attributes"]["stderr"] == "no space \ufffd\n"
+
+
+class _BadStr(str):
+    def strip(self, *args):
+        raise RuntimeError("strip")
+
+
+async def test_failed_event_is_emitted_when_reading_the_details_fails():
+    """The FAILED callback runs before the session resolves the task's future: it must not raise."""
+    task = {
+        "uid": "t-bad",
+        "backend": "test",
+        "exception": ValueError("bad"),
+        "traceback": _BadStr("Traceback ..."),
+    }
+    event, span, _ = await _fail(task)
+    assert event["attributes"]["error_type"] == "ValueError"
+    assert span["status_code"] == "ERROR"
