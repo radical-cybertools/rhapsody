@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
+  `error_type`, the exception's class name, so a failure could not be debugged from telemetry
+  once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
+  `exit_code` when the backend set one, the `traceback` (the text a backend stored on the task,
+  else the exception's formatted traceback) and the task's `stderr` unless the message or the
+  traceback already ends with it. Each is set only when known. The texts are capped at 2048
+  characters each and keep their tail. The details reach the JSONL checkpoint (event and span
+  records), the task span and `export_as_otlp()`; the span's status description stays the short
+  `error_type`. Metric attributes are unchanged. A failed task can take up to about 6 KB more in
+  memory and in each record; see "TaskFailed" in the telemetry reference.
 
 ## [0.8.0] 2026-11-29
 
@@ -47,15 +59,6 @@
   timed-out prompts and batches. Prompt and response text is never carried. Names follow the
   OpenTelemetry GenAI conventions, which are still in development. See "Inference telemetry" in
   the telemetry reference.
-- **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
-  `error_type`, the exception's class name, so a failure could not be debugged from telemetry
-  once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
-  `exit_code` when the backend set one, the formatted `traceback` of a raised exception (or the
-  traceback text a backend stored on the task) and the task's `stderr` unless it only repeats
-  the message. Each is set only when known. The texts are capped at 2048 characters each and
-  keep their tail. The details reach the JSONL checkpoint (event and span records), the task
-  span and `export_as_otlp()`; the span's status description stays the short `error_type`.
-  Metric attributes are unchanged.
 
 - **Agent Skills: `skills/rhapsody-telemetry/`** teaches AI coding agents to turn on, watch, read,
   export and diagnose RHAPSODY telemetry (low concurrency, long waits, failures by error type, idle

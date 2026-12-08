@@ -1648,6 +1648,11 @@ _ERROR_MESSAGE_MAX_CHARS = 2048
 _ERROR_OUTPUT_MAX_CHARS = 2048  # traceback and stderr, each
 _TRUNCATION_MARKER = "[truncated] ..."
 _FAILURE_DETAIL_KEYS = ("error_message", "exit_code", "traceback", "stderr")
+# stderr is left out when the stored message or traceback already ends with it, or, for a longer
+# stderr, with its last this-many characters: stored, it would then add at most about 100
+# characters the record lacks. dragon_native's exit error, for one, ends with the last 2000
+# characters of stderr.
+_STDERR_REPEAT_CHARS = _ERROR_OUTPUT_MAX_CHARS - 128
 
 
 def _tail(text: str, limit: int) -> str:
@@ -1661,19 +1666,20 @@ def _tail(text: str, limit: int) -> str:
 def _failure_details(task: dict, exc: Any) -> dict:
     """Return the attributes that describe why a task failed, for its TaskFailed event.
 
-    - ``error_message``: ``str(exception)``, whenever the task has an exception (some backends
+    - ``error_message``: ``str(exception)``, whenever the task has an exception (a backend may
       set a plain string).
     - ``exit_code``: the task's exit code, when the backend set one.
-    - ``traceback``: the formatted traceback of a raised exception, or the traceback text a
-      backend stored on the task.
-    - ``stderr``: the task's stderr, unless it only repeats the message. A backend that
-      redirects stderr to a file stores the file's path here.
+    - ``traceback``: the traceback text a backend stored on the task, else the formatted
+      traceback of the exception. A backend stores the text when the exception crossed a
+      process boundary; the exception's own traceback then shows only where it was re-raised.
+    - ``stderr``: the task's stderr, unless the message or the traceback already ends with it
+      (see ``_STDERR_REPEAT_CHARS``). A backend that redirects stderr to a file stores the
+      file's path here.
 
     Texts keep their tail within the caps above. Never raises: this runs in the task state
     callback.
     """
     details: dict = {}
-    message = None
     if exc is not None:
         message = _safe_str(exc)
         if message is None:
@@ -1687,26 +1693,41 @@ def _failure_details(task: dict, exc: Any) -> dict:
         except Exception:
             logger.debug("Task %s exit code %r is not a number", task.get("uid"), exit_code)
 
-    tb_text = None
-    if isinstance(exc, BaseException) and exc.__traceback__ is not None:
-        try:
-            tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-        except Exception:
-            logger.debug(
-                "Could not format the traceback of task %s", task.get("uid"), exc_info=True
-            )
-    if not tb_text and isinstance(task.get("traceback"), str):
-        tb_text = task["traceback"]
+    tb_text = task.get("traceback")
+    if not (isinstance(tb_text, str) and tb_text.strip()):
+        tb_text = None
+        if isinstance(exc, BaseException) and exc.__traceback__ is not None:
+            try:
+                tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            except Exception:
+                logger.debug(
+                    "Could not format the traceback of task %s", task.get("uid"), exc_info=True
+                )
     if tb_text:
         details["traceback"] = _tail(tb_text, _ERROR_OUTPUT_MAX_CHARS)
 
     stderr = task.get("stderr")
     if isinstance(stderr, bytes):
         stderr = stderr.decode("utf-8", errors="replace")
-    if isinstance(stderr, str) and stderr.strip() and stderr.strip() != (message or "").strip():
+    if isinstance(stderr, str) and stderr.strip() and not _repeats(stderr, details):
         details["stderr"] = _tail(stderr, _ERROR_OUTPUT_MAX_CHARS)
 
     return details
+
+
+def _repeats(stderr: str, details: dict) -> bool:
+    """Whether the stored message or traceback already ends with ``stderr``.
+
+    A stderr longer than ``_STDERR_REPEAT_CHARS`` counts as repeated when they end with its last
+    ``_STDERR_REPEAT_CHARS`` characters. Only the end is matched: where a backend copies one text
+    into another (the message or a traceback into stderr, stderr into the message), the copy is
+    the whole field or its end, and a short stderr found elsewhere in the message may be output
+    of its own.
+    """
+    tail = stderr.strip()[-_STDERR_REPEAT_CHARS:]
+    return any(
+        details.get(key, "").rstrip().endswith(tail) for key in ("error_message", "traceback")
+    )
 
 
 def _safe_str(value: Any) -> str | None:

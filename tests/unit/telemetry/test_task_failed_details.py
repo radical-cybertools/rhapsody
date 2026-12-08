@@ -7,8 +7,12 @@ can be debugged from telemetry after the run.
 import asyncio
 import json
 import os
+import pickle
 import tempfile
+import traceback
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -17,10 +21,14 @@ pytest.importorskip("opentelemetry", reason="opentelemetry-sdk not installed")
 from rhapsody.api.session import Session
 from rhapsody.api.task import ComputeTask
 from rhapsody.backends.execution.concurrent import ConcurrentExecutionBackend
+from rhapsody.backends.execution.dragon import DragonExecutionBackend
+from rhapsody.backends.execution.dragon_native import DragonNativeExecutionBackend
+from rhapsody.backends.execution.dragon_native import _Task
 from rhapsody.telemetry import manager as manager_mod
 from rhapsody.telemetry.manager import TelemetryManager
 
-MARKER = manager_mod._TRUNCATION_MARKER
+# getattr, so that the module still imports, and each test fails on its own, without the change.
+MARKER = getattr(manager_mod, "_TRUNCATION_MARKER", "[truncated] ...")
 
 
 def _raise_bad_input(x):
@@ -148,8 +156,8 @@ class TestTaskFailedDetails:
         assert span["status_description"] == "ValueError"
 
     async def test_string_exception(self):
-        """Some backends store the exception as a plain string."""
-        task = {"uid": "t-str", "backend": "radical_pilot", "exception": "connection reset by peer"}
+        """A backend may store the exception as a plain string."""
+        task = {"uid": "t-str", "backend": "test", "exception": "connection reset by peer"}
         event, span, _ = await _fail(task)
 
         attrs = event["attributes"]
@@ -229,3 +237,160 @@ class TestTaskFailedDetailsThroughSession:
         exec_attrs = _failed_event(rows, exec_task["uid"])["attributes"]
         assert exec_attrs["exit_code"] == 3
         assert exec_attrs["stderr"] == "disk full\n"
+
+
+# Task dicts built by the backends' own code, for the cases where they copy one text into another:
+# the record should keep one copy.
+
+
+def _worker_traceback(exc: BaseException) -> str:
+    """The traceback text a worker process sends back with a failed function task."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def _unpickled(exc: BaseException) -> BaseException:
+    """``exc`` as the client gets it back from a worker process: without a traceback."""
+    return pickle.loads(pickle.dumps(exc))
+
+
+def _reraised(exc: BaseException) -> BaseException:
+    """``exc`` as Dragon's ``batch_task.get()`` raises it in the client: its traceback has only the
+    client's frames."""
+
+    def get():
+        raise exc
+
+    return _caught(get)
+
+
+def _native_outcome(tmp_path, *, exit_code, stderr="", result=None, timed_out=False) -> dict:
+    """A process task that dragon_native reports FAILED, with the fields ``_process_outcome`` sets
+    when its process exits (stdout and stderr captured to files)."""
+    rec = _Task("t-native", {}, "process", 5.0, "token")
+    rec.exit_code = exit_code
+    rec.timed_out = timed_out
+    rec.is_function = result is not None
+    rec.inline_files = True
+    out, err = tmp_path / "out", tmp_path / "err"
+    out.write_text("")
+    err.write_text(stderr)
+    rec.stdio = (str(out), str(err))
+    if result is not None:
+        rec.result = result
+        rec.result_event.set()
+    state, fields = object.__new__(DragonNativeExecutionBackend)._process_outcome(rec)
+    assert state == "FAILED"
+    return {"uid": rec.uid, "backend": "dragon_native", **fields}
+
+
+def _dragon_delivery(exc: BaseException, tb: str | None, stderr: str = "") -> dict:
+    """A function task that dragon reports FAILED, as ``_deliver_batch`` leaves it."""
+    uid = "t-dragon"
+    task: dict = {"uid": uid}
+    with patch("rhapsody.backends.execution.dragon.Batch", return_value=MagicMock()):
+        backend = DragonExecutionBackend()
+    backend._callback_func = MagicMock()
+    backend._task_registry[uid] = {"uid": uid, "description": task, "is_native_function": True}
+    backend._deliver_batch([(uid, exc, tb, True, "", stderr)])
+    backend._callback_func.assert_called_once_with(task, "FAILED")
+    return {**task, "backend": "dragon"}
+
+
+def _copies(attrs: dict, text: str) -> list[str]:
+    """The texts of the record that end with ``text``."""
+    return [
+        k
+        for k in ("error_message", "traceback", "stderr")
+        if attrs.get(k, "").rstrip().endswith(text.rstrip())
+    ]
+
+
+class TestStderrIsStoredOnce:
+    @pytest.mark.parametrize("lines", [23, 30, 78])  # stderr of 1.5 KB, 1.9 KB and 5 KB
+    async def test_dragon_native_exit_error_already_carries_the_stderr(self, tmp_path, lines):
+        """dragon_native's exit error ends with the last 2000 characters of stderr."""
+        stderr = "".join(f"{i:04d} " + "x" * 58 + "\n" for i in range(lines)) + "segfault at 0x0\n"
+        task = _native_outcome(tmp_path, exit_code=3, stderr=stderr)
+        event, span, _ = await _fail(task)
+
+        attrs = event["attributes"]
+        assert attrs["exit_code"] == 3
+        assert attrs["error_message"].startswith("Task 't-native' failed with exit code 3: ")
+        assert attrs["error_message"].endswith(stderr.strip()[-2000:])
+        assert "stderr" not in attrs
+        assert "stderr" not in span["attributes"]
+
+    @pytest.mark.parametrize("arg", [3, "y" * 1500], ids=["short", "long-message"])
+    async def test_dragon_native_function_keeps_one_copy_of_the_worker_traceback(
+        self, tmp_path, arg
+    ):
+        """With nothing on stderr, dragon_native stores the worker's traceback as stderr.
+
+        A long message that the traceback ends with must not hide the traceback's frames.
+        """
+        raised = _caught(_raise_bad_input, arg)
+        tb = _worker_traceback(raised)
+        task = _native_outcome(tmp_path, exit_code=1, result=(False, _unpickled(raised), tb))
+        event, _, _ = await _fail(task)
+
+        attrs = event["attributes"]
+        assert attrs["error_message"] == f"bad input {arg}"
+        assert attrs["exit_code"] == 1
+        (copy,) = [k for k in _copies(attrs, tb) if k != "error_message"]
+        assert "in _raise_bad_input" in attrs[copy]
+
+    async def test_dragon_function_keeps_one_copy_of_the_worker_traceback(self):
+        """Dragon gets the exception re-raised by ``batch_task.get()`` and, with nothing on stderr,
+        stores the worker's traceback as stderr."""
+        raised = _caught(_raise_bad_input, 3)
+        tb = _worker_traceback(raised)
+        task = _dragon_delivery(_reraised(_unpickled(raised)), tb)
+        event, _, _ = await _fail(task)
+
+        attrs = event["attributes"]
+        assert attrs["error_message"] == "bad input 3"
+        (copy,) = _copies(attrs, tb)
+        assert "in _raise_bad_input" in attrs[copy]
+
+    async def test_a_traceback_the_backend_stored_wins_over_a_local_reraise(self):
+        """A task as dragon leaves it once it also stores the worker's traceback on the task and as
+        a note on the exception (radical-cybertools/rhapsody#91)."""
+        raised = _caught(_raise_bad_input, 3)
+        tb = _worker_traceback(raised)
+        exc = _reraised(_unpickled(raised))
+        exc.add_note(f"Remote traceback:\n{tb}")
+        task = {
+            "uid": "t-dragon-91",
+            "backend": "dragon",
+            "exception": exc,
+            "traceback": tb,
+            "stdout": "",
+            "stderr": tb,
+        }
+        event, span, _ = await _fail(task)
+
+        attrs = event["attributes"]
+        assert attrs["error_message"] == "bad input 3"
+        assert attrs["traceback"] == tb
+        assert "stderr" not in attrs
+        assert span["attributes"]["traceback"] == tb
+
+    async def test_stderr_of_its_own_is_kept(self, tmp_path):
+        task = _native_outcome(tmp_path, exit_code=-9, stderr="step 41 of 100\n", timed_out=True)
+        event, _, _ = await _fail(task)
+
+        attrs = event["attributes"]
+        assert attrs["error_message"].startswith("task t-native exceeded its timeout")
+        assert attrs["exit_code"] == -9
+        assert attrs["stderr"] == "step 41 of 100\n"
+
+    async def test_stderr_found_inside_the_message_is_kept(self):
+        """Only the end of the message is matched: a short stderr may be output of its own."""
+        task = {
+            "uid": "t-inside",
+            "backend": "test",
+            "exception": RuntimeError("disk full on /scratch, giving up"),
+            "stderr": "disk full",
+        }
+        event, _, _ = await _fail(task)
+        assert event["attributes"]["stderr"] == "disk full"
