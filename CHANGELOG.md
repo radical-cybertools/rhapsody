@@ -38,6 +38,43 @@
 
 ### Fixed
 
+- **A vLLM start that was cancelled or failed no longer leaves vLLM running.**
+  `DragonVllmInferenceBackend.initialize()` builds Dragon's `Inference` pipeline in a thread, which
+  a cancel cannot stop, and `shutdown()` did nothing unless the start had finished. So a start
+  cancelled while vLLM loaded, or one that failed after the pipeline was up (the HTTP server could
+  not bind its port, say), left the pipeline, vLLM and the input queue behind. Now a start that
+  fails or is cancelled cleans up before `initialize()` raises: it stops the batch processor and
+  the HTTP server, waits for the pipeline thread to end, then destroys the pipeline. Further
+  cancels do not cut that cleanup short, nor does the end of `asyncio.run()`: the program ends
+  once the cleanup's `destroy()` has returned (at most 120 s).
+  - BEHAVIOUR CHANGE: a cancelled or failing `initialize()` returns only after the cleanup: as
+    long as vLLM takes to finish loading (at most 10 minutes) plus `destroy()` (at most 120 s). A
+    timeout around `initialize()` stretches by as much. Cancelling it a second time ends the
+    wait, not the cleanup. The start logs a warning when it cleans up, and its own error as a
+    warning if its caller was cancelled (`initialize()` then raises `CancelledError`).
+  - A pipeline still starting after those 10 minutes is cleaned up by the thread that builds it,
+    when that thread ends: it destroys the pipeline (waiting at most 120 s), or closes the input
+    queue if `Inference()` or `destroy()` failed, and logs the start's error. It does so also if
+    the event loop closed while the cleanup still waited. At exit the program waits for that
+    thread, as it did before: as long as vLLM takes to load (for ever if `Inference.initialize()`
+    never returns), plus at most 120 s for `destroy()`. A restart in the meantime builds a second
+    pipeline beside it, which competes for the same GPUs.
+  - Not covered: a program that stops its event loop with the start still pending and closes the
+    loop only after vLLM finished loading. Nothing destroys that pipeline: no task can run on a
+    stopped loop, and the loading thread cannot tell it from a loop that will run again.
+  - `shutdown()` during a start stops it and waits for its cleanup; `initialize()` then raises
+    `RuntimeError`. One teardown runs at a time: two `shutdown()` calls at once destroy the
+    pipeline once. If the call that began the teardown is cancelled, the others finish it and
+    wait for its `destroy()`.
+  - Unchanged: a `shutdown()` that is itself cancelled, also by the end of `asyncio.run()`, stops
+    waiting at once, and its `destroy()` goes on in a daemon thread that the program does not
+    wait for. Await `shutdown()` before the program ends.
+  - A second `initialize()` during a start (`submit_tasks()` starts the backend too) waits for
+    that start instead of building a second pipeline, and raises `RuntimeError` (with the start's
+    error as its cause) if the start fails.
+  - The input queue is closed when no pipeline was built or `destroy()` failed, and `runner` and
+    `site` are reset to `None` once the HTTP server is stopped.
+
 - **`wait_tasks()` on an ended task no longer keeps a future for it.** Each call gets a new future
   that is already done.
 - **`DaskExecutionBackend` checks every task of a call before submitting any.** A call with a task
