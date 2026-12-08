@@ -1,7 +1,11 @@
-"""In-process fake of the Dragon Batch pieces DragonAgentBackend uses; no Dragon import.
+"""In-process fake of the Dragon Batch pieces the Dragon agent backends use; no Dragon import.
 
-It copies the behaviours of ``dragon.workflows.batch`` (``lux-integration`` @ 7c1f1abc7) that the
-agent backend depends on; each one names the place in ``batch.py`` it copies:
+Dragon's ``stop_agents`` (``dragon.ai.agent.batch``, ``session.py``), which the batch backend
+uses, is :func:`fake_stop_agents`; :func:`fake_agent_session` stands for Dragon's ``agent_session``.
+
+It copies the behaviours of ``dragon.workflows.batch`` (a Dragon 0.15.0 build with its agent batch
+package; the line numbers below are approximate)
+that the agent backends depend on; each one names the place in ``batch.py`` it copies:
 
 - ``options(**kw).generator(target, *args)`` makes a :class:`FakeGenerator` and records ``kw``.
 - Each generator runs its real target on one worker thread, advancing in send order (4048-4118).
@@ -422,7 +426,7 @@ class FakeDragonSpecWithTemplate(FakeDragonSpec):
     """Dragon's ``AgentSpec`` in builds that take a reply-format prompt and per-agent chat
     template arguments: :class:`FakeDragonSpec` plus the two fields, last and optional, in
     Dragon's order, with Dragon's checks of them (``spec.py`` and ``check_chat_template_kwargs``)
-    as Dragon words them. Earlier builds, without them (lux-integration @ 7c1f1abc7), are
+    as Dragon words them. Earlier builds, without them, are
     :class:`FakeDragonSpec`."""
 
     reply_format_prompt: str | None = None
@@ -489,7 +493,8 @@ class FakeAgentRuntime:
     def acquire(cls):
         with cls.lock:
             if cls._current is None:
-                cls._current = SimpleNamespace(_llm_factory=cls.installed[-1], refs=0)
+                factory = cls.installed[-1] if cls.installed else None  # batch backend: none
+                cls._current = SimpleNamespace(_llm_factory=factory, refs=0)
             cls._current.refs += 1
             return cls._current
 
@@ -553,3 +558,17 @@ def fake_agent_session(hooks: TurnHooks):
             FakeAgentRuntime.release()
 
     return agent_session
+
+
+def fake_stop_agents(sessions, timeout: float | None = None) -> dict:
+    """Dragon's ``stop_agents`` (``session.py``): cancel each session, collect the errors."""
+    errors: dict = {}
+    for agent_id, session in sessions.items():
+        try:
+            if timeout is None:
+                session.cancel()
+            else:
+                session.cancel(timeout=timeout)
+        except Exception as exc:
+            errors[agent_id] = exc
+    return errors

@@ -3,8 +3,9 @@
 An agent backend starts long-lived agents and runs their turns: each turn is an ``AITask`` with
 ``agent_id`` set, submitted through a ``Session`` like any other task. The contract every engine
 implements is :mod:`rhapsody.backends.agents.contract`, and its types are in
-:mod:`rhapsody.backends.agents.config`; neither imports an engine. The Dragon engine is
-:mod:`rhapsody.backends.agents.dragon`.
+:mod:`rhapsody.backends.agents.config`; neither imports an engine. The Dragon engines are
+:mod:`rhapsody.backends.agents.dragon` and :mod:`rhapsody.backends.agents.dragon_batch`, which runs
+Dragon's agents through Dragon's own agent batch API.
 """
 
 from __future__ import annotations
@@ -32,5 +33,12 @@ try:
     from .dragon import DragonAgentOptions  # noqa: F401
 
     __all__ += ["DragonAgentBackend", "DragonAgentOptions"]
+except ImportError:  # pragma: no cover - an optional dependency of the backend is missing
+    pass
+
+try:
+    from .dragon_batch import DragonBatchAgentBackend  # noqa: F401
+
+    __all__ += ["DragonBatchAgentBackend"]
 except ImportError:  # pragma: no cover - an optional dependency of the backend is missing
     pass
