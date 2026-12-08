@@ -124,6 +124,14 @@
   nor killed it. Now such a task is reported once its start returns. A `cancel_task()` or
   `shutdown()` before then cancels it, and a start that fails then fails it.
 
+- **`DragonNativeExecutionBackend`'s relay puts a worker's first tasks on its inbox at once.** On
+  the client's node the relay puts a task on a worker's inbox itself when that takes at most
+  10 ms, and leaves other sends to the node's sender threads. A worker's inbox, too, was recorded
+  by one of those threads, and until one had, the relay left the worker's tasks to them. So the
+  first tasks for a worker that had just started (at start or as a replacement) waited for a
+  thread: briefly on a busy client node, and for as long as stalled inboxes held all of the
+  node's threads, each for up to 10 s. Now the relay records the inbox itself.
+
 ## [0.8.0] 2026-11-29
 
 ### Added

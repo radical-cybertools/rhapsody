@@ -3309,6 +3309,31 @@ def test_relay_forwards_the_next_batch_once_the_client_has_handled_the_last(drag
     relay.join(5)
 
 
+def test_relay_puts_a_task_on_its_own_node_at_once_before_the_node_threads_run(dragon, monkeypatch):
+    """The node's threads recorded each worker's inbox, and until one had, the relay handed the
+    worker's tasks to them instead of putting them at once: on a busy client node, the first task
+    after a worker started could wait for a thread.
+
+    Here the node's threads never run.
+    """
+    monkeypatch.setattr(worker_module, "RELAY_SENDERS", 0)
+    results, control, inbound = dragon.Queue(4096), dragon.Queue(16), dragon.Queue(1)
+    inbox = dragon.Queue(4)
+    relay = threading.Thread(
+        target=worker_module.relay_main,
+        args=(control, results, inbound, 5.0, 1.0, 0.001, None, "n0"),
+        daemon=True,
+    )
+    relay.start()
+    control.put(cloudpickle.dumps([("inbox", 7, inbox, "n0")]))
+    control.put(cloudpickle.dumps([("send", 7, "task.a", b"a")]))
+    assert inbox.get(timeout=5) == b"a"
+    control.put(None)
+    results.put(None)
+    assert inbound.get(timeout=5) is None
+    relay.join(5)
+
+
 def no_room_on(be, room):
     """Make a put on the relay's queue raise the full-pool error until ``room()``, as on a client
     node whose memory pool is full."""
