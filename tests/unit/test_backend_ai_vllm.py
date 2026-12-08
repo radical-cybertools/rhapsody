@@ -1893,7 +1893,9 @@ async def test_a_cancelled_initialize_leaves_no_error_of_its_start_unread(monkey
     shutdown() during the load, or the HTTP port in use.
 
     asyncio logs "Task exception was never retrieved" for a task whose exception nobody read, when
-    the task is collected; ``_log_traceback`` is the flag it checks.
+    the task is collected; ``_log_traceback`` is the flag it checks. The flag, not a garbage
+    collection: in the HTTP case a traceback keeps the task alive, so the log never comes even when
+    the error is unread.
     """
     start = await scenario(monkeypatch)
     assert start.done()
@@ -1997,10 +1999,13 @@ def test_a_pipeline_up_after_the_event_loop_closed_is_still_destroyed(monkeypatc
 
 @pytest.mark.asyncio
 async def test_an_inference_that_fails_after_the_cleanup_gave_up_closes_the_input_queue(
-    monkeypatch,
+    monkeypatch, caplog
 ):
     """``Inference()`` itself fails, after the cleanup stopped waiting for it: no pipeline, so no
-    ``destroy()`` closes the input queue."""
+    ``destroy()`` closes the input queue.
+
+    The error is logged: nobody else sees it.
+    """
     monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
     entered, release, queues = threading.Event(), threading.Event(), []
 
@@ -2011,6 +2016,7 @@ async def test_an_inference_that_fails_after_the_cleanup_gave_up_closes_the_inpu
         raise RuntimeError("cannot reach the workers")
 
     backend = _starting_backend(monkeypatch, inference)
+    vllm_mod.logger.addHandler(caplog.handler)  # the rhapsody logger may not propagate to root
     start = asyncio.create_task(backend.initialize())
     try:
         await _until(entered.is_set)
@@ -2019,6 +2025,149 @@ async def test_an_inference_that_fails_after_the_cleanup_gave_up_closes_the_inpu
             await asyncio.wait_for(start, 5)
         assert not queues[0].closed  # still in use by the start
         assert _nothing_left(backend)
+        release.set()
+        await _until(lambda: queues[0].closed)
     finally:
         release.set()
-    await _until(lambda: queues[0].closed)
+        vllm_mod.logger.removeHandler(caplog.handler)
+    assert "cannot reach the workers" in caplog.text
+
+
+async def _fail_on_its_own(pipeline, init_release, backend):
+    init_release.set()  # Inference.initialize() raises: the start cleans up
+    await _until(pipeline.destroy_entered.is_set)
+    return "no GPU left"
+
+
+async def _stopped_by_shutdown(pipeline, init_release, backend):
+    asyncio.create_task(backend.shutdown())
+    await asyncio.sleep(0.05)
+    init_release.set()
+    return "shutdown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", [_fail_on_its_own, _stopped_by_shutdown])
+async def test_a_waiting_call_keeps_the_cause_when_the_first_caller_is_cancelled(monkeypatch, end):
+    """A second initialize() waits for a start that fails on its own, or that a shutdown() stops;
+    then the first caller is cancelled, so the start ends cancelled.
+
+    The second call's error still has the start's error as its cause.
+    """
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(
+        destroy_release, release=init_release, init_error=RuntimeError("no GPU left")
+    )
+    backend = _starting_backend(monkeypatch, pipeline)
+    first = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        second = asyncio.create_task(backend.initialize())
+        await asyncio.sleep(0.05)
+        cause = await end(pipeline, init_release, backend)
+        first.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        init_release.set()
+        destroy_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, 5)
+    with pytest.raises(RuntimeError, match="did not start") as info:
+        await asyncio.wait_for(second, 5)
+    assert cause in str(info.value.__cause__)
+    assert pipeline.made == 1
+
+
+def test_a_late_destroy_that_hangs_holds_the_program_at_most_the_destroy_timeout(monkeypatch):
+    """The pipeline of a start whose cleanup gave up is destroyed by its own thread, which the
+    program waits for at exit: no longer than ``_DESTROY_TIMEOUT_S`` if ``destroy()`` hangs."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    monkeypatch.setattr(vllm_mod, "_DESTROY_TIMEOUT_S", 0.2)
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(destroy_release, release=init_release)  # destroy() blocks 10 s
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+        init_release.set()  # vLLM finishes loading as the program ends
+
+    began = time.monotonic()
+    try:
+        asyncio.run(main())
+        took = time.monotonic() - began
+        assert pipeline.destroy_entered.is_set()
+        assert not pipeline.destroy_ended.is_set()
+        assert not pipeline.input_queue.closed  # destroy() may still use it
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert took < 5
+
+
+def test_a_pipeline_up_after_the_loop_closed_during_the_wait_is_still_destroyed(monkeypatch):
+    """The program gives up on the start and closes its own loop while the cleanup still waits for
+    vLLM to load (within ``_PIPELINE_START_WAIT_S``): that cleanup cannot run any more, so the
+    thread that loads vLLM destroys the pipeline."""
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        await asyncio.sleep(0.05)
+        start.cancel()  # the caller gives up; the cleanup still waits for the thread
+        await asyncio.wait([start], timeout=1)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
+        release.set()
+    deadline = time.monotonic() + 5
+    while pipeline.destroy_calls == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_fails_as_the_cleanup_gives_up_leaves_no_error_unread(monkeypatch):
+    """The thread that loads vLLM fails just as the cleanup's wait runs out: the cleanup goes on as
+    if in time, and the thread's error is read, so asyncio reports nothing."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    release = threading.Event()
+    pipeline = FakeInference(release=release, init_error=RuntimeError("late failure"))
+    backend = _starting_backend(monkeypatch, pipeline)
+    abandon = vllm_mod._PipelineBuild.abandon
+
+    def abandon_as_the_thread_ends(build):
+        release.set()
+        assert pipeline.init_ended.wait(5)
+        time.sleep(0.05)  # past Inference.initialize(), into the end of the thread
+        return abandon(build)
+
+    monkeypatch.setattr(vllm_mod._PipelineBuild, "abandon", abandon_as_the_thread_ends)
+    loop = asyncio.get_running_loop()
+    reported = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: reported.append(context["message"]))
+    try:
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+        del start
+        await asyncio.sleep(0.1)
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+    assert reported == []
+    assert pipeline.destroy_calls == 1  # by the cleanup, as if in time

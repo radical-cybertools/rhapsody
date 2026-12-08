@@ -57,35 +57,49 @@ _DESTROY_TIMEOUT_S = 120
 _PIPELINE_START_WAIT_S = 600
 
 
+_STOPPED_DURING_START = "shutdown() was called while the backend was starting"
+
+
+def _log_error_nobody_reads(error: BaseException) -> None:
+    """Log the error of a start whose caller was cancelled: that caller raises CancelledError."""
+    logger.warning(f"The start whose caller was cancelled failed: {error!r}", exc_info=error)
+
+
 class _PipelineBuild:
     """The pipeline one start builds in a thread (vLLM loading its model), and who destroys it.
 
     The cleanup of a start that did not finish waits for that thread, then destroys the pipeline.
     If it stops waiting (``_PIPELINE_START_WAIT_S``), it calls ``abandon()``: the thread then cleans
-    up when it ends, by itself. That thread is one of the event loop's default executor, which
-    ``asyncio.run()`` and the interpreter wait for at exit, so its ``destroy()`` is not cut short;
-    and it needs no event loop, so it runs even after the loop closed.
+    up when it ends, by itself; so it does if the event loop closed meanwhile, since no cleanup can
+    run there any more. That thread is one of the loop's default executor, which ``asyncio.run()``
+    and the interpreter wait for at exit, so its ``destroy()`` is not cut short (it waits for that at
+    most ``_DESTROY_TIMEOUT_S``); and it needs no event loop.
     """
 
-    def __init__(self, config: InferenceConfig, input_queue: Any):
+    def __init__(self, config: InferenceConfig, input_queue: Any, loop: asyncio.AbstractEventLoop):
         self.config = config
         self.input_queue = input_queue
         self.pipeline: Any = None  # once Inference() returned
+        self._loop = loop
         self._lock = threading.Lock()
         self._ended = False  # the thread is past Inference.initialize(), or failed before
         self._abandoned = False  # the cleanup stopped waiting: the thread cleans up
 
     def build(self) -> None:
         """Build the pipeline and start it; runs in the thread."""
+        error = None
         try:
             self.pipeline = Inference(self.config, self.input_queue)
             self.pipeline.initialize()
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
             with self._lock:
                 self._ended = True
-                abandoned = self._abandoned
-            if abandoned:
-                self._clean_up_late()
+                left_to_this_thread = self._abandoned or self._loop.is_closed()
+            if left_to_this_thread:
+                self._clean_up_late(error)
 
     def abandon(self) -> bool:
         """Leave the cleanup to the thread; False if the thread already ended (nothing to leave)."""
@@ -95,16 +109,34 @@ class _PipelineBuild:
             self._abandoned = True
             return True
 
-    def _clean_up_late(self) -> None:
+    def _clean_up_late(self, error: Optional[BaseException]) -> None:
         """Destroy the pipeline (it closes the input queue), or close the input queue if there is no
-        pipeline or ``destroy()`` failed: as the teardown does."""
+        pipeline or ``destroy()`` failed: as the teardown does, and with the same time limit."""
+        if error is not None:
+            logger.warning("A vLLM start that nobody waited for any more failed", exc_info=error)
         logger.warning("A vLLM start whose cleanup stopped waiting for it ended; cleaning up")
         if self.pipeline is not None:
-            try:
-                self.pipeline.destroy()
+            failures: list = []
+
+            def destroy():
+                try:
+                    self.pipeline.destroy()
+                except BaseException as exc:
+                    failures.append(exc)
+
+            # A daemon thread, as in the teardown, so a stuck destroy() cannot keep the program
+            # from exiting.
+            worker = threading.Thread(target=destroy, name="rhapsody-destroy-late", daemon=True)
+            worker.start()
+            worker.join(_DESTROY_TIMEOUT_S)
+            if worker.is_alive():
+                logger.error(f"Inference.destroy() did not return within {_DESTROY_TIMEOUT_S}s")
+                return  # its workers may still use the input queue
+            if not failures:
                 return
-            except Exception:
-                logger.warning("Destroying a vLLM pipeline that started late failed", exc_info=True)
+            logger.warning(
+                "Destroying a vLLM pipeline that started late failed", exc_info=failures[0]
+            )
         try:
             self.input_queue.close()
         except Exception:
@@ -385,6 +417,9 @@ class DragonVllmInferenceBackend(BaseBackend):
         self._pipeline_build: Optional[_PipelineBuild] = None
         self._stop_requested = False  # shutdown() cancelled the start in progress
         self._start_caller_cancelled = False  # nobody reads the error of the start in progress
+        # A start whose caller was cancelled ends cancelled; the error it would have raised is kept
+        # here for the other calls that wait for it: (that start's task, its error).
+        self._error_of_cancelled_start: Optional[tuple] = None
         self._destroy_ended: Optional[asyncio.Future] = None  # of the last destroy() started
         self._destroy_deadline = 0.0  # loop time after which nobody waits for that destroy()
 
@@ -504,10 +539,9 @@ class DragonVllmInferenceBackend(BaseBackend):
                 abandoned = start.cancelling() > 0 and not self._stop_requested
                 await asyncio.wait([start])
                 if not self.is_initialized and not abandoned:
-                    cause = None if start.cancelled() else start.exception()
                     raise RuntimeError(
                         "The backend did not start: the start in progress failed or was stopped"
-                    ) from cause
+                    ) from self._error_of(start)
             elif teardown is not None and not teardown.done():
                 await asyncio.wait([teardown])  # a stop is running: let it finish first
             else:
@@ -517,21 +551,22 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         self._stop_requested = False
         self._start_caller_cancelled = False
+        self._error_of_cancelled_start = None
         start = self._start_task = asyncio.create_task(self._start_or_clean_up())
         try:
             await asyncio.shield(start)
         except asyncio.CancelledError:
             if asyncio.current_task().cancelling() == 0:
                 # Not this call: shutdown() cancelled the start before its first step.
-                raise RuntimeError("shutdown() was called while the backend was starting") from None
+                raise RuntimeError(_STOPPED_DURING_START) from None
             # This call was cancelled: cancel the start, which cleans up after itself, and wait for
             # that. A second cancel of this call ends the wait, not the cleanup. This call raises
             # CancelledError whatever the start's end: the start ends cancelled too.
             self._start_caller_cancelled = True
             start.cancel()
             await asyncio.wait([start])
-            if not start.cancelled():
-                start.exception()  # it ended before it saw the cancel: read its error, if any
+            if not start.cancelled() and start.exception() is not None:
+                _log_error_nobody_reads(start.exception())  # it ended before it saw the cancel
             if self.is_initialized:  # it had just finished: nobody gets this backend, so stop it
                 try:
                     await asyncio.shield(self._teardown_once())
@@ -549,8 +584,9 @@ class DragonVllmInferenceBackend(BaseBackend):
         waits for a ``destroy()`` under way (at most ``_DESTROY_TIMEOUT_S``) when it stopped in it.
 
         If the caller of ``initialize()`` was cancelled, this task ends cancelled after the cleanup,
-        whatever its error, which it logs: nobody would read it, and asyncio would log it as an
-        error (at the end of ``asyncio.run()`` too).
+        whatever its error: that caller raises ``CancelledError`` anyway, and asyncio would report
+        an error nobody read (at the end of ``asyncio.run()`` too). The error is logged, and kept for
+        the other calls that wait for this start (see ``_error_of()``).
         """
         self.inference_pipeline = None  # the pipeline of an earlier start was destroyed
         self._pipeline_thread = None
@@ -574,19 +610,29 @@ class DragonVllmInferenceBackend(BaseBackend):
                     pass  # this task or the cleanup was cancelled: the cleanup must still end
                 except Exception:
                     logger.exception("Cleaning up after the start failed")
+            stopped = self._stop_requested and isinstance(error, asyncio.CancelledError)
             if self._start_caller_cancelled:
+                if stopped:
+                    error = RuntimeError(_STOPPED_DURING_START)
+                elif not isinstance(error, asyncio.CancelledError):
+                    _log_error_nobody_reads(error)
                 if not isinstance(error, asyncio.CancelledError):
-                    logger.warning(
-                        f"The start whose caller was cancelled had failed: {error!r}",
-                        exc_info=error,
-                    )
+                    self._error_of_cancelled_start = (asyncio.current_task(), error)
                 raise asyncio.CancelledError
-            if self._stop_requested and isinstance(error, asyncio.CancelledError):
-                raise RuntimeError("shutdown() was called while the backend was starting") from None
+            if stopped:
+                raise RuntimeError(_STOPPED_DURING_START) from None
             raise
         finally:
             if self._start_task is asyncio.current_task():
                 self._start_task = None
+
+    def _error_of(self, start: asyncio.Task) -> Optional[BaseException]:
+        """The error a finished start ended with, or would have, had its caller not been cancelled;
+        None if it succeeded, or was cancelled with no error of its own."""
+        if not start.cancelled():
+            return start.exception()
+        kept = self._error_of_cancelled_start
+        return kept[1] if kept is not None and kept[0] is start else None
 
     def _teardown_once(self) -> asyncio.Task:
         """The teardown in progress, or a new one: one at a time, shared by every caller."""
@@ -629,12 +675,13 @@ class DragonVllmInferenceBackend(BaseBackend):
         try:
             await asyncio.wait_for(asyncio.shield(thread), _PIPELINE_START_WAIT_S)
         except TimeoutError:
+            # Its error, if any, is read here and logged by the thread (see _PipelineBuild).
+            thread.add_done_callback(lambda done: done.cancelled() or done.exception())
             if build.abandon():
                 logger.error(
                     f"The vLLM pipeline did not finish starting within {_PIPELINE_START_WAIT_S}s; "
                     "it will be destroyed when it does"
                 )
-                thread.add_done_callback(lambda done: done.cancelled() or done.exception())
                 return False
             # The thread ended just now (or raised TimeoutError itself): go on as if in time.
         except Exception:  # the start's error, already raised to the caller of initialize()
@@ -669,11 +716,11 @@ class DragonVllmInferenceBackend(BaseBackend):
         # Initialize pipeline
         logger.info("Initializing VLLM pipeline...")
 
-        build = self._pipeline_build = _PipelineBuild(config, input_queue)
+        loop = asyncio.get_running_loop()
+        build = self._pipeline_build = _PipelineBuild(config, input_queue, loop)
 
         # Run in thread pool to avoid blocking. A cancel cannot stop the thread: the shield keeps its
         # future, which the cleanup awaits before it destroys the pipeline.
-        loop = asyncio.get_running_loop()
         self._pipeline_thread = loop.run_in_executor(None, build.build)
         await asyncio.shield(self._pipeline_thread)
         self.inference_pipeline = build.pipeline
@@ -1423,6 +1470,7 @@ class DragonVllmInferenceBackend(BaseBackend):
         state["_teardown_task"] = None
         state["_pipeline_thread"] = None
         state["_pipeline_build"] = None  # holds a lock
+        state["_error_of_cancelled_start"] = None
         state["_destroy_ended"] = None
         state["_pending_requests"] = []
         state["_batch_lock"] = None
