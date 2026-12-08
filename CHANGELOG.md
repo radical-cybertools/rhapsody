@@ -52,6 +52,22 @@
   `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
   filters on `executable="None"` stops matching.
 
+- **`import rhapsody` broke Dragon's `multiprocessing` bridge** (#159) — `rhapsody.backends`
+  imported `DragonVllmInferenceBackend` with the package, and with it `dragon.ai.inference`,
+  whose `llm_engine.py` sets `DRAGON_PATCH_MP` to `""` at import. Processes a program then
+  started through Dragon's `multiprocessing` bridge lacked Dragon's start method and failed with
+  `ValueError: cannot find context for 'dragon'`. The vLLM backend now loads on first use (a
+  module `__getattr__`): `from rhapsody.backends import DragonVllmInferenceBackend` still works
+  and type checkers still see its type, but the name is no longer in `rhapsody.backends.__all__`.
+  `dir(rhapsody.backends)` lists it, so tools that read every listed name, such as `help()` and
+  `inspect.getmembers()`, load it. If it cannot be imported, `hasattr` returns `False`, `getattr`
+  with a default returns the default and `from rhapsody.backends import ...` raises
+  `ImportError`, as before; attribute access raises an `AttributeError` chained from the
+  `ImportError`. Importing the vLLM backend, or any module under `rhapsody.backends.ai` such as
+  `rhapsody.backends.ai.config`, still clears the variable, which is Dragon's to change; a
+  program that also starts processes through the bridge can set `DRAGON_PATCH_MP=True` again
+  after that import (see `docs/ai/index.md`).
+
 ## [0.8.0] 2026-11-29
 
 ### Added
