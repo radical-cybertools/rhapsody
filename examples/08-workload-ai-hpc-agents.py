@@ -144,11 +144,12 @@ async def main():
                     print(f"[{agent_id}] {turn.state}: {turn.get('exception')}", flush=True)
                     continue
                 result = turn.return_value  # RHAPSODY's TurnResult
-                usage = turn["usage"]
+                # Dragon reports no token counts (usage is None): count the model calls from the
+                # turn's assistant messages, one per call of a turn that ends.
+                calls = sum(m.get("role") == "assistant" for m in result.new_messages)
                 print(
                     f"[{agent_id} turn {result.turn}] {answer_text(turn.response)}\n"
-                    f"    tokens: {usage['prompt_tokens']} in, {usage['output_tokens']} out, "
-                    f"{usage['model_calls']} model call(s), {result.elapsed:.1f} s",
+                    f"    {calls} model call(s), {result.elapsed:.1f} s",
                     flush=True,
                 )
         # A plain AITask's response is a list: one answer per prompt.

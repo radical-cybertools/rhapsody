@@ -16,6 +16,15 @@
   - `start_agents` does not wait for a session to start: a session that fails while starting
     fails its agent's first turn, and the agent is then DEAD. `start_timeout` is unused.
   - `inference_backend` is optional when every agent gives its own `inference_queues`.
+  - A session that ends during a turn fails the turn with no `return_value`; before, the turn
+    had a `TurnResult` with `session_ended=True`. `model_client=` raises `TypeError`, and the
+    `model_client` property is gone.
+  - A session that fails while starting loses its error: Dragon's `start_agents` does not return
+    the start's task, so the first turn fails with the Batch runtime's message.
+  - The agent backend's Batch monitor logs the start tasks' completions, which it never
+    registered, at DEBUG, not WARNING: one per agent.
+  - The scale test's start time now times the submission of the starts only; a session's start
+    falls in its first turn.
 
 ### Added
 

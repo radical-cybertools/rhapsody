@@ -213,8 +213,9 @@ class TestMyAgentBackend(AgentBackendConformance):
 ```
 
 Some handles are optional. `unsupported` names the optional parts of the contract the engine
-does not implement, and the suite skips their checks: `"initial_messages"` (a starting history)
-and `"suspend"` (suspended turns, D3). The Dragon backend names both. `history(agent_id)` returns
+does not implement, and the suite skips their checks: `"initial_messages"` (a starting history),
+`"suspend"` (suspended turns, D3) and `"usage"` (token counts; the turns' `usage` is then None).
+The Dragon backend names all three. `history(agent_id)` returns
 the conversation the engine holds for an agent; the checks that compare conversations (a starting
 history kept as given, the round trip of `new_messages`) skip without it. An engine that suspends
 turns gives `suspend(prompt)`, which makes the turn with that prompt stop on two tool calls or

@@ -535,7 +535,10 @@ class AgentBackendConformance:
         result = first["return_value"]
         assert first["state"] == "DONE"
         assert first["response"] is None
-        assert tuple(first["usage"]) == USAGE_KEYS
+        if implements(engine, "usage"):
+            assert tuple(first["usage"]) == USAGE_KEYS
+        else:
+            assert first["usage"] is None
         assert (result.suspended, result.ok, result.session_ended) == (True, True, False)
         assert (result.answer, result.error) == (None, None)
         calls = result.pending_tool_calls

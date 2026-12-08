@@ -195,6 +195,10 @@ give it another map, set `DragonAgentOptions(inference_queues=...)`.
   to its end there. See [Inference Modes](../ai/index.md#inference-modes).
 - To send each host's agents to a pipeline on their own node, give each agent a map of its own,
   host by host. With one Batch runtime per node, the backend's map has that one host.
+- Dragon keeps one model client per `(pipeline, host)` in each process, made from the first agent
+  that asks for it. Agents whose maps differ need different `DragonAgentOptions.pipeline` names
+  (default `"default"`), as do the agents of two backends on one Batch runtime: otherwise later
+  agents use the first agent's client, and its queue, without an error.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
@@ -219,8 +223,9 @@ compete for the same pools.
   [MCP servers](#mcp-servers)).
 - **Results.** `response` is the answer, and `return_value` RHAPSODY's `TurnResult` (answer,
   error, `new_messages`, `elapsed`). Dragon's `TurnResult` has no token counts, so `usage` and
-  `TurnResult.usage` are None; an owner that needs the model calls counts the assistant messages
-  in `new_messages`, one per call. `session_ended` stays False: a session that ends fails the turn
+  `TurnResult.usage` are None. An owner that needs the model calls can count the assistant
+  messages in `new_messages`, one per call of a turn that ends: a lower bound, as a failed turn
+  returns no messages. `session_ended` stays False: a session that ends fails the turn
   instead (below). A turn
   that failed before it reached Dragon (refused, or queued when its agent stopped or died) has
   no `return_value`. `TurnResult.turn` counts from 0 at each start of the agent.
@@ -229,8 +234,7 @@ compete for the same pools.
 - **Uids.** A uid names one turn. The backend refuses a turn whose uid is still queued or running
   in it; a `Session` attaches such a repeat to the first turn instead of sending it. A `Session`
   remembers the last `retained_tasks` ended tasks (100,000 by default), and a repeat of one of
-  them gets its outcome: its state, `TurnResult` and `response`, or its failure. (Not
-  `task["usage"]`, which stays None on a repeat: read `return_value.usage`.) To run a turn again
+  them gets its outcome: its state, `TurnResult` and `response`, or its failure. To run a turn again
   on purpose, give it a new uid, for example a turn that failed because its agent stopped. Lower
   `retained_tasks` for long agent runs whose results are large.
 - **Resent turns.** A turn sent again runs again, as a new turn of the agent, model calls and
@@ -245,7 +249,7 @@ What ends a turn FAILED (`task["exception"]` is a `TaskExecutionError` with the 
 | The turn's `TurnResult` has an `error` (model error, `turn_timeout`, tool error) | the error | stays ALIVE |
 | Dragon's agent session ended during the turn | `agent '<id>' session ended: ...` | DEAD; its queued turns fail with the same message |
 | The agent's session on the Dragon Batch runtime raised or was cancelled by someone else, or the runtime was lost | `agent '<id>' session ended: ...` | DEAD; same |
-| The session was already closed when the turn was sent | `agent '<id>' session ended: <reason>` | DEAD; same |
+| The session was already closed when the turn was sent, as after a session that failed while starting | `agent '<id>' session ended: closed`, or Batch's own error | DEAD; same |
 | The agent was stopped with the turn queued, or still running at the stop deadline | `agent stopped` | STOPPED |
 | No `agent_id`; a uid still queued or running; `tool_results`; a prompt that is not one string; an unknown, DEAD or stopped agent | the reason | unchanged |
 
@@ -259,7 +263,10 @@ until shutdown, and their id may start again.
 - `start_agents(specs)` opens the sessions with Dragon's `start_agents`, which does not wait for a
   session to start: the agents are ALIVE at once, and their first turns wait behind their starts
   in the Batch runtime. A session that fails while starting fails its agent's first turn
-  (`session ended`), and the agent is then DEAD. `start_timeout` is accepted and unused. It
+  (`session ended`), and the agent is then DEAD. The start's own error is lost: Dragon's
+  `start_agents` does not return the task that started the session, so the turn's message is the
+  Batch runtime's (`closed`, or that the session has completed). `start_timeout` is accepted and
+  unused. It
   returns `{agent_id: exception}` for the agents that did not start, such as a spec Dragon refuses
   or a host missing from `inference_queues`, and an empty dict when all did; it does not raise for
   them. Two specs

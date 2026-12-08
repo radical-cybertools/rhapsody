@@ -377,6 +377,9 @@ class DragonAgentBackend(AgentBackend):
                 logger,
                 thread_name=f"dragon_agent_monitor_{self.name}",
                 report_cancel_errors=True,
+                # Dragon's start_agents primes each session with a task it does not return: its
+                # completion reaches this monitor unregistered, once per agent.
+                unregistered_level=logging.DEBUG,
             )
             monitor.start(loop, self._deliver, self._deliver_cancelled)
             owner.add_dependent(self)
