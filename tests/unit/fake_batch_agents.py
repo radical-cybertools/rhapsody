@@ -1,5 +1,9 @@
 """In-process fake of the Dragon Batch pieces DragonAgentBackend uses; no Dragon import.
 
+The agent pieces (``dragon.ai.agent.batch``): :func:`fake_start_agents` and :func:`fake_stop_agents`
+copy Dragon's ``start_agents`` and ``stop_agents`` (``session.py``), and :func:`fake_agent_session`
+stands in for Dragon's ``agent_session``.
+
 It copies the behaviours of ``dragon.workflows.batch`` (``lux-integration`` @ 7c1f1abc7) that the
 agent backend depends on; each one names the place in ``batch.py`` it copies:
 
@@ -33,8 +37,6 @@ from dataclasses import field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
-from rhapsody.backends.agents._experimental import UsageRecorder
 
 
 class FakeTaskCancelledError(Exception):
@@ -164,7 +166,9 @@ class FakeGenerator:
         with self._lock:
             self.submitted.append(task)
             self.sent_values.append(value)
-            outstanding = sum(not t.done for t in self.submitted)
+            # Turns only: Dragon's start_agents primes a session without waiting, so a first turn
+            # may be submitted while the priming (value None) is still running.
+            outstanding = sum(not t.done and t.value is not None for t in self.submitted)
             self.max_outstanding = max(self.max_outstanding, outstanding)
         self._inbox.put(task)
         return task
@@ -470,26 +474,20 @@ class FakeTurnResult:
 
 
 class FakeAgentRuntime:
-    """Stands in for ``AgentRuntime``: the class-level factory hook and the process's runtime."""
+    """Stands in for ``AgentRuntime``: one runtime per process, shared by its agent sessions."""
 
     _current = None
-    installed: list = []
     lock = threading.Lock()
 
     @classmethod
     def reset(cls) -> None:
         cls._current = None
-        cls.installed = []
-
-    @classmethod
-    def set_factories(cls, *, llm_factory=None, mcp_factory=None, hostname_fn=None):
-        cls.installed.append(llm_factory)
 
     @classmethod
     def acquire(cls):
         with cls.lock:
             if cls._current is None:
-                cls._current = SimpleNamespace(_llm_factory=cls.installed[-1], refs=0)
+                cls._current = SimpleNamespace(refs=0)
             cls._current.refs += 1
             return cls._current
 
@@ -526,7 +524,6 @@ def fake_agent_session(hooks: TurnHooks):
         if spec.agent_id in hooks.fail_start:
             raise RuntimeError(f"agent {spec.agent_id} cannot start")
         FakeAgentRuntime.acquire()
-        recorder = UsageRecorder.get()
         turn = 0
         dead = False
         try:
@@ -542,7 +539,6 @@ def fake_agent_session(hooks: TurnHooks):
                 if message in hooks.inner_death:
                     dead = True
                     raise RuntimeError("agent runtime is closed")
-                recorder.record(spec.agent_id, 10, 5, 2)
                 error = hooks.errors.get(message)
                 answer = None if error else f"{spec.agent_id} re: {message}"
                 new = list(hooks.new_messages.get(message, ()))
@@ -553,3 +549,35 @@ def fake_agent_session(hooks: TurnHooks):
             FakeAgentRuntime.release()
 
     return agent_session
+
+
+def fake_start_agents(agent_session):
+    """Dragon's ``start_agents`` (``session.py``), running ``agent_session`` as the body: one Batch
+    generator session per spec, named ``agent:<id>``, primed with ``send(None)`` without waiting."""
+
+    def start_agents(batch, specs, *, io_bound: bool = True) -> dict:
+        sessions: dict = {}
+        for spec in specs:
+            if spec.agent_id in sessions:
+                raise ValueError(f"duplicate agent_id {spec.agent_id!r}")
+            options = batch.options(name=f"agent:{spec.agent_id}", io_bound=io_bound)
+            session = options.generator(agent_session, spec)
+            session.send(None)
+            sessions[spec.agent_id] = session
+        return sessions
+
+    return start_agents
+
+
+def fake_stop_agents(sessions, timeout: float | None = None) -> dict:
+    """Dragon's ``stop_agents`` (``session.py``): cancel each session, collect the errors."""
+    errors: dict = {}
+    for agent_id, session in sessions.items():
+        try:
+            if timeout is None:
+                session.cancel()
+            else:
+                session.cancel(timeout=timeout)
+        except Exception as exc:
+            errors[agent_id] = exc
+    return errors

@@ -1,10 +1,13 @@
 """Dragon agent backend: Dragon agents whose turns are RHAPSODY tasks (experimental).
 
-The first engine of the agent contract (:mod:`rhapsody.backends.agents.contract`). Each agent
-(``dragon.ai.agent.batch``) is one generator session on the Dragon Batch runtime, opened on a
-cloned handle of a :class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch
-runtime, so agents share the allocation with that backend's functions and MPI jobs. A turn is an
-``AITask`` with ``agent_id`` set; its ``prompt`` is the one message sent to the agent.
+The first engine of the agent contract (:mod:`rhapsody.backends.agents.contract`). The agents
+are Dragon's own (``dragon.ai.agent.batch``): the backend starts them with Dragon's
+``start_agents``, on a cloned handle of a
+:class:`~rhapsody.backends.execution.dragon.DragonExecutionBackend`'s Batch runtime, so agents
+share the allocation with that backend's functions and MPI jobs. Each agent is one Batch generator
+session running Dragon's ``agent_session``, with Dragon's own model client. A turn is an ``AITask``
+with ``agent_id`` set; its ``prompt`` is the one message the backend sends to the session, and
+Dragon's ``stop_agents`` ends the sessions.
 
 The backend takes RHAPSODY's ``AgentSpec`` and returns RHAPSODY's ``TurnResult``. It builds
 Dragon's own ``AgentSpec`` in the client when an agent starts, and only that spec goes to the Batch
@@ -24,7 +27,6 @@ import inspect
 import itertools
 import logging
 import math
-import os
 import shutil
 import time
 from collections import deque
@@ -38,16 +40,9 @@ from rhapsody.api.errors import BackendError
 from rhapsody.api.errors import TaskExecutionError
 
 from ..execution._batch_monitor import BatchMonitor
-from ._experimental import DEFAULT_FACTORY
-from ._experimental import FLEET_FACTORY
-from ._experimental import ModelClientConfig
-from ._experimental import TurnUsage
-from ._experimental import client_agent_session
-from ._experimental import placeholder_queues
 from .config import AgentSpec
 from .config import MCPServer
 from .config import TurnResult
-from .contract import USAGE_KEYS
 from .contract import AgentBackend
 from .contract import AgentState
 
@@ -82,8 +77,9 @@ class DragonAgentOptions:
 
     Args:
         inference_queues: Hostname -> input queue of the inference pipeline on that node, for
-            every host of the Dragon Batch runtime; ``None`` means the backend's
-            :meth:`DragonAgentBackend.inference_queues`.
+            every host of the Dragon Batch runtime: Dragon's ``AgentSpec.inference_queues``. An
+            agent's model calls go to the queue of the node its session runs on. ``None`` means
+            the backend's :meth:`DragonAgentBackend.inference_queues`.
         pipeline: Name of the inference pipeline mapping; agents with one name share one model
             client per process.
         memory: Dragon's ``MemoryConfig``, a memory strategy applied within each turn.
@@ -116,11 +112,19 @@ class DragonAgentOptions:
 
 
 def _dragon_types() -> SimpleNamespace:
-    """Dragon's ``AgentSpec`` and ``MCPServerConfig``, imported on use (tests replace this)."""
+    """Dragon's ``AgentSpec``, ``MCPServerConfig``, ``start_agents`` and ``stop_agents``, imported
+    on use (tests replace this)."""
     from dragon.ai.agent.batch import AgentSpec as DragonAgentSpec
+    from dragon.ai.agent.batch import start_agents
+    from dragon.ai.agent.batch import stop_agents
     from dragon.ai.agent.config import MCPServerConfig
 
-    return SimpleNamespace(AgentSpec=DragonAgentSpec, MCPServerConfig=MCPServerConfig)
+    return SimpleNamespace(
+        AgentSpec=DragonAgentSpec,
+        MCPServerConfig=MCPServerConfig,
+        start_agents=start_agents,
+        stop_agents=stop_agents,
+    )
 
 
 def _mcp_server_config(
@@ -148,16 +152,15 @@ def _mcp_server_config(
 class _Agent:
     """One agent's record; touched on the event loop only."""
 
-    __slots__ = ("agent_id", "state", "session", "queue", "in_flight", "cause", "started")
+    __slots__ = ("agent_id", "state", "session", "queue", "in_flight", "cause")
 
     def __init__(self, agent_id: str) -> None:
         self.agent_id = agent_id
         self.state = AgentState.STARTING
         self.session: Any = None  # the BatchGenerator, until the session is closed
         self.queue: deque[str] = deque()  # uids of turns accepted, not yet sent
-        self.in_flight: str | None = None  # monitor key of the priming or the turn in Dragon
+        self.in_flight: str | None = None  # monitor key of the turn in Dragon
         self.cause: str | None = None  # why it is DEAD
-        self.started: asyncio.Future | None = None  # resolved with None or the start error
 
 
 def _clone_batch(batch: Any) -> Any:
@@ -174,13 +177,6 @@ def _after_prompt(messages: Any, prompt: str) -> list[dict[str, Any]]:
     if isinstance(first, dict) and first.get("role") == "user" and first.get("content") == prompt:
         return messages[1:]
     return messages
-
-
-def _usage(usage: TurnUsage | None) -> dict[str, Any] | None:
-    """A turn's usage as the contract's ``usage`` dict (:data:`USAGE_KEYS`)."""
-    if usage is None:
-        return None
-    return {key: getattr(usage, key) for key in USAGE_KEYS}
 
 
 def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
@@ -218,10 +214,13 @@ class DragonAgentBackend(AgentBackend):
     RHAPSODY's ``AgentSpec``, with Dragon-only settings in :class:`DragonAgentOptions`, and a turn
     it ran returns RHAPSODY's ``TurnResult`` as ``return_value``. The backend clones the handle of
     the Dragon Batch runtime that ``execution_backend`` holds and registers itself as that
-    backend's dependent, so the owner shuts it down before it closes its Batch runtime. Each agent
-    is one Batch runtime generator session running :func:`~rhapsody.backends.agents._experimental.
-    client_agent_session`, with its output sent to ``os.devnull``. A turn is an ``AITask`` with
-    ``agent_id`` set and ``backend`` naming this backend.
+    backend's dependent, so the owner shuts it down before it closes its Batch runtime. Dragon's
+    ``start_agents`` starts each agent as one Batch runtime generator session running Dragon's
+    ``agent_session``, with Dragon's own model client: its queue proxy on the inference queue that
+    the agent's ``inference_queues`` give for the node the session runs on. A turn is an ``AITask``
+    with ``agent_id`` set and ``backend`` naming this backend; it is sent to the session with
+    ``send``, and Dragon's ``stop_agents`` ends sessions. Dragon's turn results carry no token
+    counts, so a turn's ``usage`` is None.
 
     One turn per agent is in Dragon at a time: later turns of the same agent wait here, in submit
     order, and are sent when the previous one ends. Agents run in parallel with each other. So a
@@ -230,7 +229,9 @@ class DragonAgentBackend(AgentBackend):
     A turn ends DONE when the agent answered, and FAILED (``task["exception"]`` set) when the
     turn reported an error, the agent's session ended, or the agent was stopped. A single turn
     cannot be cancelled: Dragon cancels whole sessions only, so :meth:`cancel_task` returns False
-    and :meth:`stop_agents` is the way to end an agent.
+    and :meth:`stop_agents` is the way to end an agent. Dragon's ``start_agents`` does not wait
+    for a session to start: an agent whose session fails while starting is ALIVE until its first
+    turn, which then fails with the session's end, and the agent is DEAD.
 
     Construct it, then ``await`` it::
 
@@ -244,28 +245,25 @@ class DragonAgentBackend(AgentBackend):
     Args:
         name: The backend's name; turns name it in ``backend``.
         execution_backend: The ``DragonExecutionBackend`` whose Batch runtime the agents run on.
-        inference_backend: With the default model client, the inference backend whose
-            ``input_queue()`` the agents send their model calls to. It must accept single
-            requests through ``input_queue()``. Use ``DragonVllmInferenceBackend`` in async
-            streaming (``ModelConfig(use_async_streaming=True)`` with
-            ``BatchingConfig(enabled=False)``): it runs the calls concurrently and cancels on the
-            worker a call that ``turn_timeout`` ends. Dynamic batching
-            (``BatchingConfig(batch_type='dynamic')``) also works but cannot cancel a call.
-        model_client: Which model client the agents use; ``None`` means the default client,
-            Dragon's queue proxy. With the fleet client, ``options["hosts"]`` defaults to the
-            Batch runtime's hosts.
+        inference_backend: The inference backend whose ``input_queue()`` every host gets in
+            :meth:`inference_queues`, for agents whose options give no ``inference_queues`` of
+            their own; ``None`` if every agent gives its own. It must accept single requests
+            through ``input_queue()``. Use ``DragonVllmInferenceBackend`` in async streaming
+            (``ModelConfig(use_async_streaming=True)`` with ``BatchingConfig(enabled=False)``): it
+            runs the calls concurrently and cancels on the worker a call that ``turn_timeout``
+            ends. Dynamic batching (``BatchingConfig(batch_type='dynamic')``) also works but
+            cannot cancel a call.
         io_bound: Run the sessions as Batch runtime ``io_bound`` generators (a running turn holds
             an I/O slot, not a core).
-        start_timeout: Seconds :meth:`start_agents` waits for the agents to start; ``None``
-            waits as long as it takes.
+        start_timeout: Kept for callers of earlier versions, and checked; unused, since Dragon's
+            ``start_agents`` returns without waiting for the sessions to start.
         stop_timeout: Default seconds :meth:`stop_agents` and :meth:`shutdown` let running turns
             finish.
         join_timeout: Seconds the cloned handle's ``join()`` may take at shutdown.
 
     Raises:
         TypeError: If ``execution_backend`` has no ``batch`` or no ``add_dependent()``.
-        ValueError: If the default client has no ``inference_backend``, or a timeout is not a
-            finite number > 0.
+        ValueError: If a timeout is not a finite number > 0.
     """
 
     # Seconds shutdown() waits for the monitor thread to exit once told to stop.
@@ -284,7 +282,6 @@ class DragonAgentBackend(AgentBackend):
         *,
         execution_backend: Any,
         inference_backend: Any = None,
-        model_client: ModelClientConfig | None = None,
         io_bound: bool = True,
         start_timeout: float | None = None,
         stop_timeout: float = 30.0,
@@ -298,12 +295,6 @@ class DragonAgentBackend(AgentBackend):
                 "execution_backend must be a DragonExecutionBackend: it needs a .batch and "
                 "add_dependent()"
             )
-        config = model_client if model_client is not None else ModelClientConfig()
-        if config.factory == DEFAULT_FACTORY and inference_backend is None:
-            raise ValueError(
-                "the default model client needs inference_backend: the agents send their model "
-                "calls to its input_queue()"
-            )
         if start_timeout is not None:
             _check_timeout("start_timeout", start_timeout)
         _check_timeout("stop_timeout", stop_timeout)
@@ -311,7 +302,6 @@ class DragonAgentBackend(AgentBackend):
 
         self._execution_backend = execution_backend
         self._inference_backend = inference_backend
-        self._model_client = config
         self.io_bound = io_bound
         self.start_timeout = start_timeout
         self.stop_timeout = stop_timeout
@@ -328,11 +318,13 @@ class DragonAgentBackend(AgentBackend):
         self._default_queues: dict[str, Any] | None = None
         self._monitor: BatchMonitor | None = None
         self._join_failed = False
+        # Dragon's stop_agents, kept from the first start: the sessions it made are closed with it.
+        self._stop_sessions: Any = None
 
         self._agents: dict[str, _Agent] = {}
         # uid -> (task, agent) for every turn accepted and not yet ended (queued or in Dragon).
         self._turns: dict[str, tuple[dict, _Agent]] = {}
-        # Monitor key -> (agent, uid); uid None is a priming. Keys are never reused, so a late
+        # Monitor key -> (agent, uid) of each turn in Dragon. Keys are never reused, so a late
         # completion of an abandoned turn cannot be taken for a new turn with the same uid.
         self._in_flight: dict[str, tuple[_Agent, str | None]] = {}
         self._keys = itertools.count()
@@ -378,13 +370,8 @@ class DragonAgentBackend(AgentBackend):
             hosts = tuple(
                 sorted({topology.scheduler_hostname, *topology.manager_hostnames, *pool_hosts})
             )
-            config = self._model_client
-            if config.factory == DEFAULT_FACTORY:
+            if self._inference_backend is not None:
                 self._input_queue = self._inference_backend.input_queue()
-            elif config.factory == FLEET_FACTORY and "hosts" not in config.options:
-                self._model_client = dataclasses.replace(
-                    config, options={**config.options, "hosts": list(hosts)}
-                )
             monitor = BatchMonitor(
                 clone,
                 logger,
@@ -423,11 +410,6 @@ class DragonAgentBackend(AgentBackend):
         return self._hosts
 
     @property
-    def model_client(self) -> ModelClientConfig:
-        """The model client configuration the agents' sessions use."""
-        return self._model_client
-
-    @property
     def agents(self) -> dict[str, AgentState]:
         """A copy of every agent's state; DEAD and STOPPED agents stay until shutdown."""
         return {agent_id: agent.state for agent_id, agent in self._agents.items()}
@@ -440,29 +422,38 @@ class DragonAgentBackend(AgentBackend):
     def inference_queues(self) -> dict[str, Any]:
         """The default ``DragonAgentOptions.inference_queues``: one entry per host.
 
-        With the default client, every host of the Dragon Batch runtime gets the inference backend's
-        ``input_queue()``; Dragon's queues can be reached from every node. With any other client,
-        every host gets a placeholder the client does not read.
+        Every host of the Dragon Batch runtime gets the inference backend's ``input_queue()``;
+        Dragon's queues can be reached from every node. To send each node's model calls to a
+        pipeline on that node, give each agent ``DragonAgentOptions.inference_queues`` instead.
+
+        Raises:
+            ValueError: If the backend has no ``inference_backend``.
         """
-        if self._model_client.factory == DEFAULT_FACTORY:
-            return dict.fromkeys(self._hosts, self._input_queue)
-        return placeholder_queues(list(self._hosts))
+        if self._inference_backend is None:
+            raise ValueError(
+                f"agent backend {self.name!r} has no inference_backend: give each agent "
+                "DragonAgentOptions.inference_queues"
+            )
+        return dict.fromkeys(self._hosts, self._input_queue)
 
     async def start_agents(self, specs: Iterable[AgentSpec]) -> dict[str, BaseException]:
-        """Start one session per spec and wait until each has started or failed.
+        """Start one session per spec with Dragon's ``start_agents``.
 
-        Each spec is mapped to Dragon's ``AgentSpec`` here, in the client. An agent fails to
-        start when:
+        Each spec is mapped to Dragon's ``AgentSpec`` here, in the client. Dragon's
+        ``start_agents`` returns without waiting for the session to start, so a started agent is
+        ALIVE at once; if its session fails while starting, its first turn fails with the
+        session's end. An agent fails to start when:
 
         - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
         - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
         - it has ``initial_messages``, which Dragon cannot take yet (``NotImplementedError``, D5);
         - it sets ``reply_format_prompt`` or ``chat_template_kwargs`` and the installed Dragon's
           ``AgentSpec`` has no such field (``NotImplementedError``, D5);
+        - it has no inference queues: its options give none and the backend has no
+          ``inference_backend`` (``ValueError``);
         - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
-        - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), Dragon
-          refuses the session, or the session raises while starting;
-        - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
+        - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), or Dragon's
+          ``start_agents`` refuses the session.
 
         A DEAD or STOPPED agent's id may start again.
 
@@ -484,30 +475,13 @@ class DragonAgentBackend(AgentBackend):
         specs = self._check_specs(specs)
 
         failures: dict[str, BaseException] = {}
-        starting: list[_Agent] = []
         for count, spec in enumerate(specs, 1):
             try:
-                starting.append(self._start_one(spec))
+                self._start_one(spec)
             except Exception as exc:
                 failures[spec.agent_id] = exc
             if count % self._START_CHUNK == 0:
                 await asyncio.sleep(0)
-
-        if starting:
-            await asyncio.wait([agent.started for agent in starting], timeout=self.start_timeout)
-            late = []
-            for agent in starting:
-                if agent.started.done():
-                    error = agent.started.result()
-                    if error is not None:
-                        failures[agent.agent_id] = error
-                else:
-                    failures[agent.agent_id] = TimeoutError(
-                        f"agent {agent.agent_id!r} did not start within {self.start_timeout} s"
-                    )
-                    late.append(agent)
-            if late:
-                await self._stop(late, self.stop_timeout)
 
         for agent_id, error in failures.items():
             logger.error(
@@ -642,7 +616,7 @@ class DragonAgentBackend(AgentBackend):
 
     # ------------------------------------------------------------------ start
 
-    def _to_dragon_spec(self, spec: AgentSpec) -> Any:
+    def _to_dragon_spec(self, spec: AgentSpec, dragon: SimpleNamespace) -> Any:
         """Dragon's ``AgentSpec`` for ``spec``; raise, for this agent, what Dragon cannot take."""
         agent_id = spec.agent_id
         options = spec.options if spec.options is not None else DragonAgentOptions()
@@ -660,13 +634,12 @@ class DragonAgentBackend(AgentBackend):
         queues = options.inference_queues
         if queues is None:
             if self._default_queues is None:
-                self._default_queues = self.inference_queues()
+                self._default_queues = self.inference_queues()  # ValueError without a backend
             queues = self._default_queues
         missing = [host for host in self._hosts if queues.get(host) is None]
         if missing:
             raise LookupError(f"agent {agent_id!r} has no inference queue for hosts {missing}")
 
-        dragon = _dragon_types()
         kwargs: dict[str, Any] = {}
         if options.runtime is not None:  # else Dragon's own default RuntimeOptions()
             kwargs["runtime"] = options.runtime
@@ -706,46 +679,28 @@ class DragonAgentBackend(AgentBackend):
         )
 
     def _start_one(self, spec: AgentSpec) -> _Agent:
-        """Open one agent's session and send its priming; raise if it cannot."""
+        """Start one agent's session with Dragon's ``start_agents``; raise if it cannot."""
         agent_id = spec.agent_id
         old = self._agents.get(agent_id)
         if old is not None and old.state in _LIVE:
             raise ValueError(f"duplicate agent_id {agent_id!r}: that agent is {old.state.value}")
-        dragon_spec = self._to_dragon_spec(spec)
+        dragon = _dragon_types()
+        dragon_spec = self._to_dragon_spec(spec, dragon)
+        self._stop_sessions = dragon.stop_agents
 
         agent = _Agent(agent_id)
         self._agents[agent_id] = agent  # replaces a DEAD or STOPPED record
         try:
-            session = self._batch.options(
-                name=f"agent:{agent_id}",
-                io_bound=self.io_bound,
-                stdout=os.devnull,
-                stderr=os.devnull,
-            ).generator(client_agent_session, dragon_spec, self._model_client)
-            priming = session.send(None)
+            # One spec a call, so that a refused session fails its own agent only.
+            sessions = dragon.start_agents(self._batch, [dragon_spec], io_bound=self.io_bound)
+            session = sessions[agent_id]
         except Exception as exc:
             agent.state = AgentState.DEAD
             agent.cause = f"did not start: {type(exc).__name__}: {exc}"
             raise
         agent.session = session
-        agent.started = self._loop.create_future()
-        key = f"{self.name}:prime:{agent_id}:{next(self._keys)}"
-        agent.in_flight = key
-        self._in_flight[key] = (agent, None)
-        self._monitor.register(priming, key, read_logs=False)
+        agent.state = AgentState.ALIVE
         return agent
-
-    def _primed(self, agent: _Agent, error: BaseException | None) -> None:
-        if error is None:
-            if agent.state is AgentState.STARTING:
-                agent.state = AgentState.ALIVE
-        elif agent.state in (AgentState.STARTING, AgentState.STOPPING):
-            text = f"{type(error).__name__}: {error}"
-            self._agent_died(
-                agent, f"did not start: {text}", f"agent {agent.agent_id!r} did not start: {text}"
-            )
-        if agent.started is not None and not agent.started.done():
-            agent.started.set_result(error)
 
     # ------------------------------------------------------------------ turns
 
@@ -793,10 +748,9 @@ class DragonAgentBackend(AgentBackend):
         try:
             invocation = agent.session.send(task["prompt"])
         except StopIteration:
-            reason = getattr(agent.session, "_terminal_reason", None) or "closed"
-            message = f"agent {agent.agent_id!r} session ended: {reason}"
+            message = f"agent {agent.agent_id!r} session ended: closed"
             self._fail_turn(uid, message)
-            self._agent_died(agent, f"session ended: {reason}", message)
+            self._agent_died(agent, "session ended: closed", message)
             return
         except Exception as exc:
             message = f"agent {agent.agent_id!r}: cannot submit turn: {exc}"
@@ -832,36 +786,29 @@ class DragonAgentBackend(AgentBackend):
                 self._agent_died(agent, f"session ended: {text}", message, result)
             return
 
-        # Build the whole result first: a result of another shape raises here, with the turn still
-        # tracked, and _deliver then fails it.
-        dragon_result = result.result
+        # Dragon's TurnResult. Build the whole result first: a result of another shape raises here,
+        # with the turn still tracked, and _deliver then fails it. A failed turn does not end
+        # Dragon's session; a session that ends raises instead (above).
         turn_result = TurnResult(
             agent_id=agent.agent_id,
-            turn=dragon_result.turn,
-            answer=dragon_result.answer,
-            error=dragon_result.error,
-            new_messages=_after_prompt(dragon_result.new_messages, task["prompt"]),
-            elapsed=dragon_result.elapsed,
-            usage=_usage(result.usage),
-            session_ended=result.session_ended,
+            turn=result.turn,
+            answer=result.answer,
+            error=result.error,
+            new_messages=_after_prompt(result.new_messages, task["prompt"]),
+            elapsed=result.elapsed,
+            usage=None,  # Dragon's TurnResult has no token counts
         )
         turn_error = turn_result.error
         del self._turns[uid]
         task["return_value"] = turn_result
         task["response"] = turn_result.answer
-        task["usage"] = turn_result.usage
+        task["usage"] = None
         if turn_error is None:
             self._callback_func(task, "DONE")
             return
         task["exception"] = TaskExecutionError(uid, turn_error)
         task["stderr"] = turn_error
         self._callback_func(task, "FAILED")
-        if turn_result.session_ended and agent.state is AgentState.ALIVE:
-            self._agent_died(
-                agent,
-                f"session ended: {turn_error}",
-                f"agent {agent.agent_id!r} session ended: {turn_error}",
-            )
 
     def _fail_turn(self, uid: str, message: str, cause: BaseException | None = None) -> None:
         """End a turn FAILED with ``TaskExecutionError(uid, message)``; no-op if it ended."""
@@ -896,19 +843,23 @@ class DragonAgentBackend(AgentBackend):
             closer.add_done_callback(self._closers.discard)
 
     async def _close_dead_session(self, agent_id: str, session: Any) -> None:
-        """Close a dead agent's session off the loop (a no-op if Dragon has closed it)."""
+        """Close a dead agent's session with Dragon's ``stop_agents``, off the loop (a no-op if
+        Dragon has closed it)."""
+        stop = self._stop_sessions
         try:
-            await asyncio.to_thread(session.cancel, self.stop_timeout)
+            errors = await asyncio.to_thread(stop, {agent_id: session}, self.stop_timeout)
         except Exception as exc:
+            errors = {agent_id: exc}
+        for error in errors.values():
             logger.warning(
-                f"Session of dead agent {agent_id!r} did not close ({type(exc).__name__}: {exc}); "
-                "the Batch handle's join closes it"
+                f"Session of dead agent {agent_id!r} did not close "
+                f"({type(error).__name__}: {error}); the Batch handle's join closes it"
             )
 
     # ------------------------------------------------------------------ monitor deliveries
 
     def _deliver(self, completions: list) -> None:
-        """Completions of primings and turns; runs on the event loop."""
+        """Completions of turns; runs on the event loop."""
         for key, result, traceback, raised, _stdout, _stderr in completions:
             entry = self._in_flight.pop(key, None)
             if entry is None:
@@ -916,14 +867,10 @@ class DragonAgentBackend(AgentBackend):
             agent, uid = entry
             agent.in_flight = None
             try:
-                if uid is None:
-                    self._primed(agent, result if raised else None)
-                else:
-                    self._turn_ended(agent, uid, result, traceback, raised)
+                self._turn_ended(agent, uid, result, traceback, raised)
             except Exception as exc:
                 logger.exception(f"Agent backend {self.name!r}: cannot map the result of {key}")
-                if uid is not None:
-                    self._fail_turn(uid, f"cannot read the turn's result: {exc}", exc)
+                self._fail_turn(uid, f"cannot read the turn's result: {exc}", exc)
             self._in_flight_ended(agent)
 
     def _deliver_cancelled(self, cancelled: list) -> None:
@@ -935,9 +882,7 @@ class DragonAgentBackend(AgentBackend):
             agent, uid = entry
             agent.in_flight = None
             text = str(error) or "session cancelled"
-            if uid is None:
-                self._primed(agent, error)
-            elif agent.state is AgentState.STOPPING:
+            if agent.state is AgentState.STOPPING:
                 self._fail_turn(uid, "agent stopped", error)
             else:
                 message = f"agent {agent.agent_id!r} session ended: {text}"
@@ -989,13 +934,8 @@ class DragonAgentBackend(AgentBackend):
             agent.in_flight = None
             _, uid = self._in_flight.pop(key)
             self._monitor.discard(key)
-            if uid is not None:
-                abandoned.append(uid)
-                self._fail_turn(uid, "agent stopped")
-            elif not agent.started.done():
-                agent.started.set_result(
-                    RuntimeError(f"agent {agent.agent_id!r} was stopped before it started")
-                )
+            abandoned.append(uid)
+            self._fail_turn(uid, "agent stopped")
         if abandoned:
             logger.warning(
                 f"Agent backend {self.name!r}: {len(abandoned)} turn(s) still running at the stop "
@@ -1005,7 +945,8 @@ class DragonAgentBackend(AgentBackend):
         sessions = [(agent.agent_id, agent.session) for agent in owned if agent.session is not None]
         errors: dict[str, BaseException] = {}
         if sessions:
-            errors = await asyncio.to_thread(self._cancel_sessions, sessions, deadline)
+            stop = self._stop_sessions
+            errors = await asyncio.to_thread(self._cancel_sessions, stop, sessions, deadline)
         for agent in owned:
             agent.session = None
             if agent.state is AgentState.STOPPING:
@@ -1019,13 +960,14 @@ class DragonAgentBackend(AgentBackend):
 
     @staticmethod
     def _cancel_sessions(
-        sessions: list[tuple[str, Any]], deadline: float
+        stop: Any, sessions: list[tuple[str, Any]], deadline: float
     ) -> dict[str, BaseException]:
-        """Close sessions one after another within ``deadline``; runs in a worker thread."""
+        """Close sessions one after another with Dragon's ``stop_agents``, each with what is left of
+        ``deadline``; runs in a worker thread."""
         errors: dict[str, BaseException] = {}
         for agent_id, session in sessions:
             try:
-                session.cancel(timeout=max(0.0, deadline - time.monotonic()))
+                errors.update(stop({agent_id: session}, max(0.0, deadline - time.monotonic())))
             except Exception as exc:
                 errors[agent_id] = exc
         return errors

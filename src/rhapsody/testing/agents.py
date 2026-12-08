@@ -109,7 +109,8 @@ class AgentEngine(Protocol):
 
     #: The optional parts of the contract the engine does not implement; the suite skips their
     #: checks. ``"initial_messages"``: it refuses a starting history (D5). ``"suspend"``: it never
-    #: ends a turn suspended on tool calls (D3).
+    #: ends a turn suspended on tool calls (D3). ``"usage"``: it reports no token counts, so a
+    #: turn's ``usage`` is None.
     unsupported: frozenset[str]
 
     def history(self, agent_id: str) -> list[dict]:
@@ -316,7 +317,10 @@ class AgentBackendConformance:
             False,
         )
         assert task["response"] == result.answer == engine.answer("a0", "hello")
-        assert tuple(task["usage"]) == USAGE_KEYS
+        if implements(engine, "usage"):
+            assert tuple(task["usage"]) == USAGE_KEYS
+        else:
+            assert task["usage"] is None
         assert result.usage == task["usage"]
         # new_messages start after the prompt: an owner keeps the prompt itself.
         prompt = {"role": "user", "content": "hello"}
