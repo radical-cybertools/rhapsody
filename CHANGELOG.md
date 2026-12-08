@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **`DragonAgentBackend` runs agents through Dragon's own agent batch API** (experimental). It
+  starts each agent with `dragon.ai.agent.batch.start_agents`, sends turns with the session's
+  `send`, and stops agents with `stop_agents`. The agents use Dragon's own model client on the
+  input queue their `inference_queues` give for their node. The backend no longer installs a client
+  with `AgentRuntime.set_factories`, reads Dragon's private fields, or runs its own session
+  wrapper (`_experimental.client_agent_session`), and it takes no `model_client`.
+  - A turn's `usage` and `TurnResult.usage` are None: Dragon's `TurnResult` has no token counts.
+    The conformance suite takes `"usage"` as an optional part an engine may name in
+    `AgentEngine.unsupported`.
+  - `start_agents` does not wait for a session to start: a session that fails while starting
+    fails its agent's first turn, and the agent is then DEAD. `start_timeout` is unused.
+  - `inference_backend` is optional when every agent gives its own `inference_queues`.
+
 ### Added
 
 - **`DragonAgentOptions.reply_format_prompt` and `chat_template_kwargs`** (experimental). Two
