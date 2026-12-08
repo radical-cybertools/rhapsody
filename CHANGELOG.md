@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
+  `function=` also stores `executable=None`, and the telemetry label took the executable whenever
+  the key was present. Every function task's events, task spans and task metrics carried
+  `executable="None"`. The label now skips a `None` executable and uses the function's name (the
+  class name for a callable instance), as it already did for task dicts without an `executable`
+  key. So the task metrics now have one series per function name instead of a single
+  `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
+  filters on `executable="None"` stops matching.
+
 - **`import rhapsody` broke Dragon's `multiprocessing` bridge** (#159) — `rhapsody.backends`
   imported `DragonVllmInferenceBackend` with the package, and with it `dragon.ai.inference`,
   whose `llm_engine.py` sets `DRAGON_PATCH_MP` to `""` at import. Processes a program then
