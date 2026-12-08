@@ -6,9 +6,12 @@ backend.
 """
 
 import asyncio
+import functools
+import gc
 import logging
 import os
 import time
+import weakref
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -18,6 +21,7 @@ import pytest
 from rhapsody import ComputeTask
 from rhapsody.api import Session
 from rhapsody.api import TaskStateManager
+from rhapsody.api.errors import BackendError
 from rhapsody.backends import ConcurrentExecutionBackend
 
 
@@ -351,17 +355,229 @@ async def test_waiting_on_an_ended_task_keeps_no_future(backend, session):
 
 
 @pytest.mark.asyncio
-async def test_a_failed_submit_forgets_its_tasks(backend, session):
+async def test_a_failed_routing_releases_its_tasks(backend, session):
     good = ComputeTask(uid="sim-1", function=double, args=(2,))
     bad = ComputeTask(uid="sim-2", function=double, args=(2,), backend="nowhere")
     with pytest.raises(ValueError, match="not found in Session"):
         await session.submit_tasks([good, bad])
     assert backend.received == []
+    assert session._state_manager._running == {}
 
     again = ComputeTask(uid="sim-1", function=double, args=(2,))
     await session.submit_tasks([again])
     assert backend.received == [again]
     assert backend.received[0] is again
+
+    # The released task keeps its future: the task that took its uid settles it, as on main.
+    backend.report(again, "DONE", return_value=4)
+    assert await asyncio.wait_for(good, timeout=1) is again
+
+
+class GatedBackend(RecordingBackend):
+    """A recording backend that can reject a submission, or hold it until a gate opens."""
+
+    def __init__(self, name="recording", reject=None):
+        super().__init__(name)
+        self.reject = reject
+        self.gate = None
+
+    async def submit_tasks(self, tasks):
+        if self.gate is not None:
+            await self.gate.wait()
+        if self.reject is not None:
+            raise self.reject
+        await super().submit_tasks(tasks)
+
+
+@pytest.mark.asyncio
+async def test_a_task_its_backend_rejects_runs_when_submitted_again(tmp_path):
+    backend = GatedBackend(reject=BackendError("recording", "client is down"))
+    session = Session(backends=[backend], work_dir=str(tmp_path))
+    rejected = {"uid": "sim-1", "function": double, "args": (2,)}
+    same_call = {"uid": "sim-1", "function": double, "args": (2,)}
+    with pytest.raises(BackendError, match="client is down"):
+        await session.submit_tasks([rejected, same_call])
+    assert session._state_manager._running == {}
+
+    backend.reject = None
+    again = {"uid": "sim-1", "function": double, "args": (2,)}
+    (fut,) = await session.submit_tasks([again])
+    assert backend.received == [again]
+    assert backend.received[0] is again
+    backend.report(again, "DONE", return_value=4)
+
+    assert await asyncio.wait_for(fut, timeout=5) is again
+    assert same_call["return_value"] == 4  # the repeat in the rejected call is settled too
+
+
+@pytest.mark.asyncio
+async def test_a_backend_that_rejects_releases_only_its_own_tasks(tmp_path):
+    accepting = GatedBackend("accepting")
+    rejecting = GatedBackend("rejecting", reject=ValueError("no function or executable"))
+    session = Session(backends=[accepting, rejecting], work_dir=str(tmp_path))
+    kept = ComputeTask(uid="sim-1", function=double, args=(2,), backend="accepting")
+    lost = ComputeTask(uid="sim-2", function=double, args=(2,), backend="rejecting")
+    with pytest.raises(ValueError, match="no function or executable"):
+        await session.submit_tasks([kept, lost])
+    assert list(session._state_manager._running) == ["sim-1"]
+
+    rejecting.reject = None
+    repeat = ComputeTask(uid="sim-1", function=double, args=(2,), backend="accepting")
+    again = ComputeTask(uid="sim-2", function=double, args=(2,), backend="rejecting")
+    await session.submit_tasks([repeat, again])
+
+    assert accepting.received == [kept]
+    assert rejecting.received == [again]
+    accepting.report(kept, "DONE", return_value=4)
+    rejecting.report(again, "DONE", return_value=6)
+    assert await asyncio.wait_for(repeat, timeout=1) is kept
+    assert await asyncio.wait_for(again, timeout=1) is again
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cancelled_while_submitting_releases_the_tasks_not_yet_submitted(tmp_path):
+    accepting = GatedBackend("accepting")
+    held = GatedBackend("held")
+    held.gate = asyncio.Event()
+    session = Session(backends=[accepting, held], work_dir=str(tmp_path))
+    kept = ComputeTask(uid="sim-1", function=double, args=(2,), backend="accepting")
+    cut = ComputeTask(uid="sim-2", function=double, args=(2,), backend="held")
+
+    caller = asyncio.create_task(session.submit_tasks([kept, cut]))
+    while not accepting.received:
+        await asyncio.sleep(0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert held.received == []
+    assert list(session._state_manager._running) == ["sim-1"]
+
+    held.gate.set()
+    repeat = ComputeTask(uid="sim-1", function=double, args=(2,), backend="accepting")
+    again = ComputeTask(uid="sim-2", function=double, args=(2,), backend="held")
+    await session.submit_tasks([repeat, again])
+
+    assert accepting.received == [kept]
+    assert held.received == [again]
+    accepting.report(kept, "DONE", return_value=4)
+    held.report(again, "DONE", return_value=6)
+    assert await asyncio.wait_for(repeat, timeout=1) is kept
+    assert await asyncio.wait_for(cut, timeout=1) is again
+
+
+@pytest.mark.asyncio
+async def test_a_submit_that_fails_before_its_backends_start_releases_every_task(tmp_path):
+    first, second = GatedBackend("first"), GatedBackend("second")
+    session = Session(backends=[first, second], work_dir=str(tmp_path))
+
+    def queued(task):
+        if task["backend"] == "second":
+            raise RuntimeError("telemetry broke")
+
+    session._telemetry = SimpleNamespace(
+        _on_task_created=lambda t: None, _on_task_submitted=lambda t: None, _on_task_queued=queued
+    )
+    one = ComputeTask(uid="sim-1", function=double, args=(2,), backend="first")
+    two = ComputeTask(uid="sim-2", function=double, args=(2,), backend="second")
+    with pytest.raises(RuntimeError, match="telemetry broke"):
+        await session.submit_tasks([one, two])
+    session._telemetry = None
+    await asyncio.sleep(0)
+
+    assert first.received == second.received == []  # the first group's submission was cancelled
+    assert session._state_manager._running == {}
+
+
+class DaskLikeBackend(ConcurrentExecutionBackend):
+    """The Concurrent backend, rejecting a task with no function or executable as Dask does."""
+
+    async def submit_tasks(self, tasks):
+        for task in tasks:
+            if not task.get("function") and not task.get("executable"):
+                raise ValueError("Task must specify either 'function' or 'executable'")
+            await super().submit_tasks([task])
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_uid_runs_when_submitted_again_on_a_real_backend(tmp_path, caplog):
+    marker_dir = tmp_path / "runs"
+    marker_dir.mkdir()
+    real = await DaskLikeBackend(ThreadPoolExecutor(max_workers=2))
+    async with Session(backends=[real], work_dir=str(tmp_path)) as session:
+        with pytest.raises(ValueError, match="either 'function' or 'executable'"):
+            await session.submit_tasks([{"uid": "sim-1"}])
+
+        with caplog.at_level(logging.WARNING, logger="rhapsody.api.session"):
+            (fut,) = await session.submit_tasks(
+                [{"uid": "sim-1", "function": count_run, "args": (str(marker_dir), 42)}]
+            )
+        task = await asyncio.wait_for(fut, timeout=10)
+
+    assert task["return_value"] == 42
+    assert len(os.listdir(marker_dir)) == 1
+    assert "another function or executable" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_each_repeat_of_a_failed_task_gets_its_own_exception(backend, session):
+    first = ComputeTask(uid="sim-1", function=double, args=(2,))
+    await session.submit_tasks([first])
+    backend.report(first, "FAILED", exception=failing_call())
+    with pytest.raises(ValueError):
+        await first
+
+    class Local:
+        pass
+
+    async def caller():
+        local = Local()
+        repeat = ComputeTask(uid="sim-1", function=double, args=(2,))
+        await session.submit_tasks([repeat])
+        try:
+            await repeat
+        except ValueError:
+            pass
+        assert repeat.exception.__traceback__ is not None
+        return weakref.ref(local)
+
+    local_ref = await caller()
+    gc.collect()
+    assert local_ref() is None  # the Session keeps none of the caller's frames
+
+    one, two = (ComputeTask(uid="sim-1", function=double, args=(2,)) for _ in range(2))
+    await session.submit_tasks([one, two])
+    assert one.exception is not two.exception
+    for repeat in (one, two):
+        assert type(repeat.exception) is ValueError
+        assert repeat.exception.args == ("simulation diverged",)
+        assert repeat.exception.__traceback__ is None
+        with pytest.raises(ValueError):
+            await repeat
+
+
+def make_closure():
+    def run(x):
+        return x
+
+    return run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rebuild",
+    [make_closure, lambda: lambda x: x, lambda: functools.partial(double, 2)],
+    ids=["closure", "lambda", "partial"],
+)
+async def test_a_repeat_with_a_rebuilt_function_does_not_warn(backend, session, caplog, rebuild):
+    first = ComputeTask(uid="sim-1", function=rebuild())
+    await session.submit_tasks([first])
+    with caplog.at_level(logging.WARNING, logger="rhapsody.api.session"):
+        await session.submit_tasks([ComputeTask(uid="sim-1", function=rebuild())])
+        backend.report(first, "DONE", return_value=4)
+        await session.submit_tasks([ComputeTask(uid="sim-1", function=rebuild())])
+
+    assert caplog.text == ""
+    assert backend.received == [first]
 
 
 # ---------------------------------------------------------------------------

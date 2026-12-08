@@ -116,7 +116,13 @@ to that task. A repeat never reaches a backend.
   that is already done. This holds for FAILED and CANCELED tasks too.
 - **Two tasks with one uid in one call:** the second is a repeat of the first.
 - **The uid decides, not the description.** A repeat with another function or
-  executable still attaches, and the Session logs a warning.
+  executable still attaches, and the Session logs a warning. Functions are compared
+  by module and qualified name, so a repeat that rebuilds the same function (a
+  closure, a lambda, a `functools.partial`) doesn't warn.
+- **A task its backend rejects is not kept.** If the backend's `submit_tasks()`
+  raises, or the caller is cancelled before the backend has the task, the uid is
+  free again: the next task with that uid runs, and its outcome also settles the
+  rejected task's future.
 
 So a call that may be sent twice, such as an agent's tool call after the agent
 resumes, can reuse its uid safely:
@@ -136,8 +142,8 @@ async with Session(backends=[backend]) as session:
 The results a repeat gets are `state`, `return_value`, `response`, `exception`,
 `stdout`, `stderr` and `exit_code`. Awaiting a repeat of a running task returns
 the first task object; awaiting a repeat of an ended task returns the repeat.
-For a failed task, a repeat that comes after the end gets a copy of its exception,
-without the traceback. The first task keeps the original. A task that already has
+For a failed task, each repeat that comes after the end gets its own copy of the
+exception, without the traceback. The first task keeps the original. A task that already has
 a final state keeps its own fields. Telemetry records the first task only.
 
 To run the same work again, give it a new uid.
@@ -820,6 +826,7 @@ session = Session(
     backends=[backend],   # list of execution / inference backends
     uid="my-session",     # optional identifier (default: "rhapsody.session.<8 hex chars>")
     work_dir="/path",     # optional working directory (default: cwd)
+    retained_tasks=100_000,  # ended tasks kept for repeats of their uid (None: all)
 )
 
 # Add a backend after construction
