@@ -6,7 +6,9 @@ This module provides a backend that executes tasks on local or single node HPC r
 import asyncio
 import logging
 import os
+import shutil
 import signal
+import uuid
 from concurrent.futures import Executor
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +18,11 @@ from typing import Callable
 from ..base import BaseBackend
 from ..constants import BackendMainStates
 from ..constants import StateMapper
+from . import _measure
+from . import _peak
+
+# Run by path, as DragonExecutionBackend does: a launch does not import rhapsody.
+PEAK_LAUNCHER = os.path.abspath(_peak.__file__)
 
 try:
     import cloudpickle
@@ -38,6 +45,26 @@ def _get_logger() -> logging.Logger:
 class ConcurrentExecutionBackend(BaseBackend):
     """Simple async-only concurrent execution backend.
 
+    Args:
+        executor: A ``ThreadPoolExecutor`` (the default) or ``ProcessPoolExecutor`` for
+            function tasks.
+        name: The backend's name.
+        observe_peaks: Report what each task used as ``task["observed"]`` before its DONE or
+            FAILED callback, for AsyncFlow's ``ResourcePolicy`` and telemetry. Off by default.
+
+            - Executable tasks run under the peak launcher
+              (:mod:`rhapsody.backends.execution._peak`): ``host_mem`` (peak RSS, GiB, from
+              ``wait4``), ``gpu_mem`` (with ``pynvml``), ``cpu_seconds``, and the command's
+              ``started``/``ended`` wall-clock times and ``host``. A command that is not found
+              exits 127 instead of raising.
+            - Function tasks report the call's ``started``/``ended`` times in the worker,
+              ``host`` and ``cpu_seconds`` (the worker process's, or in a thread the calling
+              thread's only, marked ``"approximate": True``);
+              in a ``ProcessPoolExecutor`` on Linux also ``host_mem``, the worker's RSS growth
+              during the call, marked ``"approximate": True``. Threads share one process, so
+              they report no memory. A function that raises reports what was measured until
+              then.
+
     Attributes:
         term_grace: Seconds a cancelled command has to exit after SIGTERM, before SIGKILL.
         kill_wait: Seconds to wait for a command to finish after SIGKILL.
@@ -46,7 +73,13 @@ class ConcurrentExecutionBackend(BaseBackend):
     term_grace: float = 5.0
     kill_wait: float = 1.0
 
-    def __init__(self, executor: Executor = None, name: str = "concurrent"):
+    def __init__(
+        self,
+        executor: Executor = None,
+        name: str = "concurrent",
+        *,
+        observe_peaks: bool = False,
+    ):
         super().__init__(name=name)
 
         self.logger = _get_logger()
@@ -66,6 +99,11 @@ class ConcurrentExecutionBackend(BaseBackend):
             )
 
         self.executor = executor
+        self._observe_peaks = observe_peaks
+        # Launcher output goes to <work_dir>/rhapsody-peaks.<tag>/<uid>/; shutdown removes the
+        # roots with what cancelled tasks left there.
+        self._peak_tag = uuid.uuid4().hex[:8]
+        self._peak_roots: set[str] = set()
         # A process pool's tasks' functions, each pickled once while it stays the same.
         self._functions = FunctionPickles() if isinstance(executor, ProcessPoolExecutor) else None
         self.tasks: dict[str, asyncio.Task] = {}
@@ -133,15 +171,19 @@ class ConcurrentExecutionBackend(BaseBackend):
             else:
                 return await self._execute_command(task)
         except Exception as e:
+            # A measured function that raised: its error, and what it used until then
+            error, observed = _measure.split_error(e)
             task.update(
                 {
-                    "stderr": str(e),
+                    "stderr": str(error),
                     "stdout": "",
                     "exit_code": 1,
-                    "exception": e,
+                    "exception": error,
                     "return_value": None,
                 }
             )
+            if self._observe_peaks and isinstance(observed, dict):
+                task["observed"] = observed
             return task, "FAILED"
 
     @staticmethod
@@ -174,14 +216,27 @@ class ConcurrentExecutionBackend(BaseBackend):
 
         loop = asyncio.get_running_loop()
 
-        # Submit to the executor
-        result = await loop.run_in_executor(
-            self.executor,
-            exec_wrapper,
-            func,
-            args,
-            kwargs,
-        )
+        if self._observe_peaks:
+            # Times always; memory only where the worker runs one call at a time
+            measured = await loop.run_in_executor(
+                self.executor,
+                _peak.measured_call,
+                exec_wrapper,
+                (func, args, kwargs),
+                {},
+                isinstance(self.executor, ProcessPoolExecutor),
+            )
+            result = measured.value
+            task["observed"] = measured.observed
+        else:
+            # Submit to the executor
+            result = await loop.run_in_executor(
+                self.executor,
+                exec_wrapper,
+                func,
+                args,
+                kwargs,
+            )
 
         task.update({"return_value": result, "stdout": str(result), "exit_code": 0})
         return task, "DONE"
@@ -196,6 +251,13 @@ class ConcurrentExecutionBackend(BaseBackend):
         env = backend_kwargs.get("env")  # None inherits the parent process environment
 
         redirect = task.get("capture_stdio")
+        peak_dir = None
+        if self._observe_peaks:
+            peak_root = os.path.abspath(
+                os.path.join(self._work_dir, f"rhapsody-peaks.{self._peak_tag}")
+            )
+            self._peak_roots.add(peak_root)
+            peak_dir = _peak.make_peak_dir(peak_root, task["uid"])
         stdout_f = stderr_f = process = None
         stdout_val = stderr_val = None
         exit_code = 1
@@ -217,9 +279,27 @@ class ConcurrentExecutionBackend(BaseBackend):
                 stdout_arg = asyncio.subprocess.PIPE
                 stderr_arg = asyncio.subprocess.PIPE
 
-            # Each command leads its own process group, so that _stop_process can reach the
+            # Each command starts a session of its own, so that _stop_process can reach the
             # processes it starts
-            if execute_in_shell:
+            if peak_dir is not None:
+                # The launcher runs the command (or the shell) and records its peaks. The
+                # command stays in the launcher's group, which _stop_process signals as a whole:
+                # the launcher outlives the SIGTERM, and SIGKILL ends them all
+                command = (
+                    ["/bin/sh", "-c", " ".join([executable] + arguments)]
+                    if execute_in_shell
+                    else [executable, *arguments]
+                )
+                start = asyncio.create_subprocess_exec(
+                    *_peak.launcher_argv(peak_dir, shared_group=True),
+                    *command,
+                    stdout=stdout_arg,
+                    stderr=stderr_arg,
+                    cwd=cwd,
+                    env=env,
+                    start_new_session=True,
+                )
+            elif execute_in_shell:
                 # Shell mode: join executable and arguments into single command string
                 cmd = " ".join([executable] + arguments)
                 start = asyncio.create_subprocess_shell(
@@ -274,6 +354,10 @@ class ConcurrentExecutionBackend(BaseBackend):
                 "exit_code": exit_code,
             }
         )
+        if peak_dir is not None:
+            observed = _peak.read_peaks(peak_dir, 1)
+            if observed is not None:
+                task["observed"] = observed
 
         state = "DONE" if task["exit_code"] == 0 else "FAILED"
         return task, state
@@ -326,6 +410,13 @@ class ConcurrentExecutionBackend(BaseBackend):
                 f"Process {process.pid} was killed but did not finish: it is stuck, or a "
                 "process that left its group holds its output"
             )
+            return
+
+        # The processes it started are not ours to reap (under the peak launcher, the command
+        # itself): CANCELED waits until they are gone, for at most kill_wait
+        deadline = loop.time() + self.kill_wait
+        while self._signal_group(process.pid, 0) and loop.time() < deadline:
+            await asyncio.sleep(0.01)
 
     async def _handle_task(self, task: dict) -> None:
         """Handle task execution with callback."""
@@ -428,6 +519,9 @@ class ConcurrentExecutionBackend(BaseBackend):
 
         await self.cancel_all_tasks()
         self.executor.shutdown(wait=True)
+        for peak_root in self._peak_roots:
+            shutil.rmtree(peak_root, ignore_errors=True)
+        self._peak_roots.clear()
         if self._functions is not None:
             self._functions.clear()
         self.logger.info("Concurrent execution backend shutdown complete")
@@ -463,15 +557,18 @@ class ConcurrentExecutionBackend(BaseBackend):
         await self.shutdown()
 
     @classmethod
-    async def create(cls, executor: Executor) -> "ConcurrentExecutionBackend":
+    async def create(
+        cls, executor: Executor, *, observe_peaks: bool = False
+    ) -> "ConcurrentExecutionBackend":
         """Alternative factory method for creating initialized backend.
 
         Args:
             executor: A concurrent.Executor instance (ThreadPoolExecutor
                       or ProcessPoolExecutor).
+            observe_peaks: Report each task's usage as ``task["observed"]`` (see the class).
 
         Returns:
             Fully initialized ConcurrentExecutionBackend instance.
         """
-        backend = cls(executor)
+        backend = cls(executor, observe_peaks=observe_peaks)
         return await backend
