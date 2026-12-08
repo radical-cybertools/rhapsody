@@ -10,9 +10,12 @@
   started through Dragon's `multiprocessing` bridge lacked Dragon's start method and failed with
   `ValueError: cannot find context for 'dragon'`. The vLLM backend now loads on first use (a
   module `__getattr__`): `from rhapsody.backends import DragonVllmInferenceBackend` still works,
-  but the name is no longer in `rhapsody.backends.__all__`. Using the vLLM backend still clears
-  the variable, which is Dragon's to change; a program that also starts processes through the
-  bridge can set `DRAGON_PATCH_MP=True` again after importing it.
+  type checkers still see its type and `dir(rhapsody.backends)` lists it, but the name is no
+  longer in `rhapsody.backends.__all__`. Without the backend's dependencies the name is missing,
+  as before: `hasattr` returns `False`, and accessing it raises an `AttributeError` chained from
+  the `ImportError`. Using the vLLM backend still clears the variable, which is Dragon's to
+  change; a program that also starts processes through the bridge can set
+  `DRAGON_PATCH_MP=True` again after importing it (see `docs/ai/index.md`).
 
 ## [0.8.0] 2026-11-29
 

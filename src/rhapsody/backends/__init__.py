@@ -7,6 +7,7 @@ infrastructures.
 from __future__ import annotations
 
 import importlib
+from typing import TYPE_CHECKING
 from typing import Any
 
 from rhapsody.api import Session
@@ -67,12 +68,33 @@ except ImportError:
 # Dragon's start method. A plain `import rhapsody` must not do that.
 _LAZY_BACKENDS = {"DragonVllmInferenceBackend": ".ai.vllm"}
 
+if TYPE_CHECKING:
+    # Type checkers and IDEs see the real class; nothing is imported at run time.
+    from .ai.vllm import DragonVllmInferenceBackend  # noqa: F401
+
 
 def __getattr__(name: str) -> Any:
-    """Import an optional AI backend the first time it is asked for."""
+    """Import an optional AI backend the first time it is asked for.
+
+    If the backend's optional dependencies are missing, the name is missing, as it was when the
+    backend loaded with the package: ``hasattr`` returns False and ``getattr`` with a default
+    returns the default. The AttributeError is chained from the ImportError, which names the
+    missing dependency.
+    """
     if name in _LAZY_BACKENDS:
-        module = importlib.import_module(_LAZY_BACKENDS[name], __name__)
+        try:
+            module = importlib.import_module(_LAZY_BACKENDS[name], __name__)
+        except ImportError as exc:
+            raise AttributeError(
+                f"module {__name__!r} has no attribute {name!r}: "
+                f"its optional dependencies are missing ({exc})"
+            ) from exc
         value = getattr(module, name)
         globals()[name] = value
         return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """List the lazily loaded backends too, before their first use."""
+    return sorted(set(globals()) | set(_LAZY_BACKENDS))
