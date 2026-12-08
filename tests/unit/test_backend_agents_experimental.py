@@ -295,6 +295,32 @@ def test_proxy_client_asks_for_usage_and_returns_the_text():
     assert recorder.end_turn("a-1") == TurnUsage(7, 3, 1, 1, False)
 
 
+def test_proxy_client_sends_the_agents_template_kwargs_over_the_configurations():
+    """Dragon passes an agent's ``chat_template_kwargs`` on each call; its keys win, and the
+    configuration's other keys stay."""
+    proxy = FakeProxy()
+    config = {"chat_template_kwargs": {"enable_thinking": True, "effort": "low"}, "seed": 3}
+    client = exp.DragonProxyClient(proxy, UsageRecorder(), chat_kwargs=config)
+
+    in_turn("a-1")(client.chat([], chat_template_kwargs={"enable_thinking": False}))
+    in_turn("a-1")(client.chat([]))
+
+    with_agents, without = proxy.calls
+    assert with_agents["chat_template_kwargs"] == {"enable_thinking": False, "effort": "low"}
+    assert with_agents["seed"] == 3
+    assert without["chat_template_kwargs"] == {"enable_thinking": True, "effort": "low"}
+    assert config["chat_template_kwargs"] == {"enable_thinking": True, "effort": "low"}
+
+
+def test_proxy_client_sends_the_agents_template_kwargs_alone():
+    proxy = FakeProxy()
+    client = exp.DragonProxyClient(proxy, UsageRecorder())
+
+    in_turn("a-1")(client.chat([], chat_template_kwargs={"enable_thinking": False}))
+
+    assert proxy.calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
 def test_proxy_client_marks_a_failed_call_partial():
     recorder = UsageRecorder()
     recorder.start_turn("a-1")
@@ -375,6 +401,18 @@ def test_fleet_client_without_tools_sends_no_tool_choice():
     assert "response_format" not in fleet.calls[0].kwargs
 
 
+@pytest.mark.parametrize("request_kwargs", [None, {"temperature": 0}], ids=["none", "temperature"])
+def test_fleet_client_sends_no_extra_body_when_no_field_needs_one(request_kwargs):
+    """A call's ``extra_body`` replaces the one a fleet transport holds itself (Flowgentic's do), so
+    a call that needs none must not send even an empty one."""
+    fleet = FakeFleet()
+    client = FleetChatClient(fleet, UsageRecorder(), request_kwargs=request_kwargs)
+
+    in_turn("a-1")(client.chat([{"role": "user", "content": "x"}], tools=TOOLS, json_schema=SCHEMA))
+
+    assert "extra_body" not in fleet.calls[0].kwargs
+
+
 def test_fleet_client_puts_continue_final_message_in_vllms_extra_body():
     fleet = FakeFleet()
     client = FleetChatClient(fleet, UsageRecorder(), request_kwargs={"extra_body": {"top_k": 50}})
@@ -385,6 +423,51 @@ def test_fleet_client_puts_continue_final_message_in_vllms_extra_body():
         "top_k": 50,
         "continue_final_message": True,
         "add_generation_prompt": False,
+    }
+
+
+def test_fleet_client_puts_the_agents_template_kwargs_in_vllms_extra_body():
+    """An OpenAI client takes no ``chat_template_kwargs`` keyword: vLLM reads it from the body.
+
+    The agent's keys win over the configuration's; the configuration's other keys stay.
+    """
+    fleet = FakeFleet()
+    request_kwargs = {
+        "temperature": 0,
+        "extra_body": {"top_k": 50, "chat_template_kwargs": {"enable_thinking": True, "x": 1}},
+    }
+    client = FleetChatClient(fleet, UsageRecorder(), request_kwargs=request_kwargs)
+
+    in_turn("a-1")(
+        client.chat(
+            [], continue_final_message=True, chat_template_kwargs={"enable_thinking": False}
+        )
+    )
+    in_turn("a-1")(client.chat([]))
+
+    with_agents, without = (call.kwargs for call in fleet.calls)
+    assert "chat_template_kwargs" not in with_agents
+    assert with_agents == {
+        "temperature": 0,
+        "extra_body": {
+            "top_k": 50,
+            "chat_template_kwargs": {"enable_thinking": False, "x": 1},
+            "continue_final_message": True,
+            "add_generation_prompt": False,
+        },
+    }
+    assert without == request_kwargs
+    assert request_kwargs["extra_body"]["chat_template_kwargs"] == {"enable_thinking": True, "x": 1}
+
+
+def test_fleet_client_sends_the_agents_template_kwargs_without_other_extra_body():
+    fleet = FakeFleet()
+    client = FleetChatClient(fleet, UsageRecorder())
+
+    in_turn("a-1")(client.chat([], chat_template_kwargs={"enable_thinking": False}))
+
+    assert fleet.calls[0].kwargs == {
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}}
     }
 
 

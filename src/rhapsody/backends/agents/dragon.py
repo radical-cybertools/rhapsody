@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import inspect
 import itertools
 import logging
@@ -91,6 +92,17 @@ class DragonAgentOptions:
         max_history_messages: Most conversation messages kept between turns, the system prompt
             not counted; ``None`` keeps all.
         tool_context: A picklable value the agent's tools can read during its turns.
+        reply_format_prompt: The text that tells the model Dragon's JSON reply format, added
+            after the agent's role in its tool loop. ``""`` adds none, so the role must describe
+            the format; ``None`` (not passed to Dragon) means Dragon's default.
+        chat_template_kwargs: Arguments for the model's chat template, sent with every model call
+            the agent makes, for example ``{"enable_thinking": False}``. ``None`` or an empty
+            mapping sends none, and is not passed to Dragon.
+
+    Only Dragon builds whose ``AgentSpec`` has ``reply_format_prompt`` and
+    ``chat_template_kwargs`` take them; Dragon checks their values when the agent starts. An
+    agent that sets one on a Dragon without it does not start: ``NotImplementedError``, contract
+    decision D5.
     """
 
     inference_queues: Mapping[str, Any] | None = None
@@ -99,6 +111,8 @@ class DragonAgentOptions:
     runtime: Any = None
     max_history_messages: int | None = None
     tool_context: Any = None
+    reply_format_prompt: str | None = None
+    chat_template_kwargs: Mapping[str, Any] | None = None
 
 
 def _dragon_types() -> SimpleNamespace:
@@ -174,6 +188,27 @@ def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{label} must be a finite number of seconds, got {value!r}")
     if value < 0 or (value == 0 and not allow_zero):
         raise ValueError(f"{label} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
+
+
+# DragonAgentOptions fields that only some Dragon builds' AgentSpec has. Each goes to Dragon only
+# when set, so builds without it keep running the agents that leave it unset.
+_OPTIONAL_DRAGON_FIELDS = ("chat_template_kwargs", "reply_format_prompt")
+
+
+@functools.cache
+def _keywords_of(spec_type: type) -> frozenset[str] | None:
+    """The keywords Dragon's ``AgentSpec`` constructor takes, read once per type.
+
+    None when it takes any keyword (``**kwargs``) or its signature cannot be read: then a field goes
+    to Dragon, which decides.
+    """
+    try:
+        parameters = inspect.signature(spec_type).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return None
+    return frozenset(p.name for p in parameters)
 
 
 class DragonAgentBackend(AgentBackend):
@@ -422,9 +457,11 @@ class DragonAgentBackend(AgentBackend):
         - its id belongs to an agent that is not DEAD or STOPPED (``ValueError``);
         - its ``options`` is neither ``None`` nor a :class:`DragonAgentOptions` (``TypeError``);
         - it has ``initial_messages``, which Dragon cannot take yet (``NotImplementedError``, D5);
+        - it sets ``reply_format_prompt`` or ``chat_template_kwargs`` and the installed Dragon's
+          ``AgentSpec`` has no such field (``NotImplementedError``, D5);
         - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
-        - Dragon's ``AgentSpec`` refuses a value (``ValueError``), Dragon refuses the session, or
-          the session raises while starting;
+        - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), Dragon
+          refuses the session, or the session raises while starting;
         - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
 
         A DEAD or STOPPED agent's id may start again.
@@ -633,6 +670,24 @@ class DragonAgentBackend(AgentBackend):
         kwargs: dict[str, Any] = {}
         if options.runtime is not None:  # else Dragon's own default RuntimeOptions()
             kwargs["runtime"] = options.runtime
+        template_kwargs = options.chat_template_kwargs
+        if isinstance(template_kwargs, Mapping):  # a plain dict of its own; {} sends none
+            template_kwargs = dict(template_kwargs) or None
+        if template_kwargs is not None:  # another type goes on, for Dragon's check to refuse
+            kwargs["chat_template_kwargs"] = template_kwargs
+        if options.reply_format_prompt is not None:  # "" too: no reply-format prompt at all
+            kwargs["reply_format_prompt"] = options.reply_format_prompt
+        optional = [name for name in _OPTIONAL_DRAGON_FIELDS if name in kwargs]
+        takes = _keywords_of(dragon.AgentSpec) if optional else None  # None: takes any
+        unknown = [name for name in optional if takes is not None and name not in takes]
+        if unknown:
+            one = len(unknown) == 1
+            raise NotImplementedError(
+                f"agent {agent_id!r}: DragonAgentOptions sets {' and '.join(unknown)}, which the "
+                f"installed Dragon's AgentSpec does not take: leave {'it' if one else 'them'} "
+                f"None, or install a Dragon whose AgentSpec has {'that field' if one else 'them'}. "
+                "A backend refuses what it cannot honour (contract decision D5)."
+            )
         return dragon.AgentSpec(
             agent_id=agent_id,
             inference_queues=queues,
