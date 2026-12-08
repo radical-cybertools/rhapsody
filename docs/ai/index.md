@@ -109,7 +109,7 @@ if __name__ == "__main__":
     ```
 
 !!! note "Starting processes through Dragon's `multiprocessing` bridge"
-    Importing `DragonVllmInferenceBackend` imports `dragon.ai.inference`, which sets `DRAGON_PATCH_MP` to `""`, so a program that also starts processes through the bridge should set `os.environ["DRAGON_PATCH_MP"] = "True"` after that import, or those processes fail with `ValueError: cannot find context for 'dragon'`.
+    Importing `DragonVllmInferenceBackend`, or any module under `rhapsody.backends.ai` such as `rhapsody.backends.ai.config`, imports `dragon.ai.inference`, which sets `DRAGON_PATCH_MP` to `""`; a program that also starts processes through the bridge must set `os.environ["DRAGON_PATCH_MP"] = "True"` after those imports (Dragon's own inference tests do the same), or those processes fail with `ValueError: cannot find context for 'dragon'`.
 
 ### Configuration
 

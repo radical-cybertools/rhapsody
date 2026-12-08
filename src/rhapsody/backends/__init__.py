@@ -71,28 +71,29 @@ _LAZY_BACKENDS = {"DragonVllmInferenceBackend": ".ai.vllm"}
 if TYPE_CHECKING:
     # Type checkers and IDEs see the real class; nothing is imported at run time.
     from .ai.vllm import DragonVllmInferenceBackend  # noqa: F401
+else:
+    # Hidden from type checkers: a module __getattr__ would make every unknown name, typos
+    # included, type-check as Any.
+    def __getattr__(name: str) -> Any:
+        """Import an optional AI backend the first time it is asked for.
 
-
-def __getattr__(name: str) -> Any:
-    """Import an optional AI backend the first time it is asked for.
-
-    If the backend's optional dependencies are missing, the name is missing, as it was when the
-    backend loaded with the package: ``hasattr`` returns False and ``getattr`` with a default
-    returns the default. The AttributeError is chained from the ImportError, which names the
-    missing dependency.
-    """
-    if name in _LAZY_BACKENDS:
-        try:
-            module = importlib.import_module(_LAZY_BACKENDS[name], __name__)
-        except ImportError as exc:
-            raise AttributeError(
-                f"module {__name__!r} has no attribute {name!r}: "
-                f"its optional dependencies are missing ({exc})"
-            ) from exc
-        value = getattr(module, name)
-        globals()[name] = value
-        return value
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        If the backend cannot be imported, for example because an optional dependency is
+        missing, the name is missing, as it was when the backend loaded with the package:
+        ``hasattr`` returns False and ``getattr`` with a default returns the default. The
+        AttributeError is chained from the ImportError, which says what failed.
+        """
+        if name in _LAZY_BACKENDS:
+            try:
+                module = importlib.import_module(_LAZY_BACKENDS[name], __name__)
+            except ImportError as exc:
+                raise AttributeError(
+                    f"module {__name__!r} has no attribute {name!r}: "
+                    f"it could not be imported ({exc})"
+                ) from exc
+            value = getattr(module, name)
+            globals()[name] = value
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:

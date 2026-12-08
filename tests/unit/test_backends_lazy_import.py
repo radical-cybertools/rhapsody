@@ -10,6 +10,7 @@ modules. The ``DRAGON_PATCH_MP`` check can only catch a regression where ``drago
 is installed; elsewhere the module check covers it.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -150,3 +151,46 @@ def test_missing_dependencies_from_import_raises_import_error(missing_deps):
 
 def test_missing_dependencies_dir_still_lists_vllm_backend(missing_deps):
     assert missing_deps["listed"] is True
+
+
+# Line 3 reveals the vLLM backend's type; line 4 is a typo that type checkers must still catch.
+_TYPING_PROBE = """import rhapsody.backends as rb
+from rhapsody.backends import DragonVllmInferenceBackend
+reveal_type(DragonVllmInferenceBackend)
+rb.DragonVllmInferenceBackendd
+"""
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mypy") is None, reason="needs mypy")
+def test_type_checkers_see_vllm_backend_and_reject_unknown_names(tmp_path):
+    probe = tmp_path / "probe.py"
+    probe.write_text(_TYPING_PROBE)
+    config = tmp_path / "mypy.ini"
+    config.write_text("[mypy]\n")
+    src = str(Path(rhapsody.__file__).resolve().parents[1])
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            f"--config-file={config}",
+            f"--cache-dir={tmp_path / 'cache'}",
+            "--ignore-missing-imports",
+            "--follow-imports=silent",
+            "--show-error-codes",
+            "--no-error-summary",
+            str(probe),
+        ],
+        env={**os.environ, "MYPYPATH": src},
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    lines = out.stdout.splitlines()
+    revealed = [line for line in lines if line.startswith("probe.py:3:")]
+    assert len(revealed) == 1, out.stdout + out.stderr
+    assert 'Revealed type is "def (' in revealed[0], revealed[0]
+    typo = [line for line in lines if line.startswith("probe.py:4:")]
+    assert len(typo) == 1, out.stdout + out.stderr
+    assert "[attr-defined]" in typo[0], typo[0]
