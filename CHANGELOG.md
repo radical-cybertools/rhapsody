@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+### Added
+
+- **`Session(retained_tasks=100_000)`**: how many ended tasks the Session keeps for repeats, oldest
+  dropped first; `None` keeps all and `0` none. It replaces `Session._tasks`, which kept every task
+  object for the Session's life and was never read. A repeat of a dropped uid runs again.
+
+### Changed
+
+- **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
+  running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
+  and results and never reaches a backend. Before, a repeat of a running task was also sent to
+  the backend, which ran it again and kept it in place of the first task; a repeat of an ended
+  task ran again with a new future. A repeat of an ended task gets its `state`, `return_value`,
+  `response`, `exception` (its own copy, without the traceback), `stdout`, `stderr` and
+  `exit_code`, and a future that is already done. A repeat with another function (by module and
+  qualified name) or executable logs a warning and still attaches. A task its backend rejects is
+  not kept: its uid runs when submitted again, and that run settles the rejected task's future,
+  as before. A call that repeats a uid another call is still submitting waits for the backend's
+  answer. Repeats send no telemetry task events. To run the same work again, give it a new uid.
+  The Advanced Usage guide has the details.
+- **`submit_tasks()` waits for every backend of a call before it raises.** It raises the first
+  error in the order of the backends and logs the others, which were lost before. If the call is
+  cancelled meanwhile, it logs them all.
+- **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
+  `error_type`, the exception's class name, so a failure could not be debugged from telemetry
+  once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
+  `exit_code` when the backend set one, the `traceback` (the text a backend stored on the task,
+  else the exception's formatted traceback) and the task's `stderr` unless the message or the
+  traceback already ends with it. Each is set only when known. The texts are capped at 2048
+  characters each and keep their tail. The details reach the JSONL checkpoint (event and span
+  records), the task span and `export_as_otlp()`; the span's status description stays the short
+  `error_type`. Metric attributes are unchanged. A failed task can take up to 6,144 more
+  characters in memory and in each record; see "TaskFailed" in the telemetry reference.
+
 ### Fixed
 
 - **A vLLM start that was cancelled or failed no longer leaves vLLM running.**
@@ -41,6 +75,11 @@
   - The input queue is closed when no pipeline was built or `destroy()` failed, and `runner` and
     `site` are reset to `None` once the HTTP server is stopped.
 
+- **`wait_tasks()` on an ended task no longer keeps a future for it.** Each call gets a new future
+  that is already done.
+- **`DaskExecutionBackend` checks every task of a call before submitting any.** A call with a task
+  that has neither a function nor an executable now submits none of its tasks. Before, the tasks
+  ahead of it ran, although the call raised.
 - **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
   `function=` also stores `executable=None`, and the telemetry label took the executable whenever
   the key was present. Every function task's events, task spans and task metrics carried
@@ -49,6 +88,22 @@
   key. So the task metrics now have one series per function name instead of a single
   `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
   filters on `executable="None"` stops matching.
+
+- **`import rhapsody` broke Dragon's `multiprocessing` bridge** (#159) — `rhapsody.backends`
+  imported `DragonVllmInferenceBackend` with the package, and with it `dragon.ai.inference`,
+  whose `llm_engine.py` sets `DRAGON_PATCH_MP` to `""` at import. Processes a program then
+  started through Dragon's `multiprocessing` bridge lacked Dragon's start method and failed with
+  `ValueError: cannot find context for 'dragon'`. The vLLM backend now loads on first use (a
+  module `__getattr__`): `from rhapsody.backends import DragonVllmInferenceBackend` still works
+  and type checkers still see its type, but the name is no longer in `rhapsody.backends.__all__`.
+  `dir(rhapsody.backends)` lists it, so tools that read every listed name, such as `help()` and
+  `inspect.getmembers()`, load it. If it cannot be imported, `hasattr` returns `False`, `getattr`
+  with a default returns the default and `from rhapsody.backends import ...` raises
+  `ImportError`, as before; attribute access raises an `AttributeError` chained from the
+  `ImportError`. Importing the vLLM backend, or any module under `rhapsody.backends.ai` such as
+  `rhapsody.backends.ai.config`, still clears the variable, which is Dragon's to change; a
+  program that also starts processes through the bridge can set `DRAGON_PATCH_MP=True` again
+  after that import (see `docs/ai/index.md`).
 
 ## [0.8.0] 2026-11-29
 
