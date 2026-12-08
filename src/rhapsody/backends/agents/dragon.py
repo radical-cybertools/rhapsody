@@ -45,6 +45,7 @@ from ._experimental import TurnUsage
 from ._experimental import client_agent_session
 from ._experimental import placeholder_queues
 from .config import AgentSpec
+from .config import MCPServer
 from .config import TurnResult
 from .contract import USAGE_KEYS
 from .contract import AgentBackend
@@ -120,6 +121,28 @@ def _dragon_types() -> SimpleNamespace:
     from dragon.ai.agent.config import MCPServerConfig
 
     return SimpleNamespace(AgentSpec=DragonAgentSpec, MCPServerConfig=MCPServerConfig)
+
+
+def _mcp_server_config(
+    dragon: SimpleNamespace, server: MCPServer, turn_timeout: float | None
+) -> Any:
+    """Dragon's ``MCPServerConfig`` for ``server``, an MCP server of an agent with ``turn_timeout``.
+
+    Dragon gives ``timeout`` to ``fastmcp.Client(timeout=...)``, which bounds every request on the
+    connection with it: ``initialize``, the tool listing, and every tool call, since Dragon passes
+    no timeout of its own to a call. So ``timeout=None`` becomes the agent's ``turn_timeout``: a
+    tool call may take as long as its turn. With no ``turn_timeout`` either it stays ``None``,
+    which fastmcp reads as no bound per request.
+    """
+    timeout = server.timeout if server.timeout is not None else turn_timeout
+    return dragon.MCPServerConfig(
+        url=server.url,
+        alias=server.alias,
+        token=server.token,
+        max_retries=server.max_retries,
+        retry_delay=server.retry_delay,
+        timeout=timeout,
+    )
 
 
 class _Agent:
@@ -671,15 +694,7 @@ class DragonAgentBackend(AgentBackend):
             role=spec.role,
             tools=spec.tools,
             mcp_servers=[
-                dragon.MCPServerConfig(
-                    url=server.url,
-                    alias=server.alias,
-                    token=server.token,
-                    max_retries=server.max_retries,
-                    retry_delay=server.retry_delay,
-                    timeout=server.timeout,
-                )
-                for server in spec.mcp_servers
+                _mcp_server_config(dragon, server, spec.turn_timeout) for server in spec.mcp_servers
             ],
             pipeline=options.pipeline,
             max_tool_call_iterations=spec.max_tool_call_iterations,

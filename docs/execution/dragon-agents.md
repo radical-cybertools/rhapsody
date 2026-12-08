@@ -99,9 +99,10 @@ spec = AgentSpec(
 | `chat_template_kwargs` | `None`: none sent | `chat_template_kwargs`, in some Dragon builds |
 
 The other fields of RHAPSODY's spec map to Dragon's fields of the same name, and `MCPServer` to
-Dragon's `MCPServerConfig`. `RuntimeOptions` and `MemoryConfig` are re-exported from
-`rhapsody.backends.agents.dragon` (`None` without Dragon's agent package). Only Dragon's spec, built
-in the client, goes to the Dragon Batch runtime's workers.
+Dragon's `MCPServerConfig`, with one change for `timeout` (see [MCP servers](#mcp-servers)).
+`RuntimeOptions` and `MemoryConfig` are re-exported from `rhapsody.backends.agents.dragon` (`None`
+without Dragon's agent package). Only Dragon's spec, built in the client, goes to the Dragon Batch
+runtime's workers.
 
 `start_agents` reports an agent as not started, without starting its session, when:
 
@@ -148,6 +149,31 @@ options = DragonAgentOptions(
 - Both of RHAPSODY's model clients send an agent's `chat_template_kwargs` on (see
   [Experimental model client](#experimental-model-client)).
 
+## MCP servers
+
+Dragon hands `MCPServerConfig.timeout` to `fastmcp.Client(timeout=...)`, and fastmcp bounds every
+request on the connection with it: `initialize`, the tool listing, and every tool call, since
+Dragon gives a call no timeout of its own. A tool call that takes longer fails. So:
+
+- `MCPServer(timeout=None)`, the default, becomes the agent's `turn_timeout` (600 s by default): a
+  tool call may take as long as its turn. With `turn_timeout=None` too, Dragon gets `None`, which
+  fastmcp reads as no bound per request. Over Streamable HTTP (fastmcp's transport for a URL that
+  does not end in `/sse`), its HTTP client still ends a response that sends nothing for 300 s; a
+  `timeout` above 300 s raises that limit too.
+- A `timeout` you set goes to Dragon as it is. Set it no shorter than the longest tool call.
+- Each Dragon process opens one connection per server (`alias` and `url`), shared by the agents
+  it runs, with the settings of the agent whose turn opened it. So an agent can get another
+  agent's shorter bound: give agents that share a server the same `timeout`, or the same
+  `turn_timeout` if they leave `timeout` unset.
+- Dragon connects at the first turn that needs the server, before that turn's `turn_timeout`
+  starts, one turn at a time per server. It tries `max_retries` times, and a failed connection is
+  not kept: the next turn that needs the server tries again. Each try is fastmcp's handshake (a
+  `server/discover` probe with its own 10 s bound, then `initialize`) and the tool listing. A
+  server that accepts connections but never answers holds each such turn for about
+  `max_retries` × (10 s + `timeout`): with the defaults, half an hour. To bound connecting on
+  its own, set `FASTMCP_CLIENT_INIT_TIMEOUT` (seconds, the whole handshake) in the environment
+  the Dragon processes start with.
+
 ## Hosts and inference queues
 
 Dragon picks an agent's inference queue by the hostname of the node its session runs on, and the
@@ -186,7 +212,8 @@ compete for the same pools.
 - **No cancel of one turn.** Dragon cancels whole sessions only, so `cancel_task(uid)` returns
   False and logs why. To end an agent, call `stop_agents([agent_id])`; until U11 that also loses
   its conversation (see [Starting and stopping](#starting-and-stopping)). A running turn is
-  bounded by `AgentSpec.turn_timeout`.
+  bounded by `AgentSpec.turn_timeout`, once its MCP servers are connected (see
+  [MCP servers](#mcp-servers)).
 - **Results.** `response` is the answer, `return_value` RHAPSODY's `TurnResult` (answer, error,
   `new_messages`, `elapsed`, `usage`, `session_ended`), and `usage` a dict with
   `prompt_tokens`, `output_tokens`, `cached_prompt_tokens`, `model_calls` and `partial`. A turn
