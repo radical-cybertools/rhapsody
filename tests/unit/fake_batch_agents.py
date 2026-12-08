@@ -402,6 +402,53 @@ class FakeDragonSpec:
             raise ValueError(f"AgentSpec {self.agent_id!r}: max_history_messages must be >= 1")
 
 
+# Keys Dragon sets from other request fields; its AgentSpec refuses them in chat_template_kwargs.
+DRAGON_RESERVED_TEMPLATE_KEYS = frozenset(
+    {
+        "conversation",
+        "messages",
+        "tools",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tokenize",
+        "return_dict",
+    }
+)
+
+
+@dataclass
+class FakeDragonSpecWithTemplate(FakeDragonSpec):
+    """Dragon's ``AgentSpec`` in builds that take per-agent chat template arguments and a reply
+    format prompt: :class:`FakeDragonSpec` plus the two fields, last and optional, with Dragon's
+    checks of them as Dragon words them. Builds without them (PyPI ``dragonhpc`` 0.15.0) are
+    :class:`FakeDragonSpec`."""
+
+    chat_template_kwargs: dict | None = None
+    reply_format_prompt: str | None = None
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        name = f"AgentSpec {self.agent_id!r}"
+        kwargs = self.chat_template_kwargs
+        if kwargs is not None:
+            if not isinstance(kwargs, dict) or not all(isinstance(k, str) for k in kwargs):
+                raise TypeError(
+                    f"{name}: chat_template_kwargs must be a dict or None, got "
+                    f"{type(kwargs).__name__}"
+                )
+            reserved = sorted(DRAGON_RESERVED_TEMPLATE_KEYS & set(kwargs))
+            if reserved:
+                raise ValueError(
+                    f"{name}: chat_template_kwargs must not set {reserved[0]}; use the request "
+                    "fields instead"
+                )
+        prompt = self.reply_format_prompt
+        if prompt is not None and not isinstance(prompt, str):
+            raise TypeError(
+                f"{name}: reply_format_prompt must be a str or None, got {type(prompt).__name__}"
+            )
+
+
 @dataclass
 class FakeTurnResult:
     agent_id: str

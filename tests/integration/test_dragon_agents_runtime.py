@@ -29,6 +29,7 @@ import asyncio
 import contextlib
 import faulthandler
 import importlib.util
+import inspect
 import os
 import queue
 import sys
@@ -78,6 +79,11 @@ LEFTOVER_TIMEOUT = 30.0  # seconds processes and /dev/shm entries may take to go
 PIPELINE_STOP_TIMEOUT = 30.0
 WORKERS_PER_NODE = 4
 FAKES_DIR = os.path.dirname(os.path.abspath(__file__))
+# DragonAgentOptions fields only some Dragon builds' AgentSpec has (I10).
+TEMPLATE_FIELDS = frozenset({"chat_template_kwargs", "reply_format_prompt"})
+HAS_TEMPLATE_FIELDS = TEMPLATE_FIELDS <= set(
+    inspect.signature(importlib.import_module("dragon.ai.agent.batch").AgentSpec).parameters
+)
 
 
 # ============================================================================
@@ -108,12 +114,15 @@ async def bounded(coro, what: str, timeout: float = TEST_TIMEOUT):
 
 
 def agent_spec(
-    agent_id: str, queues: dict, runtime=None, turn_timeout: float = TURN_TIMEOUT
+    agent_id: str, queues: dict, runtime=None, turn_timeout: float = TURN_TIMEOUT, **options
 ) -> AgentSpec:
-    """RHAPSODY's spec; the backend maps it to Dragon's ``AgentSpec`` when the agent starts."""
+    """RHAPSODY's spec; the backend maps it to Dragon's ``AgentSpec`` when the agent starts.
+
+    ``options`` are more ``DragonAgentOptions`` fields.
+    """
     if runtime is None:
         runtime = RuntimeOptions(max_concurrent_llm_requests=8)
-    options = DragonAgentOptions(inference_queues=queues, runtime=runtime)
+    options = DragonAgentOptions(inference_queues=queues, runtime=runtime, **options)
     return AgentSpec(agent_id=agent_id, turn_timeout=turn_timeout, options=options)
 
 
@@ -742,3 +751,94 @@ async def test_agents_and_ai_tasks_share_a_streaming_backend(monkeypatch):
         assert set(report["first_prompt_nodes"]) == first_prompts
 
     await bounded(body(), "I9 agents and plain AITasks on a streaming backend")
+
+
+# ============================================================================
+# I10: per-agent chat template arguments and reply-format prompt
+# ============================================================================
+
+
+@pytest.mark.skipif(
+    not HAS_TEMPLATE_FIELDS,
+    reason="needs a Dragon whose AgentSpec has chat_template_kwargs and reply_format_prompt",
+)
+async def test_template_fields_reach_dragon_and_each_agents_model_calls(pipeline):
+    """Each model call of an agent with ``chat_template_kwargs`` carries them (request slot 11), and
+    no other agent's call does; ``{}`` sends none, as unset does.
+
+    An agent with
+    ``reply_format_prompt=""`` gets it in Dragon's spec, starts and answers. Without tools it makes
+    plain model calls, which carry no reply-format prompt, so the wire cannot show it.
+    """
+    no_thinking = {"enable_thinking": False}
+
+    async def body():
+        async with running(pipeline) as env:
+            agents, queues = env.agents, env.agents.inference_queues()
+            specs = [
+                agent_spec("i10-plain", queues),
+                agent_spec("i10-no-thinking", queues, chat_template_kwargs=no_thinking),
+                agent_spec("i10-empty", queues, chat_template_kwargs={}),
+                agent_spec("i10-noformat", queues, reply_format_prompt=""),
+            ]
+            noformat = agents._to_dragon_spec(specs[-1])
+            assert noformat.reply_format_prompt == "", noformat
+            assert agents._to_dragon_spec(specs[1]).chat_template_kwargs == no_thinking
+
+            await start_all(agents, specs)
+            turns = {
+                (s.agent_id, n): turn(f"{s.agent_id}-t{n}", s.agent_id)
+                for s in specs
+                for n in range(2)
+            }
+            await settle(await env.session.submit_tasks(list(turns.values())))
+            for (_, number), task in turns.items():
+                check_turn_answer(task, number)
+
+        report = pipeline.stop()
+        assert report is not None, "the fake pipeline did not report when stopped"
+        sent = report["chat_template_kwargs"]
+        assert sent == {
+            task["prompt"]: no_thinking if agent_id == "i10-no-thinking" else None
+            for (agent_id, _), task in turns.items()
+        }, sent
+
+    await bounded(body(), "I10 template fields on a Dragon that has them")
+
+
+@pytest.mark.skipif(
+    HAS_TEMPLATE_FIELDS,
+    reason="for a Dragon whose AgentSpec has no chat_template_kwargs or reply_format_prompt",
+)
+async def test_a_dragon_without_template_fields_refuses_only_agents_that_set_one(pipeline):
+    """Contract D5: an agent that sets a field this Dragon's ``AgentSpec`` lacks is reported as not
+    started, with ``NotImplementedError`` naming the field. Agents that leave them unset, or set
+    ``chat_template_kwargs={}``, start and answer as before."""
+
+    async def body():
+        async with running(pipeline) as env:
+            agents, queues = env.agents, env.agents.inference_queues()
+            failed = await agents.start_agents(
+                [
+                    agent_spec("i10-plain", queues),
+                    agent_spec("i10-empty", queues, chat_template_kwargs={}),
+                    agent_spec(
+                        "i10-no-thinking", queues, chat_template_kwargs={"enable_thinking": False}
+                    ),
+                    agent_spec("i10-noformat", queues, reply_format_prompt=""),
+                ]
+            )
+
+            assert set(failed) == {"i10-no-thinking", "i10-noformat"}, failed
+            assert type(failed["i10-no-thinking"]) is NotImplementedError
+            assert "chat_template_kwargs" in str(failed["i10-no-thinking"])
+            assert type(failed["i10-noformat"]) is NotImplementedError
+            assert "reply_format_prompt" in str(failed["i10-noformat"])
+            assert agents.agent_state("i10-no-thinking") is None
+
+            turns = [turn(f"{i}-t0", i) for i in ("i10-plain", "i10-empty")]
+            await settle(await env.session.submit_tasks(turns))
+            for task in turns:
+                check_turn_answer(task, 0)
+
+    await bounded(body(), "I10 template fields on a Dragon without them")

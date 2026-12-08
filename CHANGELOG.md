@@ -4,6 +4,20 @@
 
 ### Added
 
+- **`DragonAgentOptions.chat_template_kwargs` and `reply_format_prompt`** (experimental). Two
+  optional per-agent fields, for Dragon builds whose `AgentSpec` has them. `chat_template_kwargs`
+  (for example `{"enable_thinking": False}`) goes with every model call the agent makes;
+  `reply_format_prompt` replaces the text that tells the model Dragon's JSON reply format, and
+  `""` drops it. Each goes to Dragon's `AgentSpec` only when set: `None` leaves Dragon's default,
+  and so does `chat_template_kwargs={}`. Dragon builds without the fields, such as PyPI
+  `dragonhpc` 0.15.0, run agents that leave them unset as before. An agent that sets one on such a
+  build does not start, and `start_agents` reports a `NotImplementedError` that names the field
+  (contract decision D5), instead of Dragon's `TypeError`. Dragon checks the values.
+  - RHAPSODY's model clients send an agent's `chat_template_kwargs` on. The default client
+    merges them into its `chat_kwargs["chat_template_kwargs"]`, and the fleet client into
+    `extra_body["chat_template_kwargs"]`, where vLLM reads them; the agent's keys win. Before, the
+    fleet client would have passed them as a keyword that an OpenAI client refuses.
+
 - **`rhapsody.testing.agents`: the agent-backend conformance suite ships with RHAPSODY**
   (experimental). An engine's own package (Flowgentic, for example) subclasses
   `AgentBackendConformance` in its tests and gives it an `engine` fixture; the checks run in

@@ -61,6 +61,8 @@ class ModelClientConfig:
             max_requests) -> client``, where ``client`` has Dragon's client contract (``async
             chat(messages, tools=None, json_schema=None, continue_final_message=False,
             **kwargs) -> str`` and ``async shutdown()``). It must be importable on every node.
+            Dragon passes an agent's ``chat_template_kwargs``, when its ``AgentSpec`` sets them,
+            to ``chat()`` as a keyword on every call, so a client must send that keyword on.
         options: Picklable settings passed to the factory as its first argument.
     """
 
@@ -289,6 +291,15 @@ def client_agent_session(spec: Any, config: ModelClientConfig) -> Generator[Any,
         inner.close()
 
 
+def _template_kwargs(configured: Mapping[str, Any] | None, agent: Mapping[str, Any]) -> dict:
+    """The chat template arguments of one call: the client configuration's, then the agent's.
+
+    Dragon passes an agent's ``chat_template_kwargs`` (Dragon's ``AgentSpec`` field, set through
+    ``DragonAgentOptions``) to the client's ``chat()`` on every call; its keys win.
+    """
+    return {**dict(configured or {}), **agent}
+
+
 def placeholder_queues(hostnames: list[str]) -> dict[str, str]:
     """An ``inference_queues`` map for a client that does not read Dragon queues.
 
@@ -315,6 +326,11 @@ class DragonProxyClient:
         self, messages, tools=None, json_schema=None, continue_final_message=False, **kwargs
     ) -> str:
         agent_id = _current_agent_id()
+        call_kwargs = {**self._chat_kwargs, **kwargs}
+        if kwargs.get("chat_template_kwargs"):  # the agent's (Dragon passes them when set)
+            call_kwargs["chat_template_kwargs"] = _template_kwargs(
+                self._chat_kwargs.get("chat_template_kwargs"), kwargs["chat_template_kwargs"]
+            )
         try:
             reply = await self._proxy.chat(
                 messages,
@@ -322,7 +338,7 @@ class DragonProxyClient:
                 json_schema,
                 continue_final_message,
                 return_usage=True,
-                **{**self._chat_kwargs, **kwargs},
+                **call_kwargs,
             )
         except BaseException:
             if agent_id is not None:
@@ -344,7 +360,8 @@ def dragon_proxy_client(
     """Factory of the default client, built as Dragon's own default factory builds its proxy.
 
     ``options["chat_kwargs"]``, if given, goes to every call, for example
-    ``{"chat_template_kwargs": {"enable_thinking": False}}``.
+    ``{"chat_template_kwargs": {"enable_thinking": False}}``. An agent's own
+    ``chat_template_kwargs`` (``DragonAgentOptions``) are merged into those, its keys winning.
     """
     from dragon.ai.inference.llm_proxy import DragonQueueLLMProxy
 
@@ -363,7 +380,10 @@ class FleetChatClient:
 
     Dragon's agent loop asks for structured output: a JSON schema of tool requests and final
     answers, with its tools offered in the prompt. So the schema goes as an OpenAI
-    ``response_format``, and the tools with ``tool_choice="none"``.
+    ``response_format``, and the tools with ``tool_choice="none"``. An agent's
+    ``chat_template_kwargs`` (``DragonAgentOptions``), which an OpenAI client takes no keyword
+    for, go in ``extra_body["chat_template_kwargs"]``, where vLLM reads them, merged over the
+    configuration's, the agent's keys winning.
     """
 
     def __init__(
@@ -381,6 +401,8 @@ class FleetChatClient:
             raise RuntimeError(
                 "FleetChatClient.chat() called outside an agent turn: no agent id to route by"
             )
+        # The agent's chat template arguments, which Dragon passes when its AgentSpec sets them.
+        agent_template_kwargs = kwargs.pop("chat_template_kwargs", None)
         params = {**self._request_kwargs, **kwargs}
         if tools:
             params["tool_choice"] = "none"
@@ -389,12 +411,15 @@ class FleetChatClient:
                 "type": "json_schema",
                 "json_schema": {"name": RESPONSE_SCHEMA_NAME, "schema": json_schema},
             }
-        if continue_final_message:  # vLLM's own request fields
-            params["extra_body"] = {
-                **dict(params.get("extra_body") or {}),
-                "continue_final_message": True,
-                "add_generation_prompt": False,
-            }
+        extra_body = dict(params.get("extra_body") or {})  # vLLM's own request fields
+        if agent_template_kwargs:
+            extra_body["chat_template_kwargs"] = _template_kwargs(
+                extra_body.get("chat_template_kwargs"), agent_template_kwargs
+            )
+        if continue_final_message:
+            extra_body.update(continue_final_message=True, add_generation_prompt=False)
+        if extra_body:
+            params["extra_body"] = extra_body
         try:
             reply = await self._fleet.ainvoke(
                 agent_id, list(messages), tools=list(tools) if tools else None, **params
