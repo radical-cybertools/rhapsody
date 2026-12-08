@@ -4,6 +4,27 @@
 
 ### Added
 
+- **`Session(retained_tasks=100_000)`**: how many ended tasks the Session keeps for repeats, oldest
+  dropped first; `None` keeps all and `0` none. It replaces `Session._tasks`, which kept every task
+  object for the Session's life and was never read. A repeat of a dropped uid runs again.
+
+### Changed
+
+- **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
+  running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
+  and results and never reaches a backend. Before, a repeat of a running task was also sent to
+  the backend, which ran it again and kept it in place of the first task; a repeat of an ended
+  task ran again with a new future. A repeat of an ended task gets its `state`, `return_value`,
+  `response`, `exception` (its own copy, without the traceback), `stdout`, `stderr` and
+  `exit_code`, and a future that is already done. A repeat with another function (by module and
+  qualified name) or executable logs a warning and still attaches. A task its backend rejects is
+  not kept: its uid runs when submitted again, and that run settles the rejected task's future,
+  as before. A call that repeats a uid another call is still submitting waits for the backend's
+  answer. Repeats send no telemetry task events. To run the same work again, give it a new uid.
+  The Advanced Usage guide has the details.
+- **`submit_tasks()` waits for every backend of a call before it raises.** It raises the first
+  error in the order of the backends and logs the others, which were lost before. If the call is
+  cancelled meanwhile, it logs them all.
 - **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
   `error_type`, the exception's class name, so a failure could not be debugged from telemetry
   once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
@@ -17,6 +38,11 @@
 
 ### Fixed
 
+- **`wait_tasks()` on an ended task no longer keeps a future for it.** Each call gets a new future
+  that is already done.
+- **`DaskExecutionBackend` checks every task of a call before submitting any.** A call with a task
+  that has neither a function nor an executable now submits none of its tasks. Before, the tasks
+  ahead of it ran, although the call raised.
 - **Telemetry: function tasks labelled `executable="None"`** — a `ComputeTask` built with
   `function=` also stores `executable=None`, and the telemetry label took the executable whenever
   the key was present. Every function task's events, task spans and task metrics carried
