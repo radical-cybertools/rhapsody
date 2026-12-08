@@ -122,27 +122,6 @@ def _dragon_types() -> SimpleNamespace:
     return SimpleNamespace(AgentSpec=DragonAgentSpec, MCPServerConfig=MCPServerConfig)
 
 
-# DragonAgentOptions fields that only some Dragon builds' AgentSpec has. Each goes to Dragon only
-# when set, so builds without it keep running the agents that leave it unset.
-_OPTIONAL_DRAGON_FIELDS = ("chat_template_kwargs", "reply_format_prompt")
-
-
-@functools.cache
-def _keywords_of(spec_type: type) -> frozenset[str] | None:
-    """The keywords Dragon's ``AgentSpec`` constructor takes, read once per type.
-
-    None when it takes any keyword (``**kwargs``) or its signature cannot be read: then a field goes
-    to Dragon, which decides.
-    """
-    try:
-        parameters = inspect.signature(spec_type).parameters.values()
-    except (TypeError, ValueError):
-        return None
-    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
-        return None
-    return frozenset(p.name for p in parameters)
-
-
 class _Agent:
     """One agent's record; touched on the event loop only."""
 
@@ -186,6 +165,27 @@ def _check_timeout(label: str, value: Any, *, allow_zero: bool = False) -> None:
         raise ValueError(f"{label} must be a finite number of seconds, got {value!r}")
     if value < 0 or (value == 0 and not allow_zero):
         raise ValueError(f"{label} must be {'>= 0' if allow_zero else '> 0'}, got {value!r}")
+
+
+# DragonAgentOptions fields that only some Dragon builds' AgentSpec has. Each goes to Dragon only
+# when set, so builds without it keep running the agents that leave it unset.
+_OPTIONAL_DRAGON_FIELDS = ("chat_template_kwargs", "reply_format_prompt")
+
+
+@functools.cache
+def _keywords_of(spec_type: type) -> frozenset[str] | None:
+    """The keywords Dragon's ``AgentSpec`` constructor takes, read once per type.
+
+    None when it takes any keyword (``**kwargs``) or its signature cannot be read: then a field goes
+    to Dragon, which decides.
+    """
+    try:
+        parameters = inspect.signature(spec_type).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return None
+    return frozenset(p.name for p in parameters)
 
 
 class DragonAgentBackend(AgentBackend):
