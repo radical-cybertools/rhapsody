@@ -12,8 +12,8 @@ from types import SimpleNamespace
 
 from rhapsody.backends.ai.openai_chat import ChatSupport
 
-# The request MTU-172's agents send (Flowgentic's HTTPTransport, captured): one IMPECCABLE stage
-# job after its first round of tool calls.
+# A request recorded from a Flowgentic agent run (its HTTPTransport): one IMPECCABLE stage job
+# after its first round of tool calls.
 AGENT_REQUEST = {
     "model": "Qwen3-8B",
     "messages": [
