@@ -108,6 +108,9 @@ if __name__ == "__main__":
     dragon -m my_script.py
     ```
 
+!!! note "Starting processes through Dragon's `multiprocessing` bridge"
+    Importing `DragonVllmInferenceBackend` imports `dragon.ai.inference`, which sets `DRAGON_PATCH_MP` to `""`, so a program that also starts processes through the bridge should set `os.environ["DRAGON_PATCH_MP"] = "True"` after that import, or those processes fail with `ValueError: cannot find context for 'dragon'`.
+
 ### Configuration
 
 `DragonVllmInferenceBackend` takes typed configuration objects — re-exported as-is from `dragon.ai.inference` via `rhapsody.backends.ai.config` — instead of a YAML file. `model` is required; `hardware`, `batching`, `guardrails`, and `dynamic_worker` are optional and default to sensible values (single node/GPU, request batching enabled, guardrails and dynamic worker scaling off) when omitted.
