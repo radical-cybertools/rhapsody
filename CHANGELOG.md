@@ -16,14 +16,19 @@
   - BEHAVIOUR CHANGE: a cancelled or failing `initialize()` returns only after the cleanup: as
     long as vLLM takes to finish loading (at most 10 minutes) plus `destroy()` (at most 120 s). A
     timeout around `initialize()` stretches by as much. Cancelling it a second time ends the
-    wait, not the cleanup. The start logs a warning when it cleans up.
-  - A pipeline still starting after those 10 minutes is destroyed when it is up, if the program
-    still runs. A restart in the meantime builds a second pipeline beside it, which competes for
-    the same GPUs.
+    wait, not the cleanup. The start logs a warning when it cleans up, and its own error as a
+    warning if its caller was cancelled (`initialize()` then raises `CancelledError`).
+  - A pipeline still starting after those 10 minutes is destroyed by the thread that builds it,
+    once it is up; if it fails instead, that thread closes the input queue. The program waits for
+    that thread at exit, even after the event loop closed. A restart in the meantime builds a
+    second pipeline beside it, which competes for the same GPUs.
   - `shutdown()` during a start stops it and waits for its cleanup; `initialize()` then raises
     `RuntimeError`. One teardown runs at a time: two `shutdown()` calls at once destroy the
     pipeline once. If the call that began the teardown is cancelled, the others finish it and
     wait for its `destroy()`.
+  - Unchanged: a `shutdown()` that is itself cancelled, also by the end of `asyncio.run()`, stops
+    waiting at once, and its `destroy()` goes on in a daemon thread that the program does not
+    wait for. Await `shutdown()` before the program ends.
   - A second `initialize()` during a start (`submit_tasks()` starts the backend too) waits for
     that start instead of building a second pipeline, and raises `RuntimeError` (with the start's
     error as its cause) if the start fails.
