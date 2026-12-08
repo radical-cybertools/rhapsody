@@ -188,6 +188,32 @@ async def test_prebatch_zero_wait_sends_a_lone_request_at_once(monkeypatch):
             assert time.perf_counter() - start >= 0.4
 
 
+async def test_prebatch_groups_that_cannot_share_an_item_wait_one_window_in_all(monkeypatch):
+    """Requests that differ in seed go in items of their own, one after another.
+
+    Each waits the window from its own arrival, not a new window after the item before it: N groups
+    finish in about one window plus N generations, not N windows.
+    """
+    use_support(monkeypatch)
+    pipeline = FakePipeline(delay=0.05)  # 50 ms per generation
+    n, window = 5, 0.2
+    async with running_backend(
+        monkeypatch, pipeline=pipeline, max_batch_wait_ms=window * 1000, timeout_s=2
+    ) as (backend, _):
+        async with http_client(backend) as client:
+            await post(client, simple())  # the first one waits for the tokenizer
+            pipeline.input_queue.items.clear()
+            start = time.perf_counter()
+            results = await asyncio.gather(
+                *(post(client, simple(temperature=0, seed=seed)) for seed in range(n))
+            )
+            elapsed = time.perf_counter() - start
+    assert [r[0] for r in results] == [200] * n
+    assert sorted(item[8]["seed"] for item in pipeline.input_queue.items) == list(range(n))
+    # One window and n generations is 0.45 s; a window per group would be n * 0.25 = 1.25 s.
+    assert elapsed < window + n * 0.05 + 0.3, elapsed
+
+
 async def test_prebatch_a_request_cancelled_before_its_batch_is_never_sent(monkeypatch):
     """A client that goes away (aiohttp cancels the handler) while its request waits for the
     batch window: the request leaves the pending list, and Dragon never gets it."""
@@ -272,7 +298,7 @@ async def test_prebatch_with_guardrails_refuses_chat(monkeypatch):
     assert pipeline.input_queue.items == []
 
 
-@pytest.mark.parametrize("wait", [-1, "10", None])
+@pytest.mark.parametrize("wait", [-1, "10", None, True])
 def test_max_batch_wait_ms_must_be_a_number_not_below_zero(wait):
     with pytest.raises(ValueError, match="max_batch_wait_ms"):
         DragonVllmInferenceBackend(model=model_config(), max_batch_wait_ms=wait)
@@ -319,6 +345,32 @@ async def test_prebatch_dragon_errors(monkeypatch, answer, status, message):
     assert got_status == status
     assert message in out["error"]["message"]
     assert out["error"]["code"] == status
+
+
+async def test_prebatch_dragon_s_failure_text_is_500(monkeypatch):
+    """PyPI dragonhpc 0.15.0 answers a failed generation with a text reply, not an exception.
+
+    A "required" request would read it as no tool calls: the route answers 500 instead, without the
+    traceback.
+    """
+    use_support(monkeypatch, chat_support(per_request_sampling=False))
+    failure = (
+        "LLM inference failed. Please try again later. Exception: CUDA out of memory\n"
+        "Traceback: File engine.py, line 9"
+    )
+    pipeline = FakePipeline(chat_respond=lambda prompt, item: {"assistant": failure})
+    async with running_backend(monkeypatch, pipeline=pipeline) as (backend, _):
+        async with http_client(backend) as client:
+            # without its sampling fields, which that build refuses
+            body = {k: v for k, v in AGENT_REQUEST.items() if k not in _SAMPLING}
+            status, out = await post(client, body)
+    assert status == 500
+    assert "CUDA out of memory" in out["error"]["message"]
+    assert "Traceback" not in out["error"]["message"]
+    assert len(pipeline.input_queue.items) == 1
+
+
+_SAMPLING = ("temperature", "seed", "max_tokens")
 
 
 async def test_prebatch_no_reply_in_time_is_504(monkeypatch):
@@ -470,6 +522,28 @@ async def test_a_failed_load_answers_500_and_says_why(monkeypatch):
             status, out = await post(client, simple())
     assert status == 500
     assert "no tokenizer files" in out["error"]["message"]
+
+
+async def test_the_next_request_loads_again_after_a_failed_load(monkeypatch):
+    """A Hugging Face hub error at start passes: the request that got it answers 500, the next
+    one loads again and is served."""
+    loads = []
+
+    def load(model, tool_call_parser, reasoning_parser):
+        loads.append(model.model_name)
+        if len(loads) == 1:
+            raise OSError("hub unreachable")
+        return chat_support()
+
+    monkeypatch.setattr(vllm_mod, "_load_chat_support", load)
+    async with running_backend(monkeypatch) as (backend, _):
+        async with http_client(backend) as client:
+            failed = await post(client, simple())
+            await asyncio.sleep(0)  # the load's done callback
+            served = await post(client, simple())
+    assert failed[0] == 500 and "hub unreachable" in failed[1]["error"]["message"]
+    assert served[0] == 200
+    assert len(loads) == 2
 
 
 async def test_the_model_loads_once_for_all_requests(monkeypatch):

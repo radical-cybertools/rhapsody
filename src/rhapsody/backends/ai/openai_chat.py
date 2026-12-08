@@ -23,6 +23,7 @@ request. Everything else here is plain Python, so it can be tested without them.
 """
 
 import copy
+import functools
 import json
 import logging
 import time
@@ -182,7 +183,7 @@ class PreparedChat:
     # (prepare(text_prompt=True)); None when no text does, or when not asked for.
     prompt_text: Optional[str] = None
 
-    @property
+    @functools.cached_property
     def options_key(self) -> str:
         """Requests with the same key can share one Dragon pre-batch item: same schema, same
         sampling, and a text prompt. A pre-batch item takes only text prompts (Dragon reads a list
@@ -192,6 +193,8 @@ class PreparedChat:
         A ``max_tokens`` the request did not set is the context left, so it differs with the
         prompt's length: such requests share an item whatever their value (see
         :func:`batch_sampling_override`).
+
+        Computed once: the batch processor reads it for every pending request at every batch.
         """
         override = self.sampling_override
         if override is not None and self.request.max_tokens is None:
@@ -708,6 +711,8 @@ class ChatSupport:
         adds none); so does the text without its leading BOS when the tokenizer adds that BOS
         again (Llama's).
         """
+        if not self._adds_special_tokens:
+            return text  # vLLM's tokenization is then the route's: the ids are the text's
         candidates = [text]
         bos = getattr(self.tokenizer, "bos_token", None)
         if isinstance(bos, str) and bos and text.startswith(bos):
@@ -716,6 +721,16 @@ class ChatSupport:
             if list(self.tokenizer.encode(candidate, add_special_tokens=True)) == ids:
                 return candidate
         return None
+
+    @functools.cached_property
+    def _adds_special_tokens(self) -> bool:
+        """Whether the tokenizer adds special tokens when asked to (Llama's BOS; Qwen3's none).
+
+        A tokenizer adds the same ones to any text, so one probe tells.
+        """
+        probe = "Hello, world."
+        added = self.tokenizer.encode(probe, add_special_tokens=True)
+        return list(added) != list(self.tokenizer.encode(probe, add_special_tokens=False))
 
     def _sampling(self, request: ChatRequest, prompt_len: int) -> tuple[Optional[dict], int]:
         """The sampling override and the reply's token limit (vllm's get_max_tokens and
@@ -898,6 +913,15 @@ def _vllm_attr(paths: tuple[str, ...], name: str) -> Any:
     raise ImportError(f"{name} not found in {paths}")
 
 
+def _vllm_version() -> str:
+    try:
+        import vllm
+
+        return str(getattr(vllm, "__version__", "?"))
+    except ImportError:
+        return "?"
+
+
 def load_chat_support(
     model: Any,
     *,
@@ -958,6 +982,13 @@ def load_chat_support(
     if reasoning_parser:
         manager = _vllm_attr(("vllm.reasoning",), "ReasoningParserManager")
         reasoning_parser_cls = manager.get_reasoning_parser(reasoning_parser)
+        if not callable(getattr(reasoning_parser_cls, "extract_reasoning", None)):
+            # vLLM 0.11 named it extract_reasoning_content; its qwen3 parser also ignores
+            # enable_thinking. One error here, not one per reply.
+            raise RuntimeError(
+                f"vLLM {_vllm_version()}'s reasoning parser {reasoning_parser!r} has no "
+                "extract_reasoning(): the chat route needs a newer vLLM (it is tested with 0.19.1)"
+            )
 
     return ChatSupport(
         tokenizer,

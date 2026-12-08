@@ -52,6 +52,9 @@ _QUEUE_REGISTRY = {}
 # can shorten it).
 _BATCH_RESPONSE_TIMEOUT_S = 300
 
+# How PyPI dragonhpc 0.15.0's LLM worker starts the reply it sends for a failed generation.
+_DRAGON_FAILED_REPLY = "LLM inference failed."
+
 # Late response queues: how often and how much of them is read, and when to warn about many.
 _DRAIN_INTERVAL_S = 0.1
 _DRAIN_MAX_ITEMS_PER_TICK = 50
@@ -295,7 +298,7 @@ class DragonVllmInferenceBackend(BaseBackend):
     - Serialization-safe (lazy queue initialization)
 
     Batching Strategy:
-    - Collects requests for max_batch_wait_ms milliseconds
+    - Collects requests until max_batch_wait_ms after the oldest waiting one arrived
     - OR until batch reaches max_batch_size requests
     - Then submits entire batch to pipeline
     - Distributes responses back to individual waiting requests
@@ -350,8 +353,9 @@ class DragonVllmInferenceBackend(BaseBackend):
 
     Args:
         max_batch_wait_ms: Pre-batch only: how long a batch waits for more requests after its
-            first one. 0 sends it at once; requests that arrive while a batch is in flight form
-            the next one.
+            first one arrived. 0 sends it at once; requests that arrive while a batch is in flight
+            form the next one, sent when that batch is answered if they have waited this long
+            already.
         tool_call_parser: vLLM's tool parser for the chat route (``"hermes"`` for Qwen3), or None:
             then the route refuses ``tool_choice`` other than ``"none"``, as ``vllm serve`` does
             without ``--tool-call-parser``.
@@ -432,7 +436,11 @@ class DragonVllmInferenceBackend(BaseBackend):
                 f"max_inflight_requests must be at least 1, got {max_inflight_requests}"
             )
         self.max_inflight_requests = max_inflight_requests
-        if not isinstance(max_batch_wait_ms, (int, float)) or max_batch_wait_ms < 0:
+        if (
+            isinstance(max_batch_wait_ms, bool)
+            or not isinstance(max_batch_wait_ms, (int, float))
+            or max_batch_wait_ms < 0
+        ):
             raise ValueError(f"max_batch_wait_ms must be 0 or more, got {max_batch_wait_ms!r}")
         self._proxy: Any = None  # dynamic mode: made by initialize()
         self._dynamic_runs: set[asyncio.Task] = set()  # dynamic mode: one per task in flight
@@ -657,7 +665,7 @@ class DragonVllmInferenceBackend(BaseBackend):
 
         Strategy:
         1. Wait for at least one request to arrive
-        2. Accumulate more requests for up to max_batch_wait_ms
+        2. Accumulate more requests until max_batch_wait_ms after the oldest pending one arrived
         3. OR process immediately if batch reaches max_batch_size
         4. Submit combined batch to pipeline
         5. Distribute responses back to individual futures
@@ -672,11 +680,19 @@ class DragonVllmInferenceBackend(BaseBackend):
                 await self._new_request_event.wait()
                 self._new_request_event.clear()
 
-                # Now accumulate requests for a short time
-                accumulation_start = asyncio.get_event_loop().time()
-                accumulation_deadline = accumulation_start + (self.max_batch_wait_ms / 1000.0)
+                # Accumulate requests until max_batch_wait_ms after the oldest pending one arrived
+                # (the list is in arrival order). Requests that arrived while an earlier batch was
+                # generating, such as chat requests left for a next batch because their sampling or
+                # schema differs, have waited already: they are not held a further window.
+                async with self._batch_lock:
+                    oldest = (
+                        self._pending_requests[0].enqueued_at
+                        if self._pending_requests
+                        else time.perf_counter()
+                    )
+                accumulation_deadline = oldest + self.max_batch_wait_ms / 1000.0
 
-                while asyncio.get_event_loop().time() < accumulation_deadline:
+                while time.perf_counter() < accumulation_deadline:
                     async with self._batch_lock:
                         # If we hit max batch size, stop accumulating
                         if len(self._pending_requests) >= self.max_batch_size:
@@ -1297,26 +1313,35 @@ class DragonVllmInferenceBackend(BaseBackend):
     # ------------------------------------------------------------------ chat completions
 
     def _start_chat_support(self) -> None:
-        """Start loading what the chat route needs, in its own thread (once)."""
+        """Start loading what the chat route needs, in its own thread: once, or again after a load
+        failed (a Hugging Face hub error can pass)."""
         if self._chat_support is not None:
             return
-        self._chat_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="rhapsody-chat"
-        )
-        self._chat_support = asyncio.get_running_loop().run_in_executor(
+        if self._chat_executor is None:
+            self._chat_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="rhapsody-chat"
+            )
+        loading = asyncio.get_running_loop().run_in_executor(
             self._chat_executor,
             _load_chat_support,
             self.model,
             self.tool_call_parser,
             self.reasoning_parser,
         )
+        self._chat_support = loading
 
         def report(future: asyncio.Future) -> None:
             if future.cancelled():
                 return
             error = future.exception()
             if error is not None:
-                logger.error(f"The chat route cannot serve requests: {error!r}")
+                # The requests waiting for this load get its error; the next one loads again.
+                if self._chat_support is loading:
+                    self._chat_support = None
+                logger.error(
+                    f"The chat route cannot serve requests: {error!r}; the next chat request "
+                    "loads again"
+                )
             else:
                 logger.info(
                     f"Chat route ready (tool_call_parser={self.tool_call_parser}, "
@@ -1399,6 +1424,12 @@ class DragonVllmInferenceBackend(BaseBackend):
         if not isinstance(raw, dict):
             return str(raw), None, None
         text = raw.get("assistant")
+        if isinstance(text, str) and text.startswith(_DRAGON_FAILED_REPLY):
+            # PyPI dragonhpc 0.15.0 answers a failed generation with this text as the reply (the lux
+            # build sends an exception); the traceback after it stays in the log.
+            logger.error(f"Dragon's generation failed: {text}")
+            message = text.split("\nTraceback:", 1)[0]
+            raise ChatRequestError(message, status=500)
         return (
             "" if text is None else str(text),
             raw.get("finish_reason"),

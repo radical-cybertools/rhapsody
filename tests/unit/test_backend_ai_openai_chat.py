@@ -351,10 +351,40 @@ def test_text_prompt_is_text_vllm_tokenizes_to_the_prompt_s_ids(tokenizer, field
     assert support.prepare(body(**fields)).prompt_text is None  # only when asked for
 
 
+class CountingTokenizer(FakeTokenizer):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.encoded = []  # the text of every encode()
+
+    def encode(self, text, add_special_tokens=True):
+        self.encoded.append(text)
+        return super().encode(text, add_special_tokens)
+
+
+@pytest.mark.parametrize(
+    ("tokenizer_kwargs", "encodes"),
+    [
+        ({}, 1),  # Qwen3: adds no special tokens, so vLLM's tokenization is the route's
+        ({"bos_token": "<s>", "template_bos": True}, 3),  # Llama: checks the text, then without BOS
+    ],
+)
+def test_a_prebatch_prompt_is_encoded_again_only_if_the_tokenizer_adds_tokens(
+    tokenizer_kwargs, encodes
+):
+    tokenizer = CountingTokenizer(**tokenizer_kwargs)
+    support = chat_support(tokenizer=tokenizer)
+    support.prepare(body(), text_prompt=True)  # the first one also probes the tokenizer
+    tokenizer.encoded.clear()
+    prepared = support.prepare(body(), text_prompt=True)
+    assert len(tokenizer.encoded) == encodes
+    assert prepared.prompt_text is not None
+
+
 def test_only_requests_with_text_prompts_share_a_prebatch_item():
     qwen = chat_support()
     a, b = (qwen.prepare(body(temperature=0), text_prompt=True) for _ in range(2))
     assert a.options_key == b.options_key
+    assert a.__dict__["options_key"] == a.options_key  # computed once, kept
     assert qwen.prepare(body(temperature=1), text_prompt=True).options_key != a.options_key
     no_text = chat_support(tokenizer=FakeTokenizer(bos_token="<s>"))
     c, d = (no_text.prepare(body(temperature=0), text_prompt=True) for _ in range(2))
@@ -757,3 +787,43 @@ def test_without_dragon_counts_the_route_counts_the_reply():
     out, _ = reply(body(), "a b c d", support=support, finish_reason=None, completion_tokens=None)
     assert out["choices"][0]["finish_reason"] == "length"
     assert out["usage"]["completion_tokens"] == 4
+
+
+@pytest.mark.parametrize("old_vllm", [True, False])
+def test_a_vllm_without_extract_reasoning_fails_at_load(monkeypatch, old_vllm):
+    """VLLM 0.11's reasoning parsers have extract_reasoning_content() instead: one clear error when
+    the route loads, not a 500 for every reply."""
+    import sys
+    import types
+
+    from rhapsody.backends.ai import openai_chat
+
+    class OldParser:
+        def extract_reasoning_content(self, model_output, request): ...
+
+    class Parser:
+        def extract_reasoning(self, model_output, request): ...
+
+    parser = OldParser if old_vllm else Parser
+    found = {
+        "ChatCompletionRequest": object,
+        "ReasoningParserManager": types.SimpleNamespace(get_reasoning_parser=lambda name: parser),
+    }
+    monkeypatch.setattr(openai_chat, "_vllm_attr", lambda paths, name: found[name])
+    monkeypatch.setitem(sys.modules, "transformers", types.ModuleType("transformers"))
+    model = types.SimpleNamespace(model_name="m", hf_token=None, max_model_len=64, max_tokens=16)
+
+    def load():
+        return openai_chat.load_chat_support(
+            model,
+            tool_call_parser=None,
+            reasoning_parser="qwen3",
+            validate_sampling=None,
+            tokenizer_factory=lambda model: FakeTokenizer(),
+        )
+
+    if old_vllm:
+        with pytest.raises(RuntimeError, match=r"no extract_reasoning\(\).*tested with 0\.19\.1"):
+            load()
+    else:
+        assert load().reasoning_parser_cls is Parser

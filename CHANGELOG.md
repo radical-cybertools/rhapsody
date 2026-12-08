@@ -112,8 +112,10 @@
   messages are the whole conversation. With guardrails on, the route refuses chat requests
   (HTTP 400) in every mode: in pre-batch mode Dragon's guardrails worker drops the JSON schema and
   answers refused prompts before the others, so replies would reach the wrong requests.
-- **`max_batch_wait_ms` is documented as the time a pre-batch waits after its first request,** and
-  0 sends it at once. A negative or non-number value raises `ValueError`.
+- **A pre-batch waits `max_batch_wait_ms` after its first request arrived,** as documented now,
+  and 0 sends it at once. Requests that arrived while the batch before was generating are sent as
+  soon as it is answered if they have waited that long already; before, they waited a further
+  window. A negative, boolean or non-number value raises `ValueError`.
 - **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
   agent API is now an engine-neutral contract that Dragon implements first and other engines
   (Flowgentic, LangGraph) can implement in their own packages. See
