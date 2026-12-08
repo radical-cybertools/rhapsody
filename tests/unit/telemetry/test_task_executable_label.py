@@ -26,6 +26,16 @@ def work(x=0):
 def test_function_task_is_labelled_with_the_function_name():
     assert _task_executable(ComputeTask(function=work)) == "work"
     assert _task_executable(ComputeTask(function=functools.partial(work, 1))) == "work"
+    assert _task_executable(ComputeTask(function=lambda: 0)) == "<lambda>"
+
+
+class Callable:
+    def __call__(self):
+        return 0
+
+
+def test_callable_instance_task_is_labelled_with_the_class_name():
+    assert _task_executable(ComputeTask(function=Callable())) == "Callable"
 
 
 def test_executable_task_is_labelled_with_the_executable():
