@@ -1,22 +1,19 @@
-"""J3 (I6): DragonAgentBackend at scale, on a Batch over two nodes, on both model-client paths.
+"""J3 (I6): DragonAgentBackend at scale, on a Batch over two nodes, with Dragon's model client.
 
 ``RHAPSODY_AGENTS_SCALE_N`` agents (default 1000) take ``RHAPSODY_AGENTS_SCALE_TURNS`` turns each
-(default 3), all submitted at once, on one Batch that spans two nodes:
+(default 3), all submitted at once, on one Batch that spans two nodes. The agents use Dragon's
+default model client, its queue proxy, as in I1. One fake pipeline (``fake_agent_pipeline.serve``)
+answers for every host: ``inference_queues()`` maps every Batch host to the input queue of one
+dynamic-mode inference backend, and a Dragon queue can be reached from any node, so the agents on
+the second node send their calls across nodes. The pipeline tells the nodes apart by the node of
+each sender's reply queue.
 
-- ``default``: Dragon's proxy client, as in I1. One fake pipeline (``fake_agent_pipeline.serve``)
-  answers for every host: ``inference_queues()`` maps every Batch host to the input queue of one
-  dynamic-mode inference backend, and a Dragon queue can be reached from any node, so the agents on
-  the second node send their calls across nodes. The pipeline tells the nodes apart by the node of
-  each sender's reply queue.
-- ``fleet``: the fleet client (``FLEET_FACTORY``) with the builder ``fake_agent_pipeline:fake_fleet``.
-  Each agent runtime process (one per Batch manager) builds its own ``FakeFleet``, which counts its
-  calls and tokens and reports them on a Dragon queue when the runtime closes it.
-
-Each path checks that every turn ends, once, DONE and in order per agent; that the usage of the
-turns adds up to what the fakes counted; that the agents ran on both nodes; that the client's RSS
-stays bounded; and that nothing is left behind on either node. Times, rates, RSS and placement go
-to the JSON file ``RHAPSODY_AGENTS_SCALE_METRICS`` (default ``agents_scale_metrics.json`` in the
-working directory), one entry per path.
+The test checks that every turn ends, once, DONE and in order per agent; that the pipeline answered
+one model call per turn (Dragon's turn results carry no token counts, so the turns' assistant
+messages count the calls); that the agents ran on both nodes; that the client's RSS stays bounded;
+and that nothing is left behind on either node. Times, rates, RSS and placement go to the JSON file
+``RHAPSODY_AGENTS_SCALE_METRICS`` (default ``agents_scale_metrics.json`` in the working directory),
+under ``default``.
 
 Run under the Dragon launcher on two nodes, with this directory on ``PYTHONPATH``::
 
@@ -30,7 +27,6 @@ nodes. Each test is bounded by ``RHAPSODY_AGENTS_SCALE_TIMEOUT`` (default 1080 s
 import asyncio
 import json
 import os
-import queue
 import time
 from collections import Counter
 
@@ -77,8 +73,6 @@ from test_dragon_agents_runtime import running  # noqa: E402
 from test_dragon_agents_runtime import settle  # noqa: E402
 from test_dragon_agents_runtime import turn  # noqa: E402
 
-from rhapsody.backends.agents._experimental import FLEET_FACTORY  # noqa: E402
-from rhapsody.backends.agents._experimental import ModelClientConfig  # noqa: E402
 from rhapsody.backends.agents.config import AgentSpec  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentOptions  # noqa: E402
 
@@ -89,7 +83,6 @@ RSS_GROWTH_LIMIT_MB = float(os.environ.get("RHAPSODY_AGENTS_SCALE_RSS_MB", "1024
 METRICS_PATH = os.environ.get("RHAPSODY_AGENTS_SCALE_METRICS", "agents_scale_metrics.json")
 SCALE_TURN_TIMEOUT = 300.0  # AgentSpec.turn_timeout; Dragon counts it from when the turn runs
 STOP_TIMEOUT = 300.0  # running turns may take this long at stop_agents(); none should be left
-REPORT_TIMEOUT = 60.0  # seconds the fleets have to report once their agents are stopped
 PROBE_TIMEOUT = 60.0  # seconds a snapshot of another node may take
 TERMINAL = {"DONE", "FAILED", "CANCELED"}
 CASES = pytest.mark.parametrize(
@@ -145,13 +138,13 @@ def not_done(tasks, limit: int = 5) -> list[str]:
     return found
 
 
-def usage_totals(tasks) -> dict:
-    """The turns' usage, summed per key (``partial`` counts the turns marked partial)."""
-    totals = Counter()
-    for task in tasks:
-        for key, value in (task.get("usage") or {}).items():
-            totals[key] += int(value)
-    return dict(totals)
+def model_calls(tasks) -> int:
+    """The turns' model calls: each call of an agent without tools adds one assistant message to its
+    turn's ``new_messages``."""
+    return sum(
+        sum(message.get("role") == "assistant" for message in task["return_value"].new_messages)
+        for task in tasks
+    )
 
 
 def probe_node(host: str) -> dict:
@@ -195,29 +188,6 @@ async def remote_leftovers(before: dict[str, dict]) -> dict[str, dict]:
         await asyncio.sleep(1.0)
 
 
-async def fleet_reports(report_queue, expected_calls: int) -> tuple[dict, dict]:
-    """``start`` and ``close`` records of the fleets, by fleet id.
-
-    Reads until every fleet that started has closed and the closed fleets answered
-    ``expected_calls`` calls, or ``REPORT_TIMEOUT`` passed.
-    """
-    started: dict[str, dict] = {}
-    closed: dict[str, dict] = {}
-    deadline = time.monotonic() + REPORT_TIMEOUT
-    while True:
-        calls = sum(record["calls"] for record in closed.values())
-        if started and set(started) <= set(closed) and calls >= expected_calls:
-            return started, closed
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return started, closed
-        try:
-            record = await asyncio.to_thread(report_queue.get, timeout=min(left, 1.0))
-        except queue.Empty:
-            continue
-        (started if record["event"] == "start" else closed)[record["fleet"]] = record
-
-
 def write_metrics(entry: dict) -> None:
     """Merge ``entry`` into the metrics file, under its client path."""
     try:
@@ -235,36 +205,21 @@ def write_metrics(entry: dict) -> None:
 # ============================================================================
 
 
-async def run_scale(client: str, n_agents: int, n_turns: int, metrics: dict) -> None:
-    """Run ``n_agents`` x ``n_turns`` on ``client`` (``"default"`` or ``"fleet"``).
+async def run_scale(n_agents: int, n_turns: int, metrics: dict) -> None:
+    """Run ``n_agents`` x ``n_turns`` with Dragon's default model client and one fake pipeline.
 
     Fills ``metrics`` as it goes, so a failed run still reports how far it got.
     """
-    from dragon.native.queue import Queue
-
     seconds, rss = metrics["seconds"], metrics["rss_mb"]
     rss["test_start"] = rss_mb()
-    pipeline = report_queue = model_client = None
-    if client == "default":
-        pipeline = Pipeline()
-    else:
-        report_queue = Queue()
-        model_client = ModelClientConfig(
-            factory=FLEET_FACTORY,
-            options={
-                "builder": "fake_agent_pipeline:fake_fleet",
-                "builder_kwargs": {"report": fake.encode_handle(report_queue)},
-            },
-        )
+    pipeline = Pipeline()
     local_host = current().hostname
     try:
         procs_before, shm_before = our_processes(), our_shm()
         remote_before = await node_snapshots([h for h in ALLOCATION_HOSTS if h != local_host])
 
         t0 = time.monotonic()
-        async with running(
-            pipeline, model_client=model_client, num_nodes=NUM_NODES, stop_timeout=STOP_TIMEOUT
-        ) as env:
+        async with running(pipeline, num_nodes=NUM_NODES, stop_timeout=STOP_TIMEOUT) as env:
             seconds["backends_up"] = time.monotonic() - t0
             rss["backends_up"] = rss_mb()
             agents = env.agents
@@ -275,7 +230,7 @@ async def run_scale(client: str, n_agents: int, n_turns: int, metrics: dict) -> 
             queues = agents.inference_queues()
             assert sorted(queues) == hosts and all(q is not None for q in queues.values())
 
-            ids = [f"j3-{client}-{i:05d}" for i in range(n_agents)]
+            ids = [f"j3-{i:05d}" for i in range(n_agents)]
             t = time.monotonic()
             failed = await agents.start_agents([scale_spec(i, queues) for i in ids])
             seconds["start"] = time.monotonic() - t
@@ -309,20 +264,17 @@ async def run_scale(client: str, n_agents: int, n_turns: int, metrics: dict) -> 
             bad = not_done(turns.values())
             assert not bad, f"{len(uids) - states['DONE']} turns not DONE, e.g. {bad}"
             for (_, number), task in turns.items():
-                check_turn_answer(task, number)  # answer, TurnResult.turn and usage, in order
+                check_turn_answer(task, number)  # answer, TurnResult.turn and no usage, in order
 
-            totals = usage_totals(turns.values())
-            metrics["turn_usage"] = totals
-            assert totals["model_calls"] == len(uids) and totals["partial"] == 0
+            calls = model_calls(turns.values())
+            metrics["model_calls"] = calls
+            assert calls == len(uids), f"{calls} model calls for {len(uids)} turns"
 
             t = time.monotonic()
             not_closed = await agents.stop_agents(timeout=STOP_TIMEOUT)
             seconds["stop"] = time.monotonic() - t
             assert not_closed == {}, f"{len(not_closed)} sessions not closed"
             rss["stopped"] = rss_mb()
-
-            if client == "fleet":
-                started, closed = await fleet_reports(report_queue, totals["model_calls"])
             t_teardown = time.monotonic()
         seconds["teardown"] = time.monotonic() - t_teardown
         rss["torn_down"] = rss_mb()
@@ -332,12 +284,9 @@ async def run_scale(client: str, n_agents: int, n_turns: int, metrics: dict) -> 
         metrics["agents_per_s"] = round(n_agents / seconds["start"], 2)
         metrics["turns_per_s"] = round(len(uids) / seconds["turns"], 2)
 
-        if client == "default":
-            report, pipeline = pipeline.stop(), None
-            assert report is not None, "the fake pipeline did not report when stopped"
-            check_pipeline_report(report, totals, ids, metrics)
-        else:
-            check_fleet_reports(started, closed, totals, ids, metrics)
+        report, pipeline = pipeline.stop(), None
+        assert report is not None, "the fake pipeline did not report when stopped"
+        check_pipeline_report(report, calls, ids, metrics)
 
         assert growth < RSS_GROWTH_LIMIT_MB, (
             f"client RSS grew {growth:.0f} MiB over the run (limit {RSS_GROWTH_LIMIT_MB:.0f})"
@@ -355,18 +304,13 @@ async def run_scale(client: str, n_agents: int, n_turns: int, metrics: dict) -> 
     finally:
         if pipeline is not None:
             pipeline.stop()
-        if report_queue is not None:
-            report_queue.destroy()
 
 
-def check_pipeline_report(report: dict, totals: dict, ids: list[str], metrics: dict) -> None:
-    """The fake pipeline answered every turn, counted the same tokens, and saw both nodes."""
+def check_pipeline_report(report: dict, calls: int, ids: list[str], metrics: dict) -> None:
+    """The fake pipeline answered each of the turns' ``calls`` model calls, and saw both nodes."""
     metrics["fake_counts"] = {"handled": report["handled"], "usage": report["usage"]}
     assert report["rejected"] == [], f"requests of an unexpected shape: {report['rejected'][:5]}"
-    assert report["handled"] == totals["model_calls"]
-    assert report["usage"] == {
-        key: totals[key] for key in ("prompt_tokens", "output_tokens", "cached_prompt_tokens")
-    }
+    assert report["handled"] == calls
     nodes = {a: report["first_prompt_nodes"].get(f"question {a}-t0") for a in ids}
     observable = all(node is not None for node in nodes.values())
     per_node = Counter(str(node) for node in nodes.values())
@@ -377,46 +321,6 @@ def check_pipeline_report(report: dict, totals: dict, ids: list[str], metrics: d
     }
     if observable:
         assert len(per_node) == NUM_NODES, f"agents ran on nodes {dict(per_node)} only"
-
-
-def check_fleet_reports(
-    started: dict, closed: dict, totals: dict, ids: list[str], metrics: dict
-) -> None:
-    """Every fleet closed and reported; their counts add up to the turns' usage; both hosts ran
-    agents, each agent on one fleet only."""
-    metrics["fleets"] = [
-        {key: record[key] for key in ("host", "pid", "process", "calls")}
-        | {"agents": len(record["agents"])}
-        for record in closed.values()
-    ]
-    assert started, "no fleet was built"
-    assert set(started) == set(closed), f"fleets that did not report: {set(started) - set(closed)}"
-    rejected = [reason for record in closed.values() for reason in record["rejected"]]
-    assert rejected == [], f"calls of an unexpected shape: {rejected[:5]}"
-    usage = Counter()
-    for record in closed.values():
-        usage.update(record["usage"])
-    calls = sum(record["calls"] for record in closed.values())
-    metrics["fake_counts"] = {"calls": calls, "usage": dict(usage)}
-    assert calls == totals["model_calls"]
-    assert usage == {
-        "prompt_tokens": totals["prompt_tokens"],
-        "completion_tokens": totals["output_tokens"],
-        "cached_tokens": totals["cached_prompt_tokens"],
-    }
-    host_of: dict[str, list[str]] = {}
-    for record in closed.values():
-        for agent_id in record["agents"]:
-            host_of.setdefault(agent_id, []).append(record["host"])
-    per_host = Counter(hosts[0] for hosts in host_of.values())
-    metrics["placement"] = {
-        "observable": True,
-        "by": "host of the fleet that answered the agent",
-        "agents_per_host": dict(per_host),
-    }
-    assert set(host_of) == set(ids)
-    assert all(len(hosts) == 1 for hosts in host_of.values()), "an agent was answered by 2 fleets"
-    assert len(per_host) == NUM_NODES, f"agents ran on hosts {dict(per_host)} only"
 
 
 def new_metrics(client: str, n_agents: int, n_turns: int) -> dict:
@@ -432,7 +336,7 @@ def new_metrics(client: str, n_agents: int, n_turns: int) -> dict:
 
 
 # ============================================================================
-# I6: the two client paths
+# I6: N agents x T turns over two nodes
 # ============================================================================
 
 
@@ -442,24 +346,7 @@ async def test_scale_default_client(n_agents, n_turns):
     metrics = new_metrics("default", n_agents, n_turns)
     try:
         await bounded(
-            run_scale("default", n_agents, n_turns, metrics),
-            "J3 default client at scale",
-            SCALE_TIMEOUT,
-        )
-        metrics["ok"] = True
-    finally:
-        write_metrics(metrics)
-
-
-@CASES
-async def test_scale_fleet_client(n_agents, n_turns):
-    """N agents x T turns over two nodes with the fleet client and one fake fleet per process."""
-    metrics = new_metrics("fleet", n_agents, n_turns)
-    try:
-        await bounded(
-            run_scale("fleet", n_agents, n_turns, metrics),
-            "J3 fleet client at scale",
-            SCALE_TIMEOUT,
+            run_scale(n_agents, n_turns, metrics), "J3 default client at scale", SCALE_TIMEOUT
         )
         metrics["ok"] = True
     finally:

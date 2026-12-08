@@ -1,8 +1,9 @@
 """DragonAgentBackend under the Dragon runtime: real Batch, real agent sessions, fake model.
 
-The agents run Dragon's own ``agent_session`` in Batch generator sessions, with the default model
-client (Dragon's ``DragonQueueLLMProxy``). Their model calls go to the input queue of a real
-``DragonVllmInferenceBackend``, which is never initialised, so no vLLM runs. A fake pipeline
+Dragon's ``start_agents`` starts the agents: Dragon's own ``agent_session`` in Batch generator
+sessions, with Dragon's default model client (``DragonQueueLLMProxy``). Their model calls go to the
+input queue of a real ``DragonVllmInferenceBackend``, which is never initialised, so no vLLM runs.
+Dragon's turn results carry no token counts, so every turn's ``usage`` is None. A fake pipeline
 (``fake_agent_pipeline.serve``, a Dragon process) answers that queue and rejects any request whose
 shape differs from what the proxy sends, so a protocol change fails the turns loudly.
 
@@ -58,13 +59,13 @@ from rhapsody.api import AITask  # noqa: E402
 from rhapsody.api import ComputeTask  # noqa: E402
 from rhapsody.api import Session  # noqa: E402
 from rhapsody.api.errors import TaskExecutionError  # noqa: E402
-from rhapsody.backends.agents._experimental import ModelClientConfig  # noqa: E402
 from rhapsody.backends.agents.config import AgentSpec  # noqa: E402
 from rhapsody.backends.agents.config import TurnResult  # noqa: E402
 from rhapsody.backends.agents.dragon import AgentState  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentBackend  # noqa: E402
 from rhapsody.backends.agents.dragon import DragonAgentOptions  # noqa: E402
 from rhapsody.backends.agents.dragon import RuntimeOptions  # noqa: E402
+from rhapsody.backends.agents.dragon import _dragon_types  # noqa: E402
 from rhapsody.backends.ai import vllm as vllm_mod  # noqa: E402
 from rhapsody.backends.ai.config import BatchingConfig  # noqa: E402
 from rhapsody.backends.ai.config import ModelConfig  # noqa: E402
@@ -139,17 +140,6 @@ def turn(uid: str, agent_id: str, prompt: str | None = None) -> AITask:
     return AITask(prompt=prompt or f"question {uid}", uid=uid, backend="agents", agent_id=agent_id)
 
 
-def expected_usage(messages: int) -> dict:
-    """The usage of a turn that made one successful model call on ``messages`` messages."""
-    return {
-        "prompt_tokens": fake.PROMPT_TOKENS_PER_MESSAGE * messages,
-        "output_tokens": fake.OUTPUT_TOKENS,
-        "cached_prompt_tokens": fake.CACHED_PROMPT_TOKENS,
-        "model_calls": 1,
-        "partial": False,
-    }
-
-
 async def settle(futures: list) -> None:
     """Wait for every future; failures stay on the tasks (``state``, ``exception``)."""
     await asyncio.gather(*futures, return_exceptions=True)
@@ -170,12 +160,11 @@ def assert_failed(task, *texts: str) -> None:
 def check_turn_answer(task, number: int) -> None:
     """Turn ``number`` (0-based) of an agent whose earlier turns all succeeded."""
     assert_done(task)
-    messages = 2 * number + 1  # every earlier question and answer, plus this question
     result = task["return_value"]
     assert isinstance(result, TurnResult), type(result)
     assert (result.turn, result.error) == (number, None)
     assert task["response"] == result.answer == f"answer:{task['prompt']}|users={number + 1}"
-    assert task["usage"] == expected_usage(messages)
+    assert task["usage"] is None and result.usage is None  # Dragon's TurnResult has no tokens
     # The contract's new_messages start after the prompt (agent-backends.md).
     prompt = {"role": "user", "content": task["prompt"]}
     assert prompt not in [{k: m.get(k) for k in prompt} for m in result.new_messages]
@@ -304,9 +293,7 @@ def pipeline(request):
 
 
 @contextlib.asynccontextmanager
-async def running(
-    pipeline, *, separate: bool = False, model_client=None, num_nodes: int = 1, **agent_kwargs
-):
+async def running(pipeline, *, separate: bool = False, num_nodes: int = 1, **agent_kwargs):
     """``hpc`` (+ ``hpc-agents`` if ``separate``) and ``agents`` on it, in one Session.
 
     ``hpc``'s Batch spans ``num_nodes`` nodes; ``agent_kwargs`` go to ``DragonAgentBackend``. On
@@ -325,8 +312,7 @@ async def running(
         agents = await DragonAgentBackend(
             "agents",
             execution_backend=owner,
-            inference_backend=pipeline.llm if model_client is None else None,
-            model_client=model_client,
+            inference_backend=pipeline.llm,
             **agent_kwargs,
         )
         backends.append(agents)
@@ -342,12 +328,12 @@ async def running(
 
 
 # ============================================================================
-# I1: default client, end to end
+# I1: Dragon's default client, end to end
 # ============================================================================
 
 
 async def test_default_client_turns_end_to_end(pipeline):
-    """4 agents x 3 turns, submitted at once: answers in order, TurnResult and usage set."""
+    """4 agents x 3 turns, submitted at once: answers in order, TurnResult set, usage None."""
 
     async def body():
         async with running(pipeline) as env:
@@ -532,7 +518,7 @@ async def test_turn_timeout_cancels_its_streaming_request(pipeline):
             # Dragon drops the failed input, so the next turn sees one user message.
             assert_done(following)
             assert following["response"] == "answer:second question|users=1"
-            assert following["usage"] == expected_usage(1)
+            assert following["usage"] is None and following["return_value"].usage is None
 
         report = pipeline.stop()
         assert report is not None and report["handled"] == 2, report
@@ -562,28 +548,30 @@ async def test_failed_model_call_fails_only_its_turn(pipeline):
             result = failing["return_value"]
             assert isinstance(result, TurnResult) and result.turn == 0
             assert result.answer is None and "model call failed" in result.error
-            assert failing["usage"]["model_calls"] == 1 and failing["usage"]["partial"] is True
+            assert failing["usage"] is None and result.usage is None
             assert env.agents.agent_state(agent_id) is AgentState.ALIVE
 
             # Dragon drops the failed input, so the next turn sees one user message.
             assert_done(following)
             assert following["return_value"].turn == 1
             assert following["response"] == "answer:second question|users=1"
-            assert following["usage"] == expected_usage(1)
+            assert following["usage"] is None and following["return_value"].usage is None
 
     await bounded(body(), "I5 failed model call")
 
 
 # ============================================================================
-# I7: start failures are reported per agent
+# I7: start failures
 # ============================================================================
 
 
 async def test_start_failures_reported_per_agent_others_start(pipeline):
-    """In one start_agents call, a spec missing a Batch host and a spec whose session fails while
-    starting in Dragon are reported; the other three start and take turns.
+    """In one start_agents call, a spec missing a Batch host is reported and does not start; the
+    other four start, and the three good ones take turns.
 
-    A backend whose client factory cannot be loaded reports every agent, and does not raise.
+    Dragon's ``start_agents`` does not wait for a session to start, so a spec whose session fails
+    while starting in Dragon is not reported: the agent is ALIVE until its first turn, which fails
+    with the session's end, and the agent is then DEAD.
     """
 
     async def body():
@@ -599,75 +587,20 @@ async def test_start_failures_reported_per_agent_others_start(pipeline):
             ]
             failed = await agents.start_agents(specs)
 
-            assert set(failed) == {"i7-no-host", "i7-unusable"}, failed
+            assert set(failed) == {"i7-no-host"}, failed
             assert isinstance(failed["i7-no-host"], LookupError)
             assert agents.agent_state("i7-no-host") is None
-            unusable = f"{type(failed['i7-unusable']).__name__}: {failed['i7-unusable']}"
-            assert "UnusableRuntimeOptions" in unusable or "unusable runtime" in unusable
-            assert agents.agent_state("i7-unusable") is AgentState.DEAD
-            assert all(agents.agent_state(i) is AgentState.ALIVE for i in good)
+            assert all(agents.agent_state(i) is AgentState.ALIVE for i in [*good, "i7-unusable"])
 
             turns = [turn(f"{i}-t0", i) for i in good]
-            await settle(await env.session.submit_tasks(turns))
+            unusable = turn("i7-unusable-t0", "i7-unusable")
+            await settle(await env.session.submit_tasks([*turns, unusable]))
             for task in turns:
                 check_turn_answer(task, 0)
-
-            bad = await DragonAgentBackend(
-                "agents-bad-factory",
-                execution_backend=env.hpc,
-                model_client=ModelClientConfig(factory="fake_agent_pipeline:no_such_factory"),
-            )
-            try:
-                ids = ["i7-bad-factory-0", "i7-bad-factory-1"]
-                failed = await bad.start_agents(
-                    [agent_spec(i, bad.inference_queues()) for i in ids]
-                )
-                assert set(failed) == set(ids), failed
-                assert all("no_such_factory" in str(error) for error in failed.values()), failed
-                assert bad.agents == dict.fromkeys(ids, AgentState.DEAD)
-            finally:
-                await bad.shutdown()
+            assert_failed(unusable, "agent 'i7-unusable' session ended")
+            assert agents.agent_state("i7-unusable") is AgentState.DEAD
 
     await bounded(body(), "I7 start failures")
-
-
-# ============================================================================
-# I8: a generator exception during a turn ends the agent
-# ============================================================================
-
-
-async def test_generator_exception_fails_turn_and_queue_agent_dead(pipeline):
-    """The model client raises a BaseException in turn 1, which Dragon's agent session does not
-    catch, so the agent's generator ends mid-turn: turn 1 and turns 2-3 queued behind it end FAILED
-    with the cause, the agent is DEAD, and another agent of the backend goes on."""
-
-    async def body():
-        client = ModelClientConfig(factory="fake_agent_pipeline:fatal_on_mark_client")
-        async with running(pipeline, model_client=client) as env:
-            agents = env.agents
-            # Not the default client, so inference_queues() would give placeholders; this client
-            # wraps the default one and needs the pipeline's queue.
-            queues = dict.fromkeys(agents.hosts, pipeline.queue)
-            dies, lives = "i8-dies", "i8-lives"
-            await start_all(agents, [agent_spec(dies, queues), agent_spec(lives, queues)])
-
-            first = turn(f"{dies}-t0", dies)
-            fatal = turn(f"{dies}-t1", dies, f"{fake.FATAL_MARK} second question")
-            queued = [turn(f"{dies}-t{n}", dies) for n in (2, 3)]
-            await settle(await env.session.submit_tasks([first, fatal, *queued]))
-
-            check_turn_answer(first, 0)
-            for task in (fatal, *queued):
-                assert_failed(task, f"agent '{dies}' session ended", "FatalClientError")
-            assert agents.agent_state(dies) is AgentState.DEAD
-
-            late = turn(f"{dies}-t4", dies)
-            other = turn(f"{lives}-t0", lives)
-            await settle(await env.session.submit_tasks([late, other]))
-            assert_failed(late, f"agent '{dies}' is dead")
-            check_turn_answer(other, 0)
-
-    await bounded(body(), "I8 generator exception")
 
 
 # ============================================================================
@@ -680,8 +613,8 @@ async def test_agents_and_ai_tasks_share_a_streaming_backend(monkeypatch):
     initialised ``DragonVllmInferenceBackend`` in async-streaming mode: the agents' proxies and the
     backend's own proxy share its pipeline.
 
-    Every task ends, the pipeline handled exactly the calls submitted and rejected none, and the
-    usage adds up exactly.
+    Every task ends, the pipeline handled exactly the calls submitted and rejected none, and each
+    plain ``AITask``'s usage is exact (agent turns report none).
     """
     monkeypatch.setattr(vllm_mod, "Inference", FakeInference)
     agent_ids = [f"i9-{i}" for i in range(4)]
@@ -744,11 +677,6 @@ async def test_agents_and_ai_tasks_share_a_streaming_backend(monkeypatch):
         calls = len(turns) + ai_tasks * prompts_per_task
         assert report["handled"] == report["accepted"] == calls
         assert (report["cancelled"], report["late_cancels"]) == ([], 0)
-        turn_usage = [task["usage"] for task in turns.values()] + [t["usage"] for t in plain]
-        assert report["usage"] == {
-            key: sum(usage[key] for usage in turn_usage)
-            for key in ("prompt_tokens", "output_tokens", "cached_prompt_tokens")
-        }
         first_prompts = {turns[(i, 0)]["prompt"] for i in agent_ids}
         first_prompts |= {p for task in plain for p in task["prompt"]}
         assert set(report["first_prompt_nodes"]) == first_prompts
@@ -784,9 +712,11 @@ async def test_template_fields_reach_dragon_and_each_agents_model_calls(pipeline
                 agent_spec("i10-empty", queues, chat_template_kwargs={}),
                 agent_spec("i10-noformat", queues, reply_format_prompt=""),
             ]
-            noformat = agents._to_dragon_spec(specs[-1])
+            dragon_types = _dragon_types()
+            noformat = agents._to_dragon_spec(specs[-1], dragon_types)
             assert noformat.reply_format_prompt == "", noformat
-            assert agents._to_dragon_spec(specs[1]).chat_template_kwargs == no_thinking
+            no_thinking_spec = agents._to_dragon_spec(specs[1], dragon_types)
+            assert no_thinking_spec.chat_template_kwargs == no_thinking
 
             await start_all(agents, specs)
             turns = {

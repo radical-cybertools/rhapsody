@@ -1,7 +1,7 @@
 """Fakes for the Dragon-runtime tests of DragonAgentBackend (test_dragon_agents_runtime.py).
 
 Dragon processes import these by name: the fake pipeline runs as a Dragon process, and the Batch
-managers load the model client factories and the agents' functions from this module. So this
+managers load the tasks' functions and the agents' runtime options from this module. So this
 directory must be on ``PYTHONPATH`` when the Dragon launcher starts. Importing the module needs no
 Dragon.
 
@@ -14,11 +14,10 @@ Dragon.
   counted). A request of another shape gets a ``ValueError`` reply and is counted as rejected.
 - :func:`fake_fleet`: a fleet builder for the fleet client (``FLEET_FACTORY``). Each agent runtime
   process builds its own :class:`FakeFleet`, which answers as :func:`serve` does, counts calls and
-  tokens, and reports them on a Dragon queue when the runtime closes it.
-- :func:`fatal_on_mark_client`: a model client factory whose client raises a ``BaseException`` on
-  a marked prompt, which ends the agent's generator in the middle of a turn.
-- :class:`UnusableRuntimeOptions`: ``DragonAgentOptions.runtime`` that makes the agent fail while it
-  starts.
+  tokens, and reports them on a Dragon queue when the runtime closes it. The Dragon agent backend
+  no longer takes a model client, so only the unit tests (``test_backend_agents_it_fakes``) use it.
+- :class:`UnusableRuntimeOptions`: ``DragonAgentOptions.runtime`` that makes the agent's session
+  fail while it starts.
 - :func:`our_processes`, :func:`our_shm`, :func:`node_snapshot`: what a test may leave behind on a
   node; :func:`node_snapshot` runs as a Dragon process on another node.
 """
@@ -38,10 +37,9 @@ from typing import Any
 
 STOP = "fake-pipeline-stop"
 
-# Prompt marks the fake pipeline and the fake client act on.
+# Prompt marks the fake pipeline acts on.
 FAIL_MARK = "[fail-model-call]"  # the pipeline replies with an exception
 SLOW_MARK = "[slow]"  # the pipeline replies after SLOW_SECONDS
-FATAL_MARK = "[fatal]"  # fatal_on_mark_client raises FatalClientError
 SLOW_SECONDS = 3.0
 
 # Token counts of every successful reply: prompt tokens per message of the conversation sent.
@@ -352,7 +350,7 @@ def serve(
     - ``rejected``: the reason of each request of another shape, and of each control message
       that is not a cancel of a request this pipeline announced;
     - ``usage``: the tokens of every successful reply sent, summed under ``prompt_tokens``,
-      ``output_tokens`` and ``cached_prompt_tokens``, as the proxy reports them for a turn;
+      ``output_tokens`` and ``cached_prompt_tokens``;
     - ``first_prompt_nodes``: for each request with one user message (an agent's first turn, or
       one prompt of a plain ``AITask``), that message -> the node index of its sender
       (:func:`reply_node`; None if unknown);
@@ -548,43 +546,14 @@ def mpi_allreduce_size(value: int) -> dict | None:
     return None
 
 
-class FatalClientError(BaseException):
-    """Not an ``Exception``: Dragon's agent session does not catch it, so the generator ends."""
-
-
-class FatalOnMarkClient:
-    """The default client, except that a prompt with :data:`FATAL_MARK` raises FatalClientError."""
-
-    def __init__(self, inner: Any) -> None:
-        self._inner = inner
-
-    async def chat(
-        self, messages, tools=None, json_schema=None, continue_final_message=False, **kwargs
-    ) -> str:
-        if FATAL_MARK in messages[-1]["content"]:
-            raise FatalClientError(f"fake client: fatal error on {messages[-1]['content']!r}")
-        return await self._inner.chat(
-            messages, tools, json_schema, continue_final_message, **kwargs
-        )
-
-    async def shutdown(self) -> None:
-        await self._inner.shutdown()
-
-
-def fatal_on_mark_client(options: Any, input_queue: Any, max_requests: int) -> FatalOnMarkClient:
-    """Model client factory (``ModelClientConfig.factory``) of :class:`FatalOnMarkClient`."""
-    from rhapsody.backends.agents._experimental import dragon_proxy_client
-
-    return FatalOnMarkClient(dragon_proxy_client(options, input_queue, max_requests))
-
-
 class UnusableRuntimeOptions:
-    """``DragonAgentOptions.runtime`` that ``AgentRuntime.acquire`` cannot use, so the agent cannot
-    start.
+    """``DragonAgentOptions.runtime`` that ``AgentRuntime.acquire`` cannot use, so the agent's
+    session cannot start.
 
     Acquiring a new runtime reads its limits (there are none), and acquiring the process's existing
     runtime checks ``options != runtime.options`` (refused here): either way the priming of the
-    session raises. Equality and hashing stay the defaults, so pickling and Batch see a plain
+    session, which Dragon's ``start_agents`` sends without waiting for it, raises, and the agent's
+    first turn fails. Equality and hashing stay the defaults, so pickling and Batch see a plain
     object.
     """
 
