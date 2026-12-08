@@ -25,6 +25,16 @@
 - **`submit_tasks()` waits for every backend of a call before it raises.** It raises the first
   error in the order of the backends and logs the others, which were lost before. If the call is
   cancelled meanwhile, it logs them all.
+- **Telemetry (experimental): `TaskFailed` carries the failure details** — the event had only
+  `error_type`, the exception's class name, so a failure could not be debugged from telemetry
+  once the task objects were gone. Its attributes now add `error_message` (`str(exception)`),
+  `exit_code` when the backend set one, the `traceback` (the text a backend stored on the task,
+  else the exception's formatted traceback) and the task's `stderr` unless the message or the
+  traceback already ends with it. Each is set only when known. The texts are capped at 2048
+  characters each and keep their tail. The details reach the JSONL checkpoint (event and span
+  records), the task span and `export_as_otlp()`; the span's status description stays the short
+  `error_type`. Metric attributes are unchanged. A failed task can take up to 6,144 more
+  characters in memory and in each record; see "TaskFailed" in the telemetry reference.
 
 ### Fixed
 
