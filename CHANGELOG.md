@@ -88,6 +88,17 @@
   key. So the task metrics now have one series per function name instead of a single
   `executable="None"` series, and a lambda shows as `"<lambda>"`: a dashboard or query that
   filters on `executable="None"` stops matching.
+- **`Session(backends=[backend])` before `await backend` raised `ValueError: Backend '…' not
+  registered`** — the Dask, Concurrent, Noop and ORBIT backends registered their task states only
+  when awaited, and `get_task_states_map()`, which `Session` calls when it adds a backend, needs
+  them. It worked only if a backend of the same class had already been awaited in the process, so
+  `tutorials/basic-usage.ipynb` failed in a fresh kernel and a Dask unit test failed when run alone
+  or under `pytest -n`. `get_task_states_map()` now registers the default task states when none are
+  registered for the backend's class. Awaiting the backend still registers the defaults, as before.
+- **`DragonVllmInferenceBackend` named anything but `"vllm"` can join a `Session`.** It
+  registered its task states under its own `name` but looked them up under `"vllm"`, so
+  `Session(backends=[...])` raised `ValueError: Backend 'vllm' not registered` unless another
+  backend named `"vllm"` had been created first.
 
 - **`import rhapsody` broke Dragon's `multiprocessing` bridge** (#159) — `rhapsody.backends`
   imported `DragonVllmInferenceBackend` with the package, and with it `dragon.ai.inference`,

@@ -1220,6 +1220,22 @@ async def test_a_session_sees_the_exception_of_a_failed_batch(monkeypatch, tmp_p
     assert failed.attributes["error_type"] == "RuntimeError"
 
 
+def test_state_map_belongs_to_the_backends_own_name(tmp_path):
+    """A backend not named "vllm" maps its states under its own name and joins a Session.
+
+    The states are registered under ``self.name``; the map must be looked up under the same name,
+    or a Session refuses the backend whenever no backend named "vllm" was registered before.
+    """
+    from rhapsody.api import Session
+
+    backend = DragonVllmInferenceBackend(
+        model=_model_config(), use_service=False, name="llm-own-states"
+    )
+    assert backend.get_task_states_map().backend_name == "llm-own-states"
+    session = Session(work_dir=str(tmp_path))
+    session.add_backend(backend)
+
+
 # ============================================================================
 # A start that does not finish: initialize() and shutdown() clean up after it
 # ============================================================================

@@ -1498,8 +1498,8 @@ class DragonVllmInferenceBackend(BaseBackend):
             self._callback_func(task, state)
 
     def get_task_states_map(self) -> Any:
-        # Return a mapper that includes terminal states
-        return StateMapper("vllm")
+        # The states are registered under this backend's name (see __init__).
+        return StateMapper(self.name)
 
     def build_task(self, task: dict) -> None:
         pass

@@ -154,16 +154,20 @@ def test_dask_backend_callback_registration():
         pytest.skip("Dask dependencies not available")
 
 
-def test_dask_backend_state_mapper():
+def test_dask_backend_state_mapper(monkeypatch):
     """Test state mapper functionality."""
     try:
         from rhapsody.backends import DaskExecutionBackend
+        from rhapsody.backends.constants import StateMapper
 
+        # No backend registered, as in a process where no Dask backend was awaited yet: the
+        # result must not depend on which tests ran before this one.
+        monkeypatch.setattr(StateMapper, "_backend_registry", {})
         backend = DaskExecutionBackend()
 
         # This should work even without initialization
         state_mapper = backend.get_task_states_map()
-        assert state_mapper is not None
+        assert state_mapper.terminal_states == ("DONE", "FAILED", "CANCELED")
 
     except ImportError:
         pytest.skip("Dask dependencies not available")
