@@ -274,7 +274,7 @@ class DaskExecutionBackend(BaseBackend):
         """Retrieve the mapping of this backend's task states.
 
         Works before the backend is awaited: the default task states are registered here when
-        they are not registered yet. States already registered are kept.
+        none are registered for this class yet.
 
         Returns:
             StateMapper: Object containing the mapping of task states for this backend.

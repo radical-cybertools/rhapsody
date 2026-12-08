@@ -7,6 +7,7 @@ from an empty registry, which stands for that process, whatever ran before it.
 """
 
 import importlib
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -14,12 +15,12 @@ from rhapsody.api import Session
 from rhapsody.backends.constants import StateMapper
 
 BACKENDS = [
-    pytest.param("rhapsody.backends.execution.concurrent", "ConcurrentExecutionBackend", None),
-    pytest.param("rhapsody.backends.execution.noop", "NoopExecutionBackend", None),
     pytest.param(
-        "rhapsody.backends.execution.dask_parallel", "DaskExecutionBackend", "dask.distributed"
+        "rhapsody.backends.execution.concurrent", "ConcurrentExecutionBackend", id="concurrent"
     ),
-    pytest.param("rhapsody.backends.execution.orbit", "OrbitExecutionBackend", "radical.orbit"),
+    pytest.param("rhapsody.backends.execution.noop", "NoopExecutionBackend", id="noop"),
+    pytest.param("rhapsody.backends.execution.dask_parallel", "DaskExecutionBackend", id="dask"),
+    pytest.param("rhapsody.backends.execution.orbit", "OrbitExecutionBackend", id="orbit"),
 ]
 
 
@@ -29,15 +30,25 @@ def empty_registry(monkeypatch):
     monkeypatch.setattr(StateMapper, "_backend_registry", {})
 
 
-def _new_backend(module, cls_name, requires):
-    if requires:
-        pytest.importorskip(requires)
-    return getattr(importlib.import_module(module), cls_name)()
+@pytest.fixture
+def new_backend(monkeypatch):
+    """Build a backend of the given class, without awaiting it."""
+
+    def make(module_name, cls_name):
+        module = importlib.import_module(module_name)
+        if cls_name == "DaskExecutionBackend":
+            pytest.importorskip("dask.distributed")
+        if cls_name == "OrbitExecutionBackend" and module.EndpointRuntime is None:
+            # Without radical.orbit (as in CI), stub the runtime as test_backend_execution_orbit does.
+            monkeypatch.setattr(module, "EndpointRuntime", MagicMock())
+        return getattr(module, cls_name)()
+
+    return make
 
 
-@pytest.mark.parametrize(("module", "cls_name", "requires"), BACKENDS)
-def test_task_states_map_before_await(empty_registry, module, cls_name, requires):
-    backend = _new_backend(module, cls_name, requires)
+@pytest.mark.parametrize(("module_name", "cls_name"), BACKENDS)
+def test_task_states_map_before_await(empty_registry, new_backend, module_name, cls_name):
+    backend = new_backend(module_name, cls_name)
 
     mapper = backend.get_task_states_map()
 
@@ -45,10 +56,15 @@ def test_task_states_map_before_await(empty_registry, module, cls_name, requires
     assert mapper.RUNNING == "RUNNING"
 
 
-@pytest.mark.parametrize(("module", "cls_name", "requires"), BACKENDS)
-def test_task_states_map_keeps_registered_states(empty_registry, module, cls_name, requires):
-    """States registered for the backend, by a subclass for example, are not replaced."""
-    backend = _new_backend(module, cls_name, requires)
+@pytest.mark.parametrize(("module_name", "cls_name"), BACKENDS)
+def test_task_states_map_keeps_registered_states(
+    empty_registry, new_backend, module_name, cls_name
+):
+    """States already registered for the backend's class are returned, not replaced by defaults.
+
+    Awaiting the backend still registers the defaults, as before.
+    """
+    backend = new_backend(module_name, cls_name)
     StateMapper.register_backend_tasks_states(
         backend, done_state="OK", failed_state="ERR", canceled_state="STOP", running_state="RUN"
     )
@@ -59,10 +75,12 @@ def test_task_states_map_keeps_registered_states(empty_registry, module, cls_nam
     assert mapper.RUNNING == "RUN"
 
 
-@pytest.mark.parametrize(("module", "cls_name", "requires"), BACKENDS)
-def test_session_accepts_backend_before_await(empty_registry, tmp_path, module, cls_name, requires):
-    """A backend that was never awaited can join a Session, as in the tutorial."""
-    backend = _new_backend(module, cls_name, requires)
+@pytest.mark.parametrize(("module_name", "cls_name"), BACKENDS)
+def test_session_accepts_backend_before_await(
+    empty_registry, new_backend, tmp_path, module_name, cls_name
+):
+    """A backend that was never awaited can join a Session, as in tutorials/basic-usage.ipynb."""
+    backend = new_backend(module_name, cls_name)
 
     session = Session(backends=[backend], work_dir=str(tmp_path))
 
