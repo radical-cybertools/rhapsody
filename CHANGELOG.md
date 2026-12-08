@@ -4,6 +4,11 @@
 
 ### Added
 
+- **`short_task_workers`** for `DragonNativeExecutionBackend` — while most of a
+  node's recent pool tasks ran under 10 ms, at most this many of its workers run at
+  once (32 by default; `None` turns it off). Short tasks contend for a lock in each
+  node's Dragon memory pool, and running them all at once collapsed the rate. Workers
+  now report how long each task ran.
 - **`Session(retained_tasks=100_000)`**: how many ended tasks the Session keeps for repeats, oldest
   dropped first; `None` keeps all and `0` none. It replaces `Session._tasks`, which kept every task
   object for the Session's life and was never read. A repeat of a dropped uid runs again.
