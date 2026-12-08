@@ -439,24 +439,28 @@ class Session:
             answered = asyncio.get_running_loop().create_future()
             for task in added:
                 self._submitting[task["uid"]] = answered
+        groups = list(tasks_by_backend.values())
         try:
-            for name, backend_tasks in tasks_by_backend.items():
-                backend = self._exec_backends[name]
-                # Emit TaskQueued at the backend boundary (after routing, before execution)
-                if self._telemetry is not None:
-                    for task in backend_tasks:
-                        self._telemetry._on_task_queued(task)
-                submissions.append(asyncio.ensure_future(backend.submit_tasks(backend_tasks)))
-            if submissions:
-                await asyncio.gather(*submissions, return_exceptions=True)
-        finally:
             try:
-                error = self._release_unsubmitted(list(tasks_by_backend.values()), submissions)
-            finally:
-                if answered is not None:
-                    for task in added:
-                        self._submitting.pop(task["uid"], None)
-                    answered.set_result(None)
+                for name, backend_tasks in tasks_by_backend.items():
+                    backend = self._exec_backends[name]
+                    # Emit TaskQueued at the backend boundary (after routing, before execution)
+                    if self._telemetry is not None:
+                        for task in backend_tasks:
+                            self._telemetry._on_task_queued(task)
+                    submissions.append(asyncio.ensure_future(backend.submit_tasks(backend_tasks)))
+                if submissions:
+                    await asyncio.gather(*submissions, return_exceptions=True)
+            except BaseException:
+                # Cancelled, or failed before every backend was called: this exception goes up
+                self._release_unsubmitted(groups, submissions, raising=False)
+                raise
+            error = self._release_unsubmitted(groups, submissions, raising=True)
+        finally:
+            if answered is not None:
+                for task in added:
+                    self._submitting.pop(task["uid"], None)
+                answered.set_result(None)
         if error is not None:
             raise error
 
@@ -465,38 +469,46 @@ class Session:
         return futures
 
     def _release_unsubmitted(
-        self, groups: list[list[dict | BaseTask]], submissions: list[asyncio.Future]
+        self,
+        groups: list[list[dict | BaseTask]],
+        submissions: list[asyncio.Future],
+        raising: bool,
     ) -> BaseException | None:
         """Release the tasks of each group that its backend did not accept.
 
-        A group is not accepted if its submission raised, was cancelled (the caller was cancelled
-        while it waited), or never started or finished (submit_tasks failed before it), and such
-        a submission is cancelled. Its tasks leave the running tasks, so that their uids can run
-        again. The groups a backend accepted stay running.
+        A group is not accepted if its submission raised, was cancelled, or never started or
+        finished (submit_tasks failed before it), and such a submission is cancelled. Its tasks
+        leave the running tasks, so that their uids can run again. The groups a backend accepted
+        stay running.
+
+        Args:
+            raising: Whether the caller raises the error this returns. If not, because another
+                exception is on its way up, every backend's error is logged instead.
 
         Returns:
-            The error of the first submission that raised or was cancelled, or None.
+            The error to raise: the first backend's error in group order, else a CancelledError
+            if a submission was cancelled, else None.
         """
-        error = None
+        errors: list[BaseException] = []
+        cancelled = False
         for i, group in enumerate(groups):
             sub = submissions[i] if i < len(submissions) else None
             if sub is None or not sub.done():
                 if sub is not None:
                     sub.cancel()
-                failure = None
             elif sub.cancelled():
-                failure = asyncio.CancelledError()
+                cancelled = True
+            elif sub.exception() is not None:
+                errors.append(sub.exception())
             else:
-                failure = sub.exception()
-                if failure is None:
-                    continue  # its backend has these tasks
+                continue  # its backend has these tasks
             for task in group:
                 self._state_manager.release(task)
-            if error is None:
-                error = failure
-            elif failure is not None:
-                logger.error(f"Another backend also failed to take its tasks: {failure!r}")
-        return error
+        error = errors[0] if errors else asyncio.CancelledError() if cancelled else None
+        for failure in errors:
+            if failure is not error or not raising:
+                logger.error(f"A backend failed to take its tasks: {failure!r}", exc_info=failure)
+        return error if raising else None
 
     def _route(
         self,

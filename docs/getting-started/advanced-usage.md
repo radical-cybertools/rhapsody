@@ -122,12 +122,18 @@ to that task. A repeat never reaches a backend.
 - **A task its backend rejects is not kept.** If the backend's `submit_tasks()`
   raises, or the caller is cancelled before the backend has the task, the uid is
   free again: the next task with that uid runs, and its outcome also settles the
-  rejected task's future. A backend that raises after taking some of a call's
-  tasks may still run those; they are released too, so submitting them again may
-  run them twice.
+  rejected task's future. Two exceptions:
+  - A backend that raises after taking some of a call's tasks may still run
+    those. They are released too, so submitting them again may run them twice.
+  - A task the backend reports as ended keeps that outcome, even if the backend
+    then raises. Some backends report the tasks a cancelled call didn't reach as
+    CANCELED.
 - **Two calls at once:** a call that repeats a uid another call is still handing
   to its backend waits for the backend's answer. It then attaches if the backend
-  took the task, and runs its own task if the backend rejected it.
+  took the task, and runs its own task if the backend rejected it. The whole call
+  waits, its other tasks too. Calls that repeat a uid that its backend keeps
+  rejecting get their answers one after another. So a backend must not hand the
+  tasks it is given back to the same Session: that call would wait for itself.
 
 So a call that may be sent twice, such as an agent's tool call after the agent
 resumes, can reuse its uid safely:

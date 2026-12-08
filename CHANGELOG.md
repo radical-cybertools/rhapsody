@@ -23,7 +23,8 @@
   answer. Repeats send no telemetry task events. To run the same work again, give it a new uid.
   The Advanced Usage guide has the details.
 - **`submit_tasks()` waits for every backend of a call before it raises.** It raises the first
-  error in the order of the backends and logs the others, which were lost before.
+  error in the order of the backends and logs the others, which were lost before. If the call is
+  cancelled meanwhile, it logs them all.
 
 ### Fixed
 

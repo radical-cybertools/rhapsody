@@ -491,6 +491,30 @@ async def test_a_backend_that_rejects_quickly_does_not_cut_a_slower_one_short(tm
 
 
 @pytest.mark.asyncio
+async def test_a_backend_error_is_logged_when_the_caller_is_cancelled_meanwhile(tmp_path, caplog):
+    held = GatedBackend("held")
+    held.gate = asyncio.Event()
+    fast = GatedBackend("fast", reject=ValueError("real problem"))
+    session = Session(backends=[held, fast], work_dir=str(tmp_path))
+    tasks = [
+        ComputeTask(uid="sim-1", function=double, args=(2,), backend="held"),
+        ComputeTask(uid="sim-2", function=double, args=(2,), backend="fast"),
+    ]
+
+    caller = asyncio.create_task(session.submit_tasks(tasks))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    with caplog.at_level(logging.ERROR, logger="rhapsody.api.session"):
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+    assert "real problem" in caplog.text
+    assert "CancelledError" not in caplog.text
+    assert session._state_manager._running == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
 async def test_a_call_waits_for_another_call_still_submitting_its_uid(tmp_path, accepted):
     backend = GatedBackend()
