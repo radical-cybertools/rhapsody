@@ -4,6 +4,12 @@
 
 ### Added
 
+- `DragonVllmInferenceBackend.input_queue_host` and `allocation_hosts()`: accept a hostname and
+  discover hosts in Dragon node-offset order without exposing Dragon imports to callers.
+  RHAPSODY constructs the host policy; `input_queue_host` and `input_queue_policy` are mutually exclusive.
+- `DragonVllmInferenceBackend.input_queue_policy`: optionally place the input queue's
+  internal channels with a Dragon host policy. Default input and response queue placement
+  is unchanged; pipeline shutdown retains ownership of the input queue.
 - **`DragonBatchAgentBackend`** (experimental): Dragon agents run through Dragon's own agent batch
   API, next to `DragonAgentBackend`, which is unchanged. Each agent is Dragon's
   `dragon.ai.agent.batch.agent_session`, opened and primed as Dragon's `start_agents` does it (with

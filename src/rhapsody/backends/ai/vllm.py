@@ -352,6 +352,11 @@ class DragonVllmInferenceBackend(BaseBackend):
     otherwise.
 
     Args:
+        input_queue_host: Optional hostname on which the input queue's channels are created.
+            RHAPSODY constructs the Dragon host policy. Mutually exclusive with input_queue_policy.
+        input_queue_policy: Optional Dragon placement policy for the input queue's internal
+            channels. A host policy places them in that host's default memory pool. None keeps
+            the existing default placement; response queues are unchanged.
         max_batch_wait_ms: Pre-batch only: how long a batch waits for more requests after its
             first one arrived. 0 sends it at once; requests that arrive while a batch is in flight
             form the next one, sent when that batch is answered if they have waited this long
@@ -387,6 +392,8 @@ class DragonVllmInferenceBackend(BaseBackend):
         max_inflight_requests: int = 1024,
         tool_call_parser: Optional[str] = None,
         reasoning_parser: Optional[str] = None,
+        input_queue_policy: Any = None,
+        input_queue_host: Optional[str] = None,
     ):
         if dragon is None:
             raise ImportError("Dragon is required for DragonVllmInferenceBackend.")
@@ -403,6 +410,19 @@ class DragonVllmInferenceBackend(BaseBackend):
         self.model = model
         self.model_name = model.model_name  # convenience field for HTTP handlers
         self.hardware = hardware or HardwareConfig()
+        # A per-host pipeline can keep its queue's managed memory on that host.
+        if input_queue_host is not None:
+            if not isinstance(input_queue_host, str) or not input_queue_host:
+                raise ValueError("input_queue_host must be a non-empty hostname")
+            if input_queue_policy is not None:
+                raise ValueError("Give input_queue_host or input_queue_policy, not both")
+            from dragon.infrastructure.policy import Policy
+
+            input_queue_policy = Policy(
+                placement=Policy.Placement.HOST_NAME, host_name=input_queue_host
+            )
+        self.input_queue_policy = input_queue_policy
+        self.input_queue_host = input_queue_host
         self.batching = batching or BatchingConfig(enabled=True, batch_type="pre-batch")
         self.guardrails = guardrails or GuardrailsConfig(enabled=False)
         self.dynamic_worker = dynamic_worker or DynamicWorkerConfig(enabled=False)
@@ -507,13 +527,26 @@ class DragonVllmInferenceBackend(BaseBackend):
             dynamic_worker=self.dynamic_worker,
         )
 
+    @staticmethod
+    def allocation_hosts() -> tuple[str, ...]:
+        """Return hostnames in Dragon inference's System.nodes/node_offset order."""
+        from dragon.native.machine import Node
+        from dragon.native.machine import System
+
+        return tuple(Node(node).hostname for node in System().nodes)
+
     def _get_or_create_queues(self):
         """Get the input queue from the registry or create it.
 
         The response queues are not here: ``self._response_queues`` makes one per batch that gave up.
         """
         if self._instance_id not in _QUEUE_REGISTRY:
-            _QUEUE_REGISTRY[self._instance_id] = {"input": DragonQueue()}
+            queue = (
+                DragonQueue()
+                if self.input_queue_policy is None
+                else DragonQueue(policy=self.input_queue_policy)
+            )
+            _QUEUE_REGISTRY[self._instance_id] = {"input": queue}
         return _QUEUE_REGISTRY[self._instance_id]
 
     def _get_input_queue(self):
