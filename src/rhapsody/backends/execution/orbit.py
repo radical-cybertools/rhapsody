@@ -295,6 +295,12 @@ class OrbitExecutionBackend(BaseBackend):
         """
         if self._is_foreign(data):
             return  # another session's: drop before waking the loop
+        # Hand the loop a copy: the RhapsodyClient may decode the same dict in
+        # place on this thread, after this callback returns.
+        if isinstance(data, dict):
+            data = dict(data)
+            if isinstance(data.get("tasks"), list):
+                data["tasks"] = [dict(t) if isinstance(t, dict) else t for t in data["tasks"]]
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(self._handle_notification, topic, data)
@@ -359,12 +365,38 @@ class OrbitExecutionBackend(BaseBackend):
 
         task = self._tasks[uid]
 
-        # Decode base64-encoded return values (bytes results)
-        if body.get("_return_value_encoding") == "base64":
+        # Decode encoded return values: base64 (bytes results) and
+        # cloudpickle (any other non-JSON object, e.g. a function task's
+        # TypedData).  The RhapsodyClient decodes both for notifications it
+        # dispatches itself; a notification forwarded by another plugin (the
+        # task dispatcher relaying a pool pilot's updates) arrives here still
+        # encoded.  A value that cannot be decoded is not a result: a DONE
+        # task fails with the decode error, a remote exception is kept.
+        enc = body.get("_return_value_encoding")
+        raw = body.get("return_value")
+        if enc in ("base64", "cloudpickle") and isinstance(raw, str):
             import base64
 
-            body["return_value"] = base64.b64decode(body["return_value"])
-            del body["_return_value_encoding"]
+            try:
+                if enc == "base64":
+                    body["return_value"] = base64.b64decode(raw, validate=True)
+                else:
+                    import cloudpickle
+
+                    if raw.startswith("cloudpickle::"):
+                        raw = raw[len("cloudpickle::") :]
+                    body["return_value"] = cloudpickle.loads(base64.b64decode(raw, validate=True))
+            except Exception as exc:
+                msg = f"cannot decode {enc} return_value of {uid}: {exc!r}"
+                self.logger.warning(msg)
+                body["return_value"] = None
+                if str(state).upper() == "DONE":
+                    state = "FAILED"
+                    body["state"] = state
+                failed = str(state).upper() == "FAILED"
+                if failed and body.get("exception") is None and body.get("error") is None:
+                    body["exception"] = RuntimeError(msg)
+            body.pop("_return_value_encoding", None)
 
         # A remote failure may serialize its exception as a string or dict;
         # coerce it to a real exception so session.py raises it instead of

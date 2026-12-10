@@ -335,6 +335,94 @@ async def test_on_task_notification_coerces_string_exception():
     assert "remote boom" in str(exc)
 
 
+@pytest.mark.asyncio
+async def test_on_task_notification_decodes_cloudpickle_return_value():
+    """A forwarded notification (e.g. relayed by the task dispatcher from a pool pilot) still
+    carries a cloudpickle-encoded return value: it must arrive as the original object."""
+    import base64
+
+    import cloudpickle
+
+    backend = await _init_backend()
+    backend._tasks["t.001"] = {"uid": "t.001", "state": "SUBMITTED"}
+    cb = MagicMock()
+    backend.register_callback(cb)
+    value = {"arch": "fno", "field": [1.0, 2.0], "tag": frozenset({"x"})}
+    encoded = "cloudpickle::" + base64.b64encode(cloudpickle.dumps(value)).decode("ascii")
+
+    backend._on_task_notification(
+        endpoint="hpc1",
+        plugin="task_dispatcher",
+        topic="task_status",
+        data={
+            "uid": "t.001",
+            "state": "DONE",
+            "return_value": encoded,
+            "_return_value_encoding": "cloudpickle",
+        },
+    )
+    await asyncio.sleep(0)
+
+    task, state = cb.call_args[0]
+    assert state == "DONE"
+    assert task["return_value"] == value
+
+
+@pytest.mark.asyncio
+async def test_on_task_notification_undecodable_return_value_fails_task():
+    """A return value that cannot be decoded fails the task instead of reporting DONE."""
+    backend = await _init_backend()
+    backend._tasks["t.001"] = {"uid": "t.001", "state": "SUBMITTED"}
+    cb = MagicMock()
+    backend.register_callback(cb)
+
+    backend._on_task_notification(
+        endpoint="hpc1",
+        plugin="task_dispatcher",
+        topic="task_status",
+        data={
+            "uid": "t.001",
+            "state": "DONE",
+            "return_value": "cloudpickle::bm90IGEgcGlja2xl",
+            "_return_value_encoding": "cloudpickle",
+        },
+    )
+    await asyncio.sleep(0)
+
+    task, state = cb.call_args[0]
+    assert state == "FAILED"
+    assert task["return_value"] is None
+    assert isinstance(task["exception"], RuntimeError)
+    assert "cannot decode" in str(task["exception"])
+
+
+@pytest.mark.asyncio
+async def test_on_task_notification_undecodable_return_value_keeps_remote_error():
+    """An undecodable return value on a FAILED task keeps the remote failure reason."""
+    backend = await _init_backend()
+    backend._tasks["t.001"] = {"uid": "t.001", "state": "SUBMITTED"}
+    cb = MagicMock()
+    backend.register_callback(cb)
+
+    backend._on_task_notification(
+        endpoint="hpc1",
+        plugin="task_dispatcher",
+        topic="task_status",
+        data={
+            "uid": "t.001",
+            "state": "FAILED",
+            "error": "OOM in worker",
+            "return_value": "cloudpickle::bm90IGEgcGlja2xl",
+            "_return_value_encoding": "cloudpickle",
+        },
+    )
+    await asyncio.sleep(0)
+
+    task, state = cb.call_args[0]
+    assert state == "FAILED"
+    assert "OOM in worker" in str(task["exception"])
+
+
 # ---------------------------------------------------------------------------
 # state / context manager
 # ---------------------------------------------------------------------------
