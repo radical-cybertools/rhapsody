@@ -12,8 +12,12 @@ Run with:
 
 import asyncio
 import contextlib
+import gc
 import queue as stdlib_queue
+import socket
+import sys
 import threading
+import time
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -28,6 +32,7 @@ pytest.importorskip(
     reason="dragon.ai.inference (dragonhpc[ai]) is required for DragonVllmInferenceBackend tests",
 )
 
+from fake_dragon import FakeInference
 from fake_dragon import FakePipeline as _FakePipeline
 from fake_dragon import FakeQueue
 from fake_dragon import model_config as _model_config
@@ -1213,3 +1218,985 @@ async def test_a_session_sees_the_exception_of_a_failed_batch(monkeypatch, tmp_p
     assert isinstance(task["exception"], RuntimeError)
     (failed,) = [e for e in events if e.event_type == "TaskFailed"]
     assert failed.attributes["error_type"] == "RuntimeError"
+
+
+def test_state_map_belongs_to_the_backends_own_name(tmp_path):
+    """A backend not named "vllm" maps its states under its own name and joins a Session.
+
+    The states are registered under ``self.name``; the map must be looked up under the same name,
+    or a Session refuses the backend whenever no backend named "vllm" was registered before.
+    """
+    from rhapsody.api import Session
+
+    backend = DragonVllmInferenceBackend(
+        model=_model_config(), use_service=False, name="llm-own-states"
+    )
+    assert backend.get_task_states_map().backend_name == "llm-own-states"
+    session = Session(work_dir=str(tmp_path))
+    session.add_backend(backend)
+
+
+# ============================================================================
+# A start that does not finish: initialize() and shutdown() clean up after it
+# ============================================================================
+
+
+def _starting_backend(monkeypatch, pipeline, **kwargs):
+    """A backend whose initialize() builds ``pipeline`` (a FakeInference) over fake queues."""
+    monkeypatch.setattr(vllm_mod, "DragonQueue", FakeQueue)
+    monkeypatch.setattr(vllm_mod, "Inference", pipeline)
+    kwargs.setdefault("use_service", False)
+    return DragonVllmInferenceBackend(model=_model_config(), **kwargs)
+
+
+async def _until(condition, limit=5.0):
+    async with asyncio.timeout(limit):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+def _nothing_left(backend):
+    """Nothing of a start is left: not running, no batch processor, no HTTP server, no queue."""
+    processor = backend._batch_processor_task
+    return (
+        not backend.is_initialized
+        and (processor is None or processor.done())
+        and backend.runner is None
+        and backend.site is None
+        and backend._instance_id not in vllm_mod._QUEUE_REGISTRY
+    )
+
+
+def _hang_after_http_start(backend):
+    """Make the HTTP server start for real, then hang; returns the event set once it listens."""
+    real_start = backend._start_http_server
+    listening = asyncio.Event()
+
+    async def start_and_hang():
+        await real_start()
+        listening.set()
+        await asyncio.Event().wait()
+
+    backend._start_http_server = start_and_hang
+    return listening
+
+
+def _port_is_free(port):
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_shutdown_after_a_start_cancelled_in_the_pipeline_init_destroys_the_pipeline(
+    monkeypatch,
+):
+    """A cancel cannot stop the thread that builds the pipeline: shutdown() waits for it to end,
+    then destroys what it built."""
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)  # vLLM is loading in the init thread
+        start.cancel()
+        shutdown = asyncio.create_task(backend.shutdown())
+        await asyncio.sleep(0.1)
+        assert not shutdown.done()  # waiting for the init thread
+        assert pipeline.destroy_calls == 0
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, 5)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(start, 5)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_in_the_pipeline_init_destroys_the_pipeline_by_itself(monkeypatch):
+    """``backend = await DragonVllmInferenceBackend(...)`` cancelled leaves the caller no backend to
+    shut down: the cancelled start waits for the init thread and destroys the pipeline itself."""
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.ensure_future(backend)
+    try:
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        await asyncio.sleep(0.1)
+        assert not start.done()  # still cleaning up
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(5):
+            await start
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancel_ends_the_start_but_not_its_cleanup(monkeypatch):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        await asyncio.sleep(0.05)
+        start.cancel()  # the caller does not want to wait for the cleanup
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(1):
+                await start
+        shutdown = asyncio.create_task(backend.shutdown())
+        await asyncio.sleep(0.05)
+        assert not shutdown.done()  # it waits for the cleanup, which waits for the init thread
+        assert pipeline.destroy_calls == 0
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, 5)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_shutdown_does_not_stop_the_cleanup_of_a_cancelled_start(monkeypatch):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        shutdown = asyncio.create_task(backend.shutdown())
+        await asyncio.sleep(0.05)
+        shutdown.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(shutdown, 5)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(5):
+            await start
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_start_whose_http_server_fails_destroys_the_pipeline(monkeypatch):
+    """The pipeline is up and the batch processor runs when the HTTP server fails to start."""
+    pipeline = FakeInference()
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        backend = _starting_backend(monkeypatch, pipeline, use_service=True, port=port)
+        backend.hostname = "127.0.0.1"
+        with pytest.raises(OSError):
+            await asyncio.wait_for(backend.initialize(), 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+    await asyncio.wait_for(backend.shutdown(), 5)  # a later shutdown() finds nothing left to do
+    assert pipeline.destroy_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_in_the_http_server_start_stops_everything(monkeypatch):
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline, use_service=True, port=0)
+    backend.hostname = "127.0.0.1"
+    listening = _hang_after_http_start(backend)
+    start = asyncio.create_task(backend.initialize())
+    await asyncio.wait_for(listening.wait(), 5)
+    port = backend.runner.addresses[0][1]
+    assert not _port_is_free(port)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        async with asyncio.timeout(5):
+            await start
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+    assert _port_is_free(port)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pipeline_init_raises_its_error_and_destroys_what_it_built(monkeypatch):
+    pipeline = FakeInference(init_error=RuntimeError("no GPU left"))
+    backend = _starting_backend(monkeypatch, pipeline)
+    with pytest.raises(RuntimeError, match="no GPU left"):
+        await asyncio.wait_for(backend.initialize(), 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_cleanup_does_not_hide_the_error_of_the_start(monkeypatch, caplog):
+    class Pipeline(FakeInference):
+        def destroy(self):
+            super().destroy()
+            raise ValueError("destroy failed")
+
+    pipeline = Pipeline(init_error=RuntimeError("no GPU left"))
+    backend = _starting_backend(monkeypatch, pipeline)
+    vllm_mod.logger.addHandler(caplog.handler)  # the rhapsody logger may not propagate to root
+    try:
+        with pytest.raises(RuntimeError, match="no GPU left"):
+            await asyncio.wait_for(backend.initialize(), 5)
+    finally:
+        vllm_mod.logger.removeHandler(caplog.handler)
+    assert pipeline.destroy_calls == 1
+    assert "destroy failed" in caplog.text  # logged, not lost
+    assert _nothing_left(backend)
+    assert pipeline.input_queue.closed  # destroy() failed before it closed it
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_the_pipeline_init_stops_the_start_and_destroys_the_pipeline(
+    monkeypatch,
+):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        shutdown = asyncio.create_task(backend.shutdown())
+        await asyncio.sleep(0.1)
+        assert not shutdown.done()
+        assert not start.done()
+        assert pipeline.destroy_calls == 0
+    finally:
+        release.set()
+    await asyncio.wait_for(shutdown, 5)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await asyncio.wait_for(start, 5)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+    assert backend._batch_processor_task is None  # the start stopped before its next step
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_the_http_server_start_stops_the_start(monkeypatch):
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline, use_service=True, port=0)
+    backend.hostname = "127.0.0.1"
+    listening = _hang_after_http_start(backend)
+    start = asyncio.create_task(backend.initialize())
+    await asyncio.wait_for(listening.wait(), 5)
+    port = backend.runner.addresses[0][1]
+    await asyncio.wait_for(backend.shutdown(), 5)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await asyncio.wait_for(start, 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+    assert _port_is_free(port)
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_starts_build_one_pipeline(monkeypatch):
+    """``submit_tasks()`` starts the backend when it is not running, maybe while a start runs."""
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    first = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        second = asyncio.create_task(backend.initialize())
+        await asyncio.sleep(0.05)
+    finally:
+        release.set()
+    assert await asyncio.wait_for(first, 5) is backend
+    assert await asyncio.wait_for(second, 5) is backend
+    assert pipeline.made == 1
+    await asyncio.wait_for(backend.shutdown(), 5)
+    assert pipeline.destroy_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_the_backend_starts_again_after_a_failed_start(monkeypatch):
+    first = FakeInference(init_error=RuntimeError("no GPU left"))
+    backend = _starting_backend(monkeypatch, first)
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(backend.initialize(), 5)
+    second = FakeInference()
+    monkeypatch.setattr(vllm_mod, "Inference", second)
+    assert await asyncio.wait_for(backend.initialize(), 5) is backend
+    assert backend.is_initialized
+    assert backend.inference_pipeline is second
+    assert await asyncio.wait_for(backend.generate(["a"]), 5) == ["re: a"]  # batches work
+    await asyncio.wait_for(backend.shutdown(), 5)
+    await asyncio.wait_for(backend.shutdown(), 5)  # a second shutdown() does nothing
+    assert (first.destroy_calls, second.destroy_calls) == (1, 1)
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_builds_no_pipeline_does_not_destroy_the_previous_one(monkeypatch):
+    old = FakeInference()
+    backend = _starting_backend(monkeypatch, old)
+    await asyncio.wait_for(backend.initialize(), 5)
+    await asyncio.wait_for(backend.shutdown(), 5)
+
+    queues = []
+
+    def broken(config, input_queue):
+        queues.append(input_queue)
+        raise RuntimeError("bad config")
+
+    monkeypatch.setattr(vllm_mod, "Inference", broken)
+    with pytest.raises(RuntimeError, match="bad config"):
+        await asyncio.wait_for(backend.initialize(), 5)
+    assert old.destroy_calls == 1
+    assert _nothing_left(backend)
+    assert queues[0].closed  # no destroy() closed it, so the cleanup did
+
+
+@pytest.mark.asyncio
+async def test_a_backend_pickles_while_it_starts(monkeypatch):
+    import pickle
+
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        restored = pickle.loads(pickle.dumps(backend))
+    finally:
+        release.set()
+    await asyncio.wait_for(start, 5)
+    await asyncio.wait_for(backend.shutdown(), 5)
+    assert not restored.is_initialized
+    assert restored.inference_pipeline is None
+
+
+class _SlowDestroy(FakeInference):
+    """``destroy()`` blocks until ``destroy_release`` is set, like one that joins slow workers."""
+
+    def __init__(self, destroy_release, **kwargs):
+        super().__init__(**kwargs)
+        self.destroy_release = destroy_release
+        self.destroy_entered = threading.Event()
+        self.destroy_ended = threading.Event()
+
+    def destroy(self):
+        super().destroy()
+        self.destroy_entered.set()
+        self.destroy_release.wait(timeout=10)
+        self.destroy_ended.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["shutdown", "cancel"])
+async def test_a_stop_during_the_cleanup_of_a_failed_start_waits_for_that_cleanup(
+    monkeypatch, stop
+):
+    """The start failed on its own and its cleanup is destroying the pipeline: neither shutdown()
+    nor a cancel of initialize() may cut that cleanup short."""
+    released = threading.Event()
+    pipeline = _SlowDestroy(released)
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        backend = _starting_backend(monkeypatch, pipeline, use_service=True, port=port)
+        backend.hostname = "127.0.0.1"
+        start = asyncio.create_task(backend.initialize())
+        try:
+            await _until(pipeline.destroy_entered.is_set)  # the HTTP server failed: cleaning up
+            if stop == "shutdown":
+                stopping = asyncio.create_task(backend.shutdown())
+            else:
+                start.cancel()
+                stopping = start
+            await asyncio.sleep(0.1)
+            assert not stopping.done()  # it waits for the cleanup
+        finally:
+            released.set()
+    if stop == "shutdown":
+        await asyncio.wait_for(stopping, 5)
+        with pytest.raises(OSError):  # the start's own error, not a cancel
+            await asyncio.wait_for(start, 5)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+    assert pipeline.destroy_ended.is_set()
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_right_after_initialize_was_called_stops_the_start(monkeypatch):
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    await asyncio.sleep(0)
+    assert backend._start_task is not None  # made, maybe not run yet
+    await asyncio.wait_for(backend.shutdown(), 5)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        await asyncio.wait_for(start, 5)
+    assert pipeline.destroy_calls == pipeline.made
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_two_shutdowns_at_once_destroy_the_pipeline_once(monkeypatch):
+    released = threading.Event()
+    pipeline = _SlowDestroy(released)
+    backend = _starting_backend(monkeypatch, pipeline)
+    await asyncio.wait_for(backend.initialize(), 5)
+    first = asyncio.create_task(backend.shutdown())
+    second = asyncio.create_task(backend.shutdown())
+    try:
+        await _until(pipeline.destroy_entered.is_set)
+        await asyncio.sleep(0.05)
+        assert not second.done()  # it waits for the same teardown
+    finally:
+        released.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_the_cleanup_stops_waiting_for_a_start_that_does_not_end_and_destroys_it_later(
+    monkeypatch,
+):
+    """A start that does not end: the cleanup gives up after ``_PIPELINE_START_WAIT_S``.
+
+    ``Inference.initialize()`` may never return (a worker that died before Dragon's barrier). The
+    pipeline is destroyed if it ends later.
+    """
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.2)
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)  # after the 0.2 s wait
+        await asyncio.wait_for(backend.shutdown(), 5)  # nothing left to wait for
+        assert pipeline.destroy_calls == 0  # still starting
+        assert not pipeline.input_queue.closed  # still in use by the start
+        assert _nothing_left(backend)
+    finally:
+        release.set()
+    await _until(lambda: pipeline.destroy_calls == 1)
+    assert not pipeline.destroyed_while_starting
+
+
+@pytest.mark.asyncio
+async def test_a_start_made_while_an_abandoned_start_cleans_up_starts_anew(monkeypatch):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    first = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        first.cancel()
+        await asyncio.sleep(0.05)
+        first.cancel()  # its caller gave up on it; the cleanup goes on
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(1):
+                await first
+        second = asyncio.create_task(backend.initialize())
+        await asyncio.sleep(0.05)
+        assert not second.done()  # waits for that cleanup
+    finally:
+        release.set()
+    assert await asyncio.wait_for(second, 5) is backend
+    assert pipeline.made == 2
+    assert pipeline.destroy_calls == 1  # the first start's pipeline
+    await asyncio.wait_for(backend.shutdown(), 5)
+    assert pipeline.destroy_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_a_call_that_waits_for_a_failing_start_gets_its_cause(monkeypatch):
+    release = threading.Event()
+    pipeline = FakeInference(release=release, init_error=RuntimeError("no GPU left"))
+    backend = _starting_backend(monkeypatch, pipeline)
+    first = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        second = asyncio.create_task(backend.initialize())
+        await asyncio.sleep(0.05)
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="no GPU left"):
+        await asyncio.wait_for(first, 5)
+    with pytest.raises(RuntimeError, match="did not start") as info:
+        await asyncio.wait_for(second, 5)
+    assert "no GPU left" in str(info.value.__cause__)
+    assert pipeline.made == 1
+
+
+@pytest.mark.asyncio
+async def test_a_shutdown_still_finishes_when_the_one_that_began_the_teardown_is_cancelled(
+    monkeypatch,
+):
+    """Two shutdown() calls at once (``Session.close()`` and a campaign's own cleanup, say).
+
+    The first began the teardown and is cancelled, which cancels the teardown. The second was never
+    cancelled: it must not raise ``CancelledError``, and it returns once ``destroy()`` ended.
+    """
+    released = threading.Event()
+    pipeline = _SlowDestroy(released)
+    backend = _starting_backend(monkeypatch, pipeline)
+    await asyncio.wait_for(backend.initialize(), 5)
+    first = asyncio.create_task(backend.shutdown())
+    second = asyncio.create_task(backend.shutdown())
+    try:
+        await _until(pipeline.destroy_entered.is_set)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(first, 5)
+        await asyncio.sleep(0.05)
+        assert not second.done()  # it waits for destroy() to end
+    finally:
+        released.set()
+    await asyncio.wait_for(second, 5)
+    assert pipeline.destroy_ended.is_set()
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+def test_the_program_ends_only_after_the_cleanup_of_a_cancelled_start_destroyed_the_pipeline(
+    monkeypatch,
+):
+    """``main()`` gives up on a start whose cleanup is inside ``destroy()``, then returns.
+
+    ``asyncio.run()`` then cancels every task left, the cleanup's too: it must still return only
+    once ``destroy()`` ended, or the interpreter kills the thread that runs it.
+    """
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(destroy_release, release=init_release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        init_release.set()
+        await _until(pipeline.destroy_entered.is_set)
+        start.cancel()  # the caller stops waiting for the cleanup
+        await asyncio.wait([start], timeout=5)
+        threading.Timer(0.2, destroy_release.set).start()  # destroy() ends after main() returned
+
+    try:
+        asyncio.run(main())
+        assert pipeline.destroy_ended.is_set()
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert pipeline.destroy_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_a_cleanup_cancelled_before_it_ran_runs_again(monkeypatch):
+    """The start failed after it made the input queue, before the pipeline thread existed, and its
+    cleanup was cancelled before its first step (``asyncio.run()`` does that at exit): the cleanup
+    runs again, so the input queue is closed and leaves the registry."""
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline)
+    make_queue, queues = backend._get_input_queue, []
+
+    def make_queue_then_fail():
+        queues.append(make_queue())
+        raise RuntimeError("no pipeline config")
+
+    backend._get_input_queue = make_queue_then_fail
+    make_teardown, teardowns = backend._teardown_once, []
+
+    def cancel_the_first_teardown():
+        task = make_teardown()
+        if not teardowns:
+            task.cancel()  # before its first step
+        teardowns.append(task)
+        return task
+
+    backend._teardown_once = cancel_the_first_teardown
+    with pytest.raises(RuntimeError, match="no pipeline config"):
+        await asyncio.wait_for(backend.initialize(), 5)
+    assert len(teardowns) == 2  # it ran again
+    assert pipeline.made == 0
+    assert queues[0].closed
+    assert _nothing_left(backend)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_and_a_shutdown_as_the_start_finishes_destroy_the_pipeline_once(monkeypatch):
+    """The caller's cancel and a shutdown() land in the step where the start finishes: the cancelled
+    initialize() and the shutdown() share one teardown."""
+    pipeline = FakeInference()
+    backend = _starting_backend(monkeypatch, pipeline)
+    finish_start, stops = backend._start, []
+
+    async def start_then_get_stopped():
+        await finish_start()
+        starting.cancel()
+        stops.append(asyncio.create_task(backend.shutdown()))
+
+    backend._start = start_then_get_stopped
+    starting = asyncio.create_task(backend.initialize())
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(starting, 5)
+    await asyncio.wait_for(stops[0], 5)
+    assert pipeline.destroy_calls == 1
+    assert _nothing_left(backend)
+
+
+async def _shutdown_during_the_load_then_cancel(monkeypatch):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+    starting = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        start = backend._start_task
+        stopping = asyncio.create_task(backend.shutdown())  # the start will raise RuntimeError
+        await asyncio.sleep(0.05)
+        starting.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        release.set()
+    await asyncio.wait_for(stopping, 5)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(starting, 5)
+    assert pipeline.destroy_calls == 1
+    return start
+
+
+async def _port_in_use_then_cancel_during_the_cleanup(monkeypatch):
+    released = threading.Event()
+    pipeline = _SlowDestroy(released)
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        port = taken.getsockname()[1]
+        backend = _starting_backend(monkeypatch, pipeline, use_service=True, port=port)
+        backend.hostname = "127.0.0.1"
+        starting = asyncio.create_task(backend.initialize())
+        try:
+            await _until(pipeline.destroy_entered.is_set)  # the start raised OSError: cleaning up
+            start = backend._start_task
+            starting.cancel()
+            await asyncio.sleep(0.05)
+        finally:
+            released.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(starting, 5)
+    assert pipeline.destroy_calls == 1
+    return start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", [_shutdown_during_the_load_then_cancel, _port_in_use_then_cancel_during_the_cleanup]
+)
+async def test_a_cancelled_initialize_leaves_no_error_of_its_start_unread(monkeypatch, scenario):
+    """The caller of initialize() was cancelled while the start ended with an error of its own: a
+    shutdown() during the load, or the HTTP port in use.
+
+    asyncio logs "Task exception was never retrieved" for a task whose exception nobody read, when
+    the task is collected; ``_log_traceback`` is the flag it checks. The flag, not a garbage
+    collection: in the HTTP case a traceback keeps the task alive, so the log never comes even when
+    the error is unread.
+    """
+    start = await scenario(monkeypatch)
+    assert start.done()
+    assert not start._log_traceback
+
+
+def test_a_failed_start_whose_caller_gave_up_logs_no_error_when_the_program_ends(monkeypatch):
+    """The start failed on its own, and its caller gave up while the cleanup was inside
+    ``destroy()``.
+
+    ``asyncio.run()`` then cancels the start at exit: it must not report the start's
+    error as an unhandled exception.
+    """
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(
+        destroy_release, release=init_release, init_error=RuntimeError("no GPU")
+    )
+    backend = _starting_backend(monkeypatch, pipeline)
+    reported = []
+
+    async def main():
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _, context: reported.append(context["message"])
+        )
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        init_release.set()  # initialize() raises: the start cleans up
+        await _until(pipeline.destroy_entered.is_set)
+        start.cancel()
+        await asyncio.sleep(0.05)
+        start.cancel()  # the caller gives up on the start
+        await asyncio.wait([start], timeout=5)
+        threading.Timer(0.2, destroy_release.set).start()  # destroy() ends after main() returned
+
+    try:
+        asyncio.run(main())
+        gc.collect()
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert reported == []
+    assert pipeline.destroy_ended.is_set()
+    assert pipeline.destroy_calls == 1
+
+
+def test_a_pipeline_up_after_the_cleanup_gave_up_is_destroyed_before_the_program_ends(monkeypatch):
+    """vLLM finishes loading after the cleanup stopped waiting for it and after ``main()``
+    returned: the program must not end while that pipeline's ``destroy()`` runs."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(destroy_release, release=init_release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)  # after the 0.1 s wait
+        assert pipeline.destroy_calls == 0  # still loading
+        threading.Timer(0.1, init_release.set).start()
+        threading.Timer(0.3, destroy_release.set).start()
+
+    try:
+        asyncio.run(main())
+        assert pipeline.destroy_ended.is_set()
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+
+
+def test_a_pipeline_up_after_the_event_loop_closed_is_still_destroyed(monkeypatch):
+    """The program runs its own loop and closes it while vLLM is still loading (after the cleanup
+    stopped waiting): nothing on the loop is left to destroy the pipeline once it is up."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()  # it does not wait for the thread that loads vLLM
+        release.set()
+    deadline = time.monotonic() + 5
+    while pipeline.destroy_calls == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+
+
+@pytest.mark.asyncio
+async def test_an_inference_that_fails_after_the_cleanup_gave_up_closes_the_input_queue(
+    monkeypatch, caplog
+):
+    """``Inference()`` itself fails, after the cleanup stopped waiting for it: no pipeline, so no
+    ``destroy()`` closes the input queue.
+
+    The error is logged: nobody else sees it.
+    """
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    entered, release, queues = threading.Event(), threading.Event(), []
+
+    def inference(config, input_queue):
+        queues.append(input_queue)
+        entered.set()
+        release.wait(timeout=10)
+        raise RuntimeError("cannot reach the workers")
+
+    backend = _starting_backend(monkeypatch, inference)
+    vllm_mod.logger.addHandler(caplog.handler)  # the rhapsody logger may not propagate to root
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await _until(entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+        assert not queues[0].closed  # still in use by the start
+        assert _nothing_left(backend)
+        release.set()
+        await _until(lambda: queues[0].closed)
+    finally:
+        release.set()
+        vllm_mod.logger.removeHandler(caplog.handler)
+    assert "cannot reach the workers" in caplog.text
+
+
+async def _fail_on_its_own(pipeline, init_release, backend):
+    init_release.set()  # Inference.initialize() raises: the start cleans up
+    await _until(pipeline.destroy_entered.is_set)
+    return "no GPU left"
+
+
+async def _stopped_by_shutdown(pipeline, init_release, backend):
+    asyncio.create_task(backend.shutdown())
+    await asyncio.sleep(0.05)
+    init_release.set()
+    return "shutdown"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", [_fail_on_its_own, _stopped_by_shutdown])
+async def test_a_waiting_call_keeps_the_cause_when_the_first_caller_is_cancelled(monkeypatch, end):
+    """A second initialize() waits for a start that fails on its own, or that a shutdown() stops;
+    then the first caller is cancelled, so the start ends cancelled.
+
+    The second call's error still has the start's error as its cause.
+    """
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(
+        destroy_release, release=init_release, init_error=RuntimeError("no GPU left")
+    )
+    backend = _starting_backend(monkeypatch, pipeline)
+    first = asyncio.create_task(backend.initialize())
+    try:
+        await _until(pipeline.entered.is_set)
+        second = asyncio.create_task(backend.initialize())
+        await asyncio.sleep(0.05)
+        cause = await end(pipeline, init_release, backend)
+        first.cancel()
+        await asyncio.sleep(0.05)
+    finally:
+        init_release.set()
+        destroy_release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(first, 5)
+    with pytest.raises(RuntimeError, match="did not start") as info:
+        await asyncio.wait_for(second, 5)
+    assert cause in str(info.value.__cause__)
+    assert pipeline.made == 1
+
+
+def test_a_late_destroy_that_hangs_holds_the_program_at_most_the_destroy_timeout(monkeypatch):
+    """The pipeline of a start whose cleanup gave up is destroyed by its own thread, which the
+    program waits for at exit: no longer than ``_DESTROY_TIMEOUT_S`` if ``destroy()`` hangs."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    monkeypatch.setattr(vllm_mod, "_DESTROY_TIMEOUT_S", 0.2)
+    init_release, destroy_release = threading.Event(), threading.Event()
+    pipeline = _SlowDestroy(destroy_release, release=init_release)  # destroy() blocks 10 s
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+        init_release.set()  # vLLM finishes loading as the program ends
+
+    began = time.monotonic()
+    try:
+        asyncio.run(main())
+        took = time.monotonic() - began
+        assert pipeline.destroy_entered.is_set()
+        assert not pipeline.destroy_ended.is_set()
+        assert not pipeline.input_queue.closed  # destroy() may still use it
+    finally:
+        init_release.set()
+        destroy_release.set()
+    assert took < 5
+
+
+def test_a_pipeline_up_after_the_loop_closed_during_the_wait_is_still_destroyed(monkeypatch):
+    """The program gives up on the start and closes its own loop while the cleanup still waits for
+    vLLM to load (within ``_PIPELINE_START_WAIT_S``): that cleanup cannot run any more, so the
+    thread that loads vLLM destroys the pipeline."""
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    backend = _starting_backend(monkeypatch, pipeline)
+
+    async def main():
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        await asyncio.sleep(0.05)
+        start.cancel()  # the caller gives up; the cleanup still waits for the thread
+        await asyncio.wait([start], timeout=1)
+
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
+        release.set()
+    deadline = time.monotonic() + 5
+    while pipeline.destroy_calls == 0 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert pipeline.destroy_calls == 1
+    assert not pipeline.destroyed_while_starting
+    # The start, still pending on the closed loop, is closed when collected: quietly.
+    unraisable = []
+    previous_hook = sys.unraisablehook
+    sys.unraisablehook = lambda report: unraisable.append(repr(report.exc_value))
+    try:
+        main = backend = None  # drop the last references to the start
+        gc.collect()
+    finally:
+        sys.unraisablehook = previous_hook
+    assert unraisable == []
+
+
+@pytest.mark.asyncio
+async def test_a_start_that_fails_as_the_cleanup_gives_up_leaves_no_error_unread(monkeypatch):
+    """The thread that loads vLLM fails just as the cleanup's wait runs out: the cleanup goes on as
+    if in time, and the thread's error is read, so asyncio reports nothing."""
+    monkeypatch.setattr(vllm_mod, "_PIPELINE_START_WAIT_S", 0.1)
+    release = threading.Event()
+    pipeline = FakeInference(release=release, init_error=RuntimeError("late failure"))
+    backend = _starting_backend(monkeypatch, pipeline)
+    abandon = vllm_mod._PipelineBuild.abandon
+
+    def abandon_as_the_thread_ends(build):
+        release.set()
+        deadline = time.monotonic() + 5
+        while not build._ended and time.monotonic() < deadline:  # the thread is at its very end
+            time.sleep(0.001)
+        assert build._ended
+        return abandon(build)
+
+    monkeypatch.setattr(vllm_mod._PipelineBuild, "abandon", abandon_as_the_thread_ends)
+    loop = asyncio.get_running_loop()
+    reported = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: reported.append(context["message"]))
+    try:
+        start = asyncio.create_task(backend.initialize())
+        await _until(pipeline.entered.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(start, 5)
+        del start
+        await asyncio.sleep(0.1)
+        gc.collect()
+    finally:
+        loop.set_exception_handler(previous)
+    assert reported == []
+    assert pipeline.destroy_calls == 1  # by the cleanup, as if in time

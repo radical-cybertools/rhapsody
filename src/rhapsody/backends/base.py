@@ -147,10 +147,13 @@ class BaseBackend(ABC):
 
     @abstractmethod
     def get_task_states_map(self) -> Any:
-        """Retrieve a mapping of task IDs to their current states.
+        """Retrieve the mapping of this backend's task states.
+
+        ``Session`` calls it when the backend joins, which may be before the backend is awaited.
 
         Returns:
-            A dictionary mapping task identifiers to their current execution states.
+            An object such as a ``StateMapper`` that maps the main task states to the backend's
+            states and gives the backend's ``terminal_states``.
         """
         pass
 

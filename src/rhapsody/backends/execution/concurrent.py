@@ -113,7 +113,12 @@ class ConcurrentExecutionBackend(BaseBackend):
         return self
 
     def get_task_states_map(self):
-        return StateMapper(backend=self)
+        # Works before the backend is awaited: register the default task states if needed.
+        try:
+            return StateMapper(backend=self)
+        except ValueError:
+            StateMapper.register_backend_tasks_states_with_defaults(backend=self)
+            return StateMapper(backend=self)
 
     def topology(self):
         """Single node: local GPU count, cores capped at the executor's worker count."""

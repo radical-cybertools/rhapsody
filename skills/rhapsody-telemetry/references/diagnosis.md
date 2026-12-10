@@ -182,7 +182,9 @@ In the program itself, the same grouping comes from the task spans:
 
 **Reading it:**
 - **The error type is the class name only.** The message is on the task object:
-  `task.exception`, `task.stderr` and `task.exit_code` for the uids listed.
+  `task.exception`, `task.stderr` and `task.exit_code` for the uids listed. After RHAPSODY
+  0.8.0, the `TaskFailed` record also has them, when known: `e["attributes"]` holds
+  `error_message`, `exit_code`, `traceback` and `stderr`.
 - **`unknown`** means the backend recorded no exception. On most backends this is an executable
   that exited non-zero: read its `exit_code` and `stderr`.
 - **One dominant type** usually means one cause: a missing file or executable, a bad argument,
