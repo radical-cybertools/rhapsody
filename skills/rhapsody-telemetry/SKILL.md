@@ -12,7 +12,7 @@ description: >-
   OpenTelemetry/OTLP export of a RHAPSODY session. For running and placing tasks use
   rhapsody-execution; for scaling studies and comparing configurations use rhapsody-performance.
 metadata:
-  rhapsody-version: "0.8.0"
+  rhapsody-version: "0.9.0"
 ---
 
 # RHAPSODY Telemetry
@@ -152,10 +152,10 @@ telemetry.subscribe(monitor)
 - An exception in a callback is logged and never stops the session.
 - Keep callbacks short: they run on the session's event loop.
 - `TaskFailed` carries `error_type`: the exception's class name, or `"unknown"` when the
-  backend recorded no exception (on most backends, an executable that exited non-zero). In
-  RHAPSODY 0.8.0 that is all: the message and exit code are on the task (`task.exception`,
-  `task.stderr`, `task.exit_code`). Later versions also put them in `event.attributes`, when
-  known: `error_message`, `exit_code`, `traceback`, `stderr`.
+  backend recorded no exception (on most backends, an executable that exited non-zero). From
+  RHAPSODY 0.9.0 its `event.attributes` also carry, when known, `error_message`, `exit_code`,
+  `traceback` and `stderr`. In 0.8.0 `error_type` is all: the message and exit code are only on
+  the task (`task.exception`, `task.stderr`, `task.exit_code`).
 - More examples (an SLA monitor, a GPU alert): "Building a custom analytics component" in
   `$RHAPSODY_REPO/docs/telemetry/integrations.md`.
 

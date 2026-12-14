@@ -2,16 +2,19 @@
 
 ## [Unreleased]
 
+## [0.9.0] YYYY-MM-DD
+
 ### Added
 
-- **`DragonBatchAgentBackend`** (experimental): Dragon agents run through Dragon's own agent batch
+- **`DragonBatchAgentBackend`** (experimental; new public API:
+  `rhapsody.backends.DragonBatchAgentBackend`): Dragon agents run through Dragon's own agent batch
   API, next to `DragonAgentBackend`, which is unchanged. Each agent is Dragon's
   `dragon.ai.agent.batch.agent_session`, opened and primed as Dragon's `start_agents` does it (with
   the output sent to `/dev/null`, and the priming task kept, so a start failure is reported); turns
   go with the session's `send`, and agents stop with Dragon's `stop_agents`. The agents use
-  Dragon's own model client on the input queue their `inference_queues` give for their node. It takes the same `AgentSpec` and `DragonAgentOptions`,
-  installs no client of its own, and runs no session code of its own. See
-  `docs/execution/dragon-batch-agents.md`.
+  Dragon's own model client on the input queue their `inference_queues` give for their node. It
+  takes the same `AgentSpec` and `DragonAgentOptions`, installs no client of its own, and runs no
+  session code of its own. See `docs/execution/dragon-batch-agents.md`.
   - A turn's `usage` and `TurnResult.usage` are None: Dragon's `TurnResult` has no token counts.
     The conformance suite takes `"usage"` as an optional part an engine may name in
     `AgentEngine.unsupported`.
@@ -65,8 +68,9 @@
   - An owner saves a conversation as each turn's input, its prompt or its `tool_results`, then its
     `new_messages`.
   - An engine that never suspends a turn names `"suspend"` in its fixture's `unsupported`; the
-    checks that make a turn suspend skip without `suspend(prompt)`. An engine that takes a starting history but never suspends a turn refuses
-    a history that ends with tool calls pending; `EchoAgentBackend(suspends=False)` is one.
+    checks that make a turn suspend skip without `suspend(prompt)`. An engine that takes a
+    starting history but never suspends a turn refuses a history that ends with tool calls
+    pending; `EchoAgentBackend(suspends=False)` is one.
   - `TurnResult` refuses pending tool calls that are not a list, or that come with an answer, an
     error, `session_ended` or a repeated id. `BaseTask.from_dict` takes a results turn without a
     `prompt` key.
@@ -86,9 +90,15 @@
   - `TurnRecord.session_ended` (experimental client): True once Dragon's own agent session has
     ended, so the agent backend marks the agent DEAD.
 - **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
-  - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
+  - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the
+    pipeline batches requests itself. The backend sends each prompt as one request through
+    Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]`
+    gets the token counts.
+  - It needs Dragon's lux-integration build: the PyPI `dragonhpc==0.15.0`'s
+    `DragonQueueLLMProxy` has no `shared_replies`, which the backend uses.
   - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
-  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises `RuntimeError` in pre-batch mode.
+  - New `input_queue()` hands the pipeline's queue to other clients, such as agents. It raises
+    `RuntimeError` in pre-batch mode.
   - At shutdown, tasks still in flight are reported CANCELED.
   - Pre-batch mode is unchanged. Dynamic mode emits no batch telemetry events.
 - **`DragonVllmInferenceBackend` supports Dragon's async streaming**, recommended for agents and
@@ -108,10 +118,7 @@
   because the agent's model, role and sampling are fixed when it starts; the constructor raises
   `TaskValidationError` otherwise. An `AITask` without `agent_id` is unchanged.
   `DragonVllmInferenceBackend` reports an `AITask` with `agent_id` FAILED, with the reason,
-  without sending it to the model. `rhapsody.backends.agents.config` re-exports the agent
-  types of `dragon.ai.agent.batch` (`AgentSpec`, `RuntimeOptions`, `TurnResult`) and
-  `MCPServerConfig`, as `rhapsody.backends.ai.config` does for `dragon.ai.inference`; they are
-  `None` without a Dragon that has the agent package.
+  without sending it to the model.
 - **`DragonExecutionBackend.add_dependent(backend)`.** Registers a backend that uses this
   backend's Batch, for example through a cloned handle. `shutdown()` shuts the dependents down,
   newest first, before it closes the Batch, whatever order the `Session` holds the backends in;
@@ -163,10 +170,10 @@
   now refuses a `timeout` that is not `None` or a finite number of seconds > 0, such as `0`
   (fastmcp's "no bound") or infinity. `docs/execution/dragon-agents.md` has a new "MCP servers"
   section, which also covers connections that agents share and a server that never answers.
-- **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** The
-  agent API is now an engine-neutral contract that Dragon implements first and other engines
-  (Flowgentic, LangGraph) can implement in their own packages. See
-  `docs/execution/agent-backends.md`.
+- **EXPERIMENTAL API CHANGE: the agent backend's types are RHAPSODY's own, not Dragon's.** This
+  changes the experimental agent branch; no release had its earlier API. The agent API is now an
+  engine-neutral contract that Dragon implements first and other engines (Flowgentic, LangGraph)
+  can implement in their own packages. See `docs/execution/agent-backends.md`.
   - New `rhapsody.backends.agents.contract`: the `AgentBackend` base class (`start_agents`,
     `stop_agents`, `agent_state`, `agents`), `AgentState` (moved from `agents.dragon`, which
     re-exports it), `USAGE_KEYS`, and the decisions D1-D7 every engine follows. It and
@@ -186,10 +193,11 @@
   - `start_agents` raises `TypeError` for a spec that is not RHAPSODY's `AgentSpec`, and reports
     an agent as not started for an `options` of another type (`TypeError`) and for a non-empty
     `initial_messages` (`NotImplementedError`), which Dragon cannot take yet.
-  - Migration: `AgentSpec(agent_id=..., inference_queues=q, runtime=r, ...)` from
-    `agents.config` becomes `AgentSpec(agent_id=..., options=DragonAgentOptions(inference_queues=q,
-    runtime=r))`, with `AgentSpec` from `rhapsody.backends.agents` and `DragonAgentOptions` and
-    `RuntimeOptions` from `rhapsody.backends.agents.dragon`.
+  - Migration, for code written against the agent branch: `AgentSpec(agent_id=...,
+    inference_queues=q, runtime=r, ...)` from `agents.config` becomes `AgentSpec(agent_id=...,
+    options=DragonAgentOptions(inference_queues=q, runtime=r))`, with `AgentSpec` from
+    `rhapsody.backends.agents` and `DragonAgentOptions` and `RuntimeOptions` from
+    `rhapsody.backends.agents.dragon`.
 - The Dragon monitor loop moved to `_batch_monitor.BatchMonitor`; no behaviour change.
 - **BEHAVIOUR CHANGE: a uid names one task in a `Session`.** A task submitted with the uid of a
   running task, or of an ended task the Session keeps, is a repeat: it gets that task's future
