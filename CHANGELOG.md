@@ -4,6 +4,11 @@
 
 ### Added
 
+- Experimental `backends.execution.dragon_tasks` services: host-local queues and
+  worker pools in one existing Dragon runtime, with a single ProcessGroup and
+  bounded shutdown. Synchronous module:function tasks use a request/reply protocol;
+  storage, inference and workflow task accounting remain outside this service.
+
 - `DragonVllmInferenceBackend.input_queue_host` and `allocation_hosts()`: accept a hostname and
   discover hosts in Dragon node-offset order without exposing Dragon imports to callers.
   RHAPSODY constructs the host policy; `input_queue_host` and `input_queue_policy` are mutually exclusive.
