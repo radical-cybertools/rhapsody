@@ -271,12 +271,19 @@ class DaskExecutionBackend(BaseBackend):
         return list(hosts.values())
 
     def get_task_states_map(self) -> StateMapper:
-        """Retrieve a mapping of task IDs to their current states.
+        """Retrieve the mapping of this backend's task states.
+
+        Works before the backend is awaited: the default task states are registered here when
+        none are registered for this class yet.
 
         Returns:
             StateMapper: Object containing the mapping of task states for this backend.
         """
-        return StateMapper(backend=self)
+        try:
+            return StateMapper(backend=self)
+        except ValueError:
+            StateMapper.register_backend_tasks_states_with_defaults(backend=self)
+            return StateMapper(backend=self)
 
     async def cancel_task(self, uid: str) -> bool:
         """Cancel a task by its UID.
@@ -321,7 +328,8 @@ class DaskExecutionBackend(BaseBackend):
         Raises:
             BackendError: If the Dask client is not in a usable state (the whole
                 backend is unavailable — this is not attributable to any one task).
-            ValueError: If a task specifies neither 'function' nor 'executable'.
+            ValueError: If a task specifies neither 'function' nor 'executable'. No task
+                of the call is submitted then.
         """
         self._ensure_initialized()
 
@@ -335,12 +343,13 @@ class DaskExecutionBackend(BaseBackend):
             self._backend_state = BackendMainStates.RUNNING
             self.logger.debug(f"Backend state set to: {self._backend_state.value}")
 
+        # Check every task before submitting any, so that a call this raises for submits none.
         for task in tasks:
-            is_func_task = bool(task.get("function"))
-            is_exec_task = bool(task.get("executable"))
-            if not is_func_task and not is_exec_task:
+            if not task.get("function") and not task.get("executable"):
                 raise ValueError("Task must specify either 'function' or 'executable'")
 
+        for task in tasks:
+            is_exec_task = bool(task.get("executable"))
             uid = task["uid"]
             self.tasks[uid] = task
             self._runtime[uid] = _TaskRuntime(

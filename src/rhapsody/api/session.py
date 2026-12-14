@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import logging
 import operator
 import os
@@ -65,9 +66,10 @@ class TaskStateManager:
         self._running: dict[str, dict | BaseTask] = {}
         # Repeats of running tasks, by uid. They get the task's state and, at its end, its results.
         self._repeats: dict[str, list[dict | BaseTask]] = {}
-        # Ended tasks, oldest first: uid -> the result values in RESULT_FIELDS order, then the id
-        # of the task's function and its executable, to warn about a repeat that differs. Ids and
-        # plain values keep the tuples out of the garbage collector's way.
+        # Ended tasks, oldest first: uid -> the result values in RESULT_FIELDS order, then the
+        # module and qualified name of the task's function and its executable, to warn about a
+        # repeat that differs. Names and plain values keep the tuples out of the garbage
+        # collector's way.
         self._ended: OrderedDict[str, tuple] = OrderedDict()
         self._retained = retained
         self._dropped_any = False
@@ -119,7 +121,11 @@ class TaskStateManager:
         if values[_EXCEPTION_AT] is not None:
             exc = _without_traceback(values[_EXCEPTION_AT])
             values = values[:_EXCEPTION_AT] + (exc,) + values[_EXCEPTION_AT + 1 :]
-        self._ended[uid] = values + (id(first.get("function")), first.get("executable"))
+        self._ended[uid] = (
+            *values,
+            *_function_name(first.get("function")),
+            first.get("executable"),
+        )
         if self._retained is not None and len(self._ended) > self._retained:
             self._ended.popitem(last=False)
             if not self._dropped_any:
@@ -152,20 +158,33 @@ class TaskStateManager:
         kept = self._ended.get(uid)
         if kept is None:
             return None
-        *values, function_id, executable = kept
-        if id(task.get("function")) != function_id or task.get("executable") != executable:
+        *values, module, qualname, executable = kept
+        if (
+            _function_name(task.get("function")) != (module, qualname)
+            or task.get("executable") != executable
+        ):
             _warn_repeat(task)
         if task.get("state") not in self._terminal_states:
             task.update(zip(RESULT_FIELDS, values))
+            if values[_EXCEPTION_AT] is not None:
+                # Its own copy: raising it gives it the caller's traceback, which the kept
+                # outcome must not hold.
+                task["exception"] = _without_traceback(values[_EXCEPTION_AT])
         return self.get_wait_future(uid, task)
 
-    def forget(self, task: dict | BaseTask) -> None:
-        """Drop a task that was registered as running but never reached its backend."""
+    def register(self, task: dict | BaseTask) -> None:
+        """Record ``task`` as the running task of its uid, before it goes to its backend."""
+        self._running[task["uid"]] = task
+
+    def release(self, task: dict | BaseTask) -> None:
+        """Drop ``task`` from the running tasks: its submission failed, so no backend has it.
+
+        Its future and its repeats stay with its uid, as its future did before a uid named one
+        task: the next task submitted with that uid runs, and its outcome settles them.
+        """
         uid = task["uid"]
         if self._running.get(uid) is task:
             del self._running[uid]
-            self._repeats.pop(uid, None)
-            self._task_futures.pop(uid, None)
 
     def get_wait_future(self, uid: str, task: dict | BaseTask) -> asyncio.Future:
         """Get or create a future to wait for a specific task.
@@ -231,8 +250,35 @@ def _without_traceback(exc: object) -> object:
     return clone
 
 
+def _function_name(function: object) -> tuple[object, object]:
+    """The module and qualified name of a task's function; ``(None, None)`` if it has none.
+
+    A repeat that rebuilds its function (a closure, a lambda, a partial) has another object but the
+    same name. A partial is named by the function it wraps, a callable object by its class. Names
+    are plain strings, unlike ids, which a later function can reuse. Never raises: it runs when a
+    task ends, before the task's future is settled.
+    """
+    if function is None:
+        return None, None
+    try:
+        while isinstance(function, functools.partial):
+            function = function.func
+        qualname = getattr(function, "__qualname__", None)
+        if not isinstance(qualname, str):
+            if isinstance(function, str):
+                return None, function
+            function = type(function)
+            qualname = function.__qualname__
+        return getattr(function, "__module__", None), qualname
+    except Exception:
+        return None, None
+
+
 def _warn_if_different(task: dict | BaseTask, function: object, executable: object) -> None:
-    if task.get("function") is not function or task.get("executable") != executable:
+    other = task.get("function")
+    if (other is not function and _function_name(other) != _function_name(function)) or task.get(
+        "executable"
+    ) != executable:
         _warn_repeat(task)
 
 
@@ -292,6 +338,9 @@ class Session:
         # submit_tasks() -- kept separate so routing stays O(1) per task
         # regardless of how many DataBackend instances are also registered.
         self._exec_backends: dict[str, BaseBackend] = {}
+        # The uids of the tasks that submit_tasks calls are handing to their backends, with a
+        # future each call settles when its backends have answered.
+        self._submitting: dict[str, asyncio.Future] = {}
         for backend in backends_list:
             self.add_backend(backend)
 
@@ -359,6 +408,15 @@ class Session:
         if not self._exec_backends:
             raise RuntimeError("No task-executing backend configured in Session")
 
+        # Another call may be handing a task with one of these uids to its backend. Wait for
+        # its answer: a repeat then attaches to a task the backend accepted, and a task it
+        # rejected has been released, so this call runs its own.
+        while self._submitting:
+            busy = {self._submitting[t["uid"]] for t in tasks if t["uid"] in self._submitting}
+            if not busy:
+                break
+            await asyncio.wait(busy)
+
         # Group tasks by their explicit backend target
         tasks_by_backend: dict[str, list] = {}
         futures = []
@@ -371,25 +429,86 @@ class Session:
                 futures.append(fut)
         except BaseException:
             for task in added:
-                self._state_manager.forget(task)
+                self._state_manager.release(task)
             raise
 
         # Submit each group to its respective backend concurrently
-        submission_tasks = []
-        for name, backend_tasks in tasks_by_backend.items():
-            backend = self._exec_backends[name]
-            # Emit TaskQueued at the backend boundary (after routing, before execution)
-            if self._telemetry is not None:
-                for task in backend_tasks:
-                    self._telemetry._on_task_queued(task)
-            submission_tasks.append(backend.submit_tasks(backend_tasks))
-
-        if submission_tasks:
-            await asyncio.gather(*submission_tasks)
+        submissions: list[asyncio.Future] = []
+        answered = None
+        if added:
+            answered = asyncio.get_running_loop().create_future()
+            for task in added:
+                self._submitting[task["uid"]] = answered
+        groups = list(tasks_by_backend.values())
+        try:
+            try:
+                for name, backend_tasks in tasks_by_backend.items():
+                    backend = self._exec_backends[name]
+                    # Emit TaskQueued at the backend boundary (after routing, before execution)
+                    if self._telemetry is not None:
+                        for task in backend_tasks:
+                            self._telemetry._on_task_queued(task)
+                    submissions.append(asyncio.ensure_future(backend.submit_tasks(backend_tasks)))
+                if submissions:
+                    await asyncio.gather(*submissions, return_exceptions=True)
+            except BaseException:
+                # Cancelled, or failed before every backend was called: this exception goes up
+                self._release_unsubmitted(groups, submissions, raising=False)
+                raise
+            error = self._release_unsubmitted(groups, submissions, raising=True)
+        finally:
+            if answered is not None:
+                for task in added:
+                    self._submitting.pop(task["uid"], None)
+                answered.set_result(None)
+        if error is not None:
+            raise error
 
         logger.info(f"Successfully submitted {len(tasks)} tasks")
 
         return futures
+
+    def _release_unsubmitted(
+        self,
+        groups: list[list[dict | BaseTask]],
+        submissions: list[asyncio.Future],
+        raising: bool,
+    ) -> BaseException | None:
+        """Release the tasks of each group that its backend did not accept.
+
+        A group is not accepted if its submission raised, was cancelled, or never started or
+        finished (submit_tasks failed before it), and such a submission is cancelled. Its tasks
+        leave the running tasks, so that their uids can run again. The groups a backend accepted
+        stay running.
+
+        Args:
+            raising: Whether the caller raises the error this returns. If not, because another
+                exception is on its way up, every backend's error is logged instead.
+
+        Returns:
+            The error to raise: the first backend's error in group order, else a CancelledError
+            if a submission was cancelled, else None.
+        """
+        errors: list[BaseException] = []
+        cancelled = False
+        for i, group in enumerate(groups):
+            sub = submissions[i] if i < len(submissions) else None
+            if sub is None or not sub.done():
+                if sub is not None:
+                    sub.cancel()
+            elif sub.cancelled():
+                cancelled = True
+            elif sub.exception() is not None:
+                errors.append(sub.exception())
+            else:
+                continue  # its backend has these tasks
+            for task in group:
+                self._state_manager.release(task)
+        error = errors[0] if errors else asyncio.CancelledError() if cancelled else None
+        for failure in errors:
+            if failure is not error or not raising:
+                logger.error(f"A backend failed to take its tasks: {failure!r}", exc_info=failure)
+        return error if raising else None
 
     def _route(
         self,
@@ -409,8 +528,8 @@ class Session:
         uid = task["uid"]
         fut = self._state_manager.get_wait_future(uid, task)
         # Registered at once, so a later task with this uid in the same call attaches to it,
-        # and a failed call can forget it.
-        self._state_manager._running[uid] = task
+        # and a failed call can release it.
+        self._state_manager.register(task)
         added.append(task)
 
         # Stamp task_type for telemetry event classification

@@ -302,7 +302,8 @@ def relay_main(
 
     - ``control`` brings lists of operations: ``("inbox", wid, queue, host)`` names a worker's
       inbox and its node, ``("forget", wid)`` drops it, ``("send", wid, uid, payload)`` puts a
-      task on it, and ``("ack",)`` says the client has handled the last batch it took. ``None``
+      task on it, and ``("ack",)`` says the client has handled the last batch it took. A wid names
+      one worker for the relay's life: no ``inbox`` names it again after its ``forget``. ``None``
       ends the relay's threads. The control thread puts a task on an inbox of ``local``, its own
       node, at once when that takes at most ``RELAY_FAST_PUT`` seconds, and hands every other send
       on: ``RELAY_SENDERS`` threads per node make those puts, each worker's in order but the
@@ -407,6 +408,15 @@ def relay_main(
             with self.cv:
                 return wid in self.ops
 
+        def set_inbox(self, wid, inbox):
+            """Record ``wid``'s inbox now, from the control thread, not through the node's threads:
+            no operation of ``wid`` comes before it, as a wid names one worker for the relay's life.
+
+            The threads read it only for operations of ``wid`` that ``add`` hands them later, under
+            ``cv``, so it takes no lock.
+            """
+            self.inboxes[wid] = inbox
+
         def add(self, ops):
             """Queue a batch's operations for this node, and wake one thread for them."""
             with self.cv:
@@ -462,9 +472,7 @@ def relay_main(
                         del self.ops[wid]
 
         def make(self, op):
-            if op[0] == "inbox":
-                self.inboxes[op[1]] = op[2]
-            elif op[0] == "forget":
+            if op[0] == "forget":
                 self.inboxes.pop(op[1], None)
             else:
                 _, wid, uid, payload = op
@@ -501,7 +509,9 @@ def relay_main(
                             local_inboxes[op[1]] = op[2]
                         if node not in senders:
                             senders[node] = NodeSender()
-                    elif op[0] == "forget":
+                        senders[node].set_inbox(op[1], op[2])
+                        continue
+                    if op[0] == "forget":
                         node = node_of.pop(op[1], None)
                         local_inboxes.pop(op[1], None)
                     else:

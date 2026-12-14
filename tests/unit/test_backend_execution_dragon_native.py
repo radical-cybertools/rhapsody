@@ -2145,8 +2145,8 @@ async def test_shutdown_lets_a_process_that_reported_its_result_exit_on_its_own(
         await be.submit_tasks([task])
         assert await rec.wait(task["uid"]) == ["DONE"]
         proc = process_of(dragon, task["uid"])
-        threading.Timer(0.5, gate.set).start()  # its teardown ends half a second into shutdown
         t0 = time.monotonic()
+        threading.Timer(0.5, gate.set).start()  # its teardown ends half a second into shutdown
         await be.shutdown()
         took = time.monotonic() - t0
         assert proc.done.is_set() and proc.code == 0
@@ -2154,6 +2154,45 @@ async def test_shutdown_lets_a_process_that_reported_its_result_exit_on_its_own(
         assert 0.4 <= took < 5.0
     finally:
         gate.set()
+
+
+async def test_a_result_that_comes_before_its_process_start_returns_waits_for_it(
+    dragon, tmp_path, monkeypatch
+):
+    """Dragon's ``Process.start`` is a request to Global Services, and the process can send its
+    result before the request returns.
+
+    The task used to be reported on that result before the backend watched its process: a shutdown
+    then neither let the process exit nor killed it. Now the task is reported once its process is
+    watched.
+    """
+    be = DragonNativeExecutionBackend(workers_per_node=1, inline_stdio=False, kill_grace=5.0)
+    be._work_dir = str(tmp_path)
+    await be
+    gate, _ = lingering(monkeypatch)
+    task = fn_task(square, 2, task_backend_specific_kwargs={"process_template": {}})
+    reported_at_start = []
+    start = dragon.Process.start
+
+    def start_returning_after_the_result(proc):
+        start(proc)
+        if task["uid"] in proc.args:
+            record = be._tasks[task["uid"]]
+            record.result_event.wait(10)
+            with be._lock:  # the result thread applies the result under the lock
+                reported_at_start.append(record.reported)
+
+    monkeypatch.setattr(dragon.Process, "start", start_returning_after_the_result)
+    rec = Recorder(be)
+    try:
+        await be.submit_tasks([task])
+        assert await rec.wait(task["uid"]) == ["DONE"]
+        assert task["return_value"] == 4
+        assert reported_at_start == [None]
+        assert process_of(dragon, task["uid"]).puid in be._watched
+    finally:
+        gate.set()
+        await be.shutdown()
 
 
 async def test_shutdown_kills_a_process_that_outlives_its_grace(
@@ -3264,6 +3303,31 @@ def test_relay_forwards_the_next_batch_once_the_client_has_handled_the_last(drag
     control.put(cloudpickle.dumps([("ack",)]))
     batch, _ = cloudpickle.loads(inbound.get(timeout=5))
     assert [cloudpickle.loads(raw)[1] for raw in batch] == [1, 2, 3]
+    control.put(None)
+    results.put(None)
+    assert inbound.get(timeout=5) is None
+    relay.join(5)
+
+
+def test_relay_puts_a_task_on_its_own_node_at_once_before_the_node_threads_run(dragon, monkeypatch):
+    """The node's threads recorded each worker's inbox, and until one had, the relay handed the
+    worker's tasks to them instead of putting them at once: on a busy client node, the first task
+    after a worker started could wait for a thread.
+
+    Here the node's threads never run.
+    """
+    monkeypatch.setattr(worker_module, "RELAY_SENDERS", 0)
+    results, control, inbound = dragon.Queue(4096), dragon.Queue(16), dragon.Queue(1)
+    inbox = dragon.Queue(4)
+    relay = threading.Thread(
+        target=worker_module.relay_main,
+        args=(control, results, inbound, 5.0, 1.0, 0.001, None, "n0"),
+        daemon=True,
+    )
+    relay.start()
+    control.put(cloudpickle.dumps([("inbox", 7, inbox, "n0")]))
+    control.put(cloudpickle.dumps([("send", 7, "task.a", b"a")]))
+    assert inbox.get(timeout=5) == b"a"
     control.put(None)
     results.put(None)
     assert inbound.get(timeout=5) is None

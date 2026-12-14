@@ -151,9 +151,11 @@ telemetry.subscribe(monitor)
 - A callback can also be `async def`; it then runs as a task of its own.
 - An exception in a callback is logged and never stops the session.
 - Keep callbacks short: they run on the session's event loop.
-- `TaskFailed` carries only `error_type`: the exception's class name, or `"unknown"` when the
-  backend recorded no exception (on most backends, an executable that exited non-zero). The
-  message and exit code are on the task (`task.exception`, `task.stderr`, `task.exit_code`).
+- `TaskFailed` carries `error_type`: the exception's class name, or `"unknown"` when the
+  backend recorded no exception (on most backends, an executable that exited non-zero). In
+  RHAPSODY 0.8.0 that is all: the message and exit code are on the task (`task.exception`,
+  `task.stderr`, `task.exit_code`). Later versions also put them in `event.attributes`, when
+  known: `error_message`, `exit_code`, `traceback`, `stderr`.
 - More examples (an SLA monitor, a GPU alert): "Building a custom analytics component" in
   `$RHAPSODY_REPO/docs/telemetry/integrations.md`.
 
