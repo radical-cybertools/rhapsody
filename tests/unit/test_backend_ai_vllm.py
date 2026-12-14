@@ -1250,13 +1250,17 @@ async def _until(condition, limit=5.0):
 
 
 def _nothing_left(backend):
-    """Nothing of a start is left: not running, no batch processor, no HTTP server, no queue."""
+    """Nothing of a start is left: not running, no batch processor, no HTTP server, no loader of
+    the chat route, no proxy, no queue."""
     processor = backend._batch_processor_task
     return (
         not backend.is_initialized
         and (processor is None or processor.done())
         and backend.runner is None
         and backend.site is None
+        and backend._chat_executor is None
+        and backend._chat_support is None
+        and backend._proxy is None
         and backend._instance_id not in vllm_mod._QUEUE_REGISTRY
     )
 
@@ -1419,6 +1423,40 @@ async def test_a_start_cancelled_in_the_http_server_start_stops_everything(monke
     assert pipeline.destroy_calls == 1
     assert _nothing_left(backend)
     assert _port_is_free(port)
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_while_the_chat_route_loads_drops_its_loader(monkeypatch):
+    """With a parser set, the chat route's tokenizer and parsers load as the HTTP server starts; a
+    start cancelled then shuts their executor down, with the rest of the start."""
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load(model, tool_call_parser, reasoning_parser):
+        loading.set()
+        release.wait(timeout=10)
+        raise RuntimeError("no tokenizer here")
+
+    monkeypatch.setattr(vllm_mod, "_load_chat_support", load)
+    pipeline = FakeInference()
+    backend = _starting_backend(
+        monkeypatch, pipeline, use_service=True, port=0, tool_call_parser="hermes"
+    )
+    backend.hostname = "127.0.0.1"
+    listening = _hang_after_http_start(backend)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await asyncio.wait_for(listening.wait(), 5)
+        assert backend._chat_executor is not None
+        await _until(loading.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await start
+        assert pipeline.destroy_calls == 1
+        assert _nothing_left(backend)
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

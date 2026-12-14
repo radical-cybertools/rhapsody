@@ -1555,8 +1555,17 @@ class DragonVllmInferenceBackend(BaseBackend):
         worker sends no acceptance the proxy could cancel by, so the request runs to its end.
         """
         return await asyncio.wait_for(
-            self._proxy.chat(self._messages(prompt), return_usage=True), _BATCH_RESPONSE_TIMEOUT_S
+            self._open_proxy().chat(self._messages(prompt), return_usage=True),
+            _BATCH_RESPONSE_TIMEOUT_S,
         )
+
+    def _open_proxy(self) -> Any:
+        """The proxy of the per-request modes; ``RuntimeError`` once a shutdown has closed it."""
+        if self._proxy is None:
+            raise RuntimeError(
+                f"{self.name}: the inference proxy is closed (the backend shut down)"
+            )
+        return self._proxy
 
     async def _run_dynamic_task(self, task: dict, prompts: list[str]) -> None:
         """Ask every prompt of a task at once; report the task DONE or FAILED when all ended."""
@@ -1611,9 +1620,12 @@ class DragonVllmInferenceBackend(BaseBackend):
             task = self._tasks_in_flight.pop(uid)
             if self._callback_func:
                 self._callback_func(task, "CANCELED")
-        if self._proxy is not None:
+        # The proxy goes with this shutdown, so a later teardown (of a restart that fails, or this
+        # one run again) does not close it twice; a restart opens a new one.
+        proxy, self._proxy = self._proxy, None
+        if proxy is not None:
             try:
-                await self._proxy.shutdown()
+                await proxy.shutdown()
             except Exception as e:
                 logger.warning(f"Closing the inference proxy failed: {e}")
 
@@ -1721,7 +1733,7 @@ class DragonVllmInferenceBackend(BaseBackend):
         if self._dynamic:
             try:
                 result = await asyncio.wait_for(
-                    self._proxy.chat(
+                    self._open_proxy().chat(
                         {"prompt_token_ids": prepared.prompt_token_ids},
                         json_schema=prepared.json_schema,
                         sampling_params_override=prepared.sampling_override,
@@ -1935,6 +1947,8 @@ class DragonVllmInferenceBackend(BaseBackend):
         state["_response_queues"] = None  # holds an asyncio task and Dragon queues
         state["_chat_support"] = None  # an asyncio future; reloaded by the next server
         state["_chat_executor"] = None
+        state["_proxy"] = None  # Dragon's proxy: queues and a reader thread
+        state["_dynamic_runs"] = set()  # asyncio tasks, one per task in flight
         return state
 
     def __setstate__(self, state):

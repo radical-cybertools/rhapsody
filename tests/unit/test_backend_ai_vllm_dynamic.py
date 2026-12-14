@@ -10,6 +10,8 @@ never answer; the task tests run in both modes.
 
 import asyncio
 import contextlib
+import pickle
+import threading
 import time
 from types import SimpleNamespace
 
@@ -20,7 +22,9 @@ pytest.importorskip(
     reason="dragon.ai.inference (dragonhpc[ai]) is required for DragonVllmInferenceBackend tests",
 )
 
+from fake_dragon import FakeInference
 from fake_dragon import FakePipeline
+from fake_dragon import FakeQueue
 from fake_dragon import model_config
 
 from rhapsody.backends.ai import vllm as vllm_mod
@@ -61,6 +65,7 @@ class FakeProxy:
         self.seen = []
         self.streamed = []
         self.closed = False
+        self.closes = 0
 
     async def chat(
         self, messages, tools=None, json_schema=None, continue_final_message=False, **kwargs
@@ -91,6 +96,7 @@ class FakeProxy:
 
     async def shutdown(self):
         self.closed = True
+        self.closes += 1
 
 
 @contextlib.asynccontextmanager
@@ -410,3 +416,103 @@ async def test_every_task_ends_once_past_1k(mode):
         assert all(state == "DONE" for _, state in states if state != "RUNNING")
         assert all(task["response"] == [f"re: {task['prompt']}"] for task in tasks)
         assert backend._tasks_in_flight == {}
+
+
+# --------------------------------------------------------------------------- start, stop, restart
+
+
+def starting_backend(monkeypatch, mode, pipeline, proxies):
+    """A per-request backend whose initialize() builds ``pipeline`` (a FakeInference) over fake
+    queues and opens a new FakeProxy, appended to ``proxies``, once the pipeline has started."""
+
+    def make_proxy(queue, limit):
+        proxies.append(FakeProxy())
+        return proxies[-1]
+
+    monkeypatch.setattr(vllm_mod, "DragonQueue", FakeQueue)
+    monkeypatch.setattr(vllm_mod, "Inference", pipeline)
+    monkeypatch.setattr(vllm_mod, "_make_dynamic_proxy", make_proxy)
+    return mode_backend(mode)
+
+
+@pytest.mark.asyncio
+async def test_each_proxy_is_closed_once_across_a_stop_and_restarts(monkeypatch, mode):
+    """A start, a stop, a restart that fails and one that works: the failed restart's cleanup does
+    not close the stopped start's proxy again."""
+    pipeline = FakeInference()
+    proxies = []
+    backend = starting_backend(monkeypatch, mode, pipeline, proxies)
+    await asyncio.wait_for(backend.initialize(), 5)
+    await asyncio.wait_for(backend.shutdown(), 5)
+    assert [p.closes for p in proxies] == [1]
+    assert backend._proxy is None
+
+    pipeline.init_error = RuntimeError("vLLM failed")
+    with pytest.raises(RuntimeError, match="vLLM failed"):
+        await asyncio.wait_for(backend.initialize(), 5)
+    assert [p.closes for p in proxies] == [1]
+
+    pipeline.init_error = None
+    await asyncio.wait_for(backend.initialize(), 5)
+    try:
+        assert len(proxies) == 2 and backend._proxy is proxies[1]
+        assert await backend.generate(["x"]) == ["re: x"]
+    finally:
+        await asyncio.wait_for(backend.shutdown(), 5)
+    assert [p.closes for p in proxies] == [1, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_the_pipeline_starts_opens_no_proxy(monkeypatch, mode):
+    release = threading.Event()
+    pipeline = FakeInference(release=release)
+    proxies = []
+    backend = starting_backend(monkeypatch, mode, pipeline, proxies)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        async with asyncio.timeout(5):
+            while not pipeline.entered.is_set():
+                await asyncio.sleep(0.005)
+        stop = asyncio.create_task(backend.shutdown())
+        await asyncio.sleep(0.05)
+    finally:
+        release.set()
+    await asyncio.wait_for(stop, 5)
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(start, 5)
+    assert proxies == []
+    assert pipeline.destroy_calls == 1
+    assert not backend.is_initialized and backend._proxy is None
+
+
+@pytest.mark.asyncio
+async def test_a_prompt_after_the_proxy_closed_fails_with_the_reason(mode):
+    async with dynamic_backend(FakeProxy(), mode) as (backend, _):
+        await backend.shutdown()
+        with pytest.raises(RuntimeError, match="proxy is closed"):
+            await backend._ask("x")
+
+
+class LockedProxy(FakeProxy):
+    """A proxy that does not pickle, as Dragon's does not: its reader thread holds a lock."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.lock = threading.Lock()
+
+
+@pytest.mark.asyncio
+async def test_a_started_backend_pickles_with_a_task_in_flight(mode):
+    backend = mode_backend(mode)
+    backend._proxy = LockedProxy(hang_on={"x"})
+    backend.inference_pipeline = FakePipeline()
+    backend.is_initialized = True
+    try:
+        await backend.submit_tasks([{"uid": "t1", "prompt": "x"}])
+        await asyncio.sleep(0.05)
+        assert backend._dynamic_runs
+        restored = pickle.loads(pickle.dumps(backend))
+    finally:
+        await asyncio.wait_for(backend.shutdown(), 5)
+    assert restored._proxy is None
+    assert restored._dynamic_runs == set()
