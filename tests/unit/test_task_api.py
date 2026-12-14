@@ -456,3 +456,133 @@ class TestEdgeCases:
 
         task_dict = dict(task)
         assert "_future" not in task_dict
+
+
+class TestAITaskForAnAgent:
+    """An AITask with ``agent_id`` is one turn of a running agent.
+
+    The agent's role and sampling are fixed when it starts, so the per-request model and sampling
+    fields must be unset; a turn is one message; it must name the agent backend.
+    """
+
+    def test_valid_turn_keeps_agent_id(self):
+        task = AITask(prompt="Is run 42 plausible?", agent_id="analyst-0", backend="agents")
+        assert task.agent_id == "analyst-0"
+
+    def test_turn_starts_with_no_usage(self):
+        task = AITask(prompt="hi", agent_id="analyst-0", backend="agents")
+        assert task["usage"] is None
+
+    def test_plain_ai_task_has_no_agent_id(self):
+        task = AITask(prompt="test", model="gpt-4", temperature=0.5)
+        assert task.agent_id is None
+
+    def test_turn_without_backend_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="agent 'analyst-0' needs backend"):
+            AITask(prompt="hi", agent_id="analyst-0")
+
+    def test_turn_with_a_prompt_list_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="one message"):
+            AITask(prompt=["a", "b"], agent_id="analyst-0", backend="agents")
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("model", "gpt-4"),
+            ("inference_endpoint", "http://host:8000"),
+            ("system_prompt", "be brief"),
+            ("temperature", 0.2),
+            ("max_tokens", 64),
+            ("top_p", 0.9),
+            ("top_k", 5),
+            ("stop_sequences", ["END"]),
+        ],
+    )
+    def test_turn_with_a_per_request_setting_is_rejected(self, field, value):
+        with pytest.raises(TaskValidationError, match=field):
+            AITask(prompt="hi", agent_id="analyst-0", backend="agents", **{field: value})
+
+    @pytest.mark.parametrize("agent_id", ["", "   ", 7, ["analyst-0"]])
+    def test_agent_id_must_be_a_non_empty_string(self, agent_id):
+        with pytest.raises(TaskValidationError, match="agent_id"):
+            AITask(prompt="hi", agent_id=agent_id, backend="agents")
+
+    def test_from_dict_keeps_agent_id(self):
+        original = AITask(prompt="hi", agent_id="analyst-0", backend="agents")
+        reconstructed = rhapsody.BaseTask.from_dict(dict(original))
+        assert isinstance(reconstructed, AITask)
+        assert reconstructed.agent_id == "analyst-0"
+
+    # A turn that hands back tool results (contract D3): no prompt, ``tool_results`` instead.
+
+    RESULTS = [{"role": "tool", "tool_call_id": "call-1", "name": "lookup", "content": "{}"}]
+
+    def test_turn_hands_back_tool_results_instead_of_a_prompt(self):
+        task = AITask(
+            prompt=None, agent_id="analyst-0", backend="agents", tool_results=self.RESULTS
+        )
+
+        assert (task["prompt"], task["tool_results"]) == (None, self.RESULTS)
+
+    def test_a_turn_with_a_prompt_has_no_tool_results(self):
+        assert AITask(prompt="hi", agent_id="analyst-0", backend="agents")["tool_results"] is None
+
+    def test_turn_with_a_prompt_and_tool_results_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="not both"):
+            AITask(prompt="hi", agent_id="analyst-0", backend="agents", tool_results=self.RESULTS)
+
+    def test_turn_with_neither_a_prompt_nor_tool_results_is_rejected(self):
+        with pytest.raises(TaskValidationError, match="prompt is required"):
+            AITask(prompt=None, agent_id="analyst-0", backend="agents")
+
+    def test_tool_results_need_an_agent(self):
+        with pytest.raises(TaskValidationError, match="agent_id"):
+            AITask(prompt=None, backend="llm", tool_results=self.RESULTS)
+
+    @pytest.mark.parametrize(
+        "results",
+        [
+            [],
+            "results",
+            [{"role": "user", "content": "x"}],
+            [{"role": "tool", "content": "x"}],
+            [{"role": "tool", "tool_call_id": "", "content": "x"}],
+            [{"role": "tool", "tool_call_id": "c1", "content": None}],
+            [
+                {"role": "tool", "tool_call_id": "c1", "content": "x"},
+                {"role": "tool", "tool_call_id": "c1", "content": "y"},
+            ],
+        ],
+        ids=["empty", "not-a-list", "not-a-tool", "no-id", "empty-id", "no-content", "id-twice"],
+    )
+    def test_malformed_tool_results_are_rejected(self, results):
+        with pytest.raises(TaskValidationError, match="tool_results"):
+            AITask(prompt=None, agent_id="analyst-0", backend="agents", tool_results=results)
+
+    def test_from_dict_keeps_tool_results(self):
+        original = AITask(
+            prompt=None, agent_id="analyst-0", backend="agents", tool_results=self.RESULTS
+        )
+        reconstructed = rhapsody.BaseTask.from_dict(dict(original))
+        assert isinstance(reconstructed, AITask)
+        assert reconstructed["tool_results"] == self.RESULTS
+
+    def test_from_dict_takes_a_results_turn_without_a_prompt_key(self):
+        data = {"agent_id": "analyst-0", "backend": "agents", "tool_results": self.RESULTS}
+
+        task = rhapsody.BaseTask.from_dict(data)
+
+        assert isinstance(task, AITask)
+        assert (task["prompt"], task["tool_results"]) == (None, self.RESULTS)
+
+    def test_from_dict_names_tool_results_when_it_cannot_tell_the_type(self):
+        with pytest.raises(TaskValidationError, match="tool_results"):
+            rhapsody.BaseTask.from_dict({"uid": "t0", "agent_id": "analyst-0"})
+
+    def test_turn_survives_pickling(self):
+        import pickle
+
+        original = AITask(prompt="hi", agent_id="analyst-0", backend="agents")
+        copy = pickle.loads(pickle.dumps(original))
+        assert copy.agent_id == "analyst-0"
+        assert copy.uid == original.uid

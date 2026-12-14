@@ -76,6 +76,80 @@ class FakeQueue:
             self._cond.notify_all()
 
 
+def engine_prompts(item):
+    """The prompts vLLM gets for an input-queue item, as Dragon's LLM worker reads the item without
+    guardrails (both builds): with tools, or a list of dicts in slot 1, one conversation that Dragon
+    renders with the chat template (``("conversation", slot 1)``); lists in slots 0 and 1, a pre-
+    batch of prompts; otherwise one prompt.
+
+    A text or token-id prompt reaches vLLM as it is.
+    """
+    tools = item[4] if len(item) > 4 else None
+    if tools is not None or (
+        isinstance(item[1], list) and item[1] and isinstance(item[1][0], dict)
+    ):
+        return [("conversation", item[1])]
+    if isinstance(item[0], list):
+        return list(item[1])
+    return [item[1]]
+
+
+def prompt_tokens(prompt):
+    """What the fake engine counts as a prompt's tokens (one per word of a text prompt)."""
+    if isinstance(prompt, dict):
+        return len(prompt["prompt_token_ids"])
+    if isinstance(prompt, str):
+        return len(prompt.split())
+    return 0
+
+
+class FakeInputQueue:
+    """The pipeline's input queue, for the chat route's items.
+
+    Each prompt vLLM would get (``engine_prompts``) gets one reply on the item's queue:
+    ``pipeline.chat_respond(prompt, item)``, or by default a reply with Dragon's per-request
+    counts. ``items`` keeps every item put, ``pipeline.engine_prompts`` every prompt.
+    """
+
+    def __init__(self, pipeline):
+        self.pipeline = pipeline
+        self.items = []
+
+    def _answer(self, item):
+        for prompt in engine_prompts(item):
+            self.pipeline.engine_prompts.append(prompt)
+            wait = (
+                self.pipeline.delay(prompt)
+                if callable(self.pipeline.delay)
+                else self.pipeline.delay
+            )
+            if wait:
+                time.sleep(wait)
+            if self.pipeline.chat_respond is not None:
+                reply = self.pipeline.chat_respond(prompt, item)
+            else:
+                reply = {
+                    "assistant": "ok",
+                    "finish_reason": "stop",
+                    "total_prompt_tokens": prompt_tokens(prompt),
+                    "total_output_tokens": 2,
+                    "model_inference_latency": 0.1,
+                    "hostname": "node7",
+                }
+            item[2].put(reply)
+
+    def put(self, item):
+        self.items.append(item)
+        if self.pipeline.fail:
+            raise RuntimeError("pipeline down")
+        if self.pipeline.delay:
+            worker = threading.Thread(target=self._answer, args=(item,), daemon=True)
+            self.pipeline.threads.append(worker)
+            worker.start()
+        else:
+            self._answer(item)
+
+
 class FakePipeline:
     """Answers the first ``answer`` prompts of every query, in order, like Inference.query().
 
@@ -86,7 +160,9 @@ class FakePipeline:
     a late answer by hand.
     """
 
-    def __init__(self, answer=None, respond=None, fail=False, delay=None, hold=None):
+    def __init__(
+        self, answer=None, respond=None, fail=False, delay=None, hold=None, chat_respond=None
+    ):
         self.answer = answer  # None = answer everything
         self.respond = respond  # prompt -> response, to shape what Dragon sends back
         self.fail = fail
@@ -94,6 +170,10 @@ class FakePipeline:
         self.hold = hold
         self.threads = []
         self.hung = False  # destroy() found a worker still blocked
+        self.chat_respond = chat_respond  # (engine prompt, item) -> reply, for chat items
+        self.input_queue = FakeInputQueue(self)
+        self.queries = []  # the prompts of every query()
+        self.engine_prompts = []  # what vLLM got for every input-queue item (engine_prompts)
 
     def _item(self, prompt, count):
         if self.respond is not None:
@@ -119,6 +199,7 @@ class FakePipeline:
         if self.fail:
             raise RuntimeError("pipeline down")
         prompts, response_queue = args
+        self.queries.append(list(prompts))
         count = len(prompts) if self.answer is None else min(self.answer, len(prompts))
         prompts = prompts[:count]
         needs_thread = bool(self.delay) or self.hold is not None
