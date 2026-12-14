@@ -235,8 +235,8 @@ names `"suspend"` in `unsupported`.
   and strict modes. Set `asyncio_default_fixture_loop_scope = "function"` in your pytest
   configuration; pytest-asyncio warns without it. A slower engine raises the class attributes
   `turn_timeout` (30 s) and `wait_timeout` (10 s) in its subclass.
-- **Before a release.** The suite is not in a released `rhapsody-py` yet. Install it from the
-  branch: `pip install "rhapsody-py[testing] @ git+https://github.com/radical-cybertools/rhapsody@experimental/dragon-agents"`.
+- **Until RHAPSODY 0.9.0 is out,** install the suite from `main`:
+  `pip install "rhapsody-py[testing] @ git+https://github.com/radical-cybertools/rhapsody@main"`.
 
 ## How a Flowgentic backend would plug in
 
