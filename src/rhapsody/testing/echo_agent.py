@@ -50,6 +50,7 @@ class _Agent:
         self.pending = _pending_calls(self.history)  # the calls the agent waits on (D3)
         self.queue: deque[dict] = deque()
         self.running: asyncio.Task | None = None
+        self.stop: asyncio.Task | None = None  # the stop that ends it, once STOPPING
         self.turns = 0
         self.in_flight = 0
         self.max_in_flight = 0
@@ -126,11 +127,41 @@ class EchoAgentBackend(AgentBackend):
         unknown = [i for i in ids if i not in self._agents]
         if unknown:
             raise ValueError(f"no agents {unknown} on backend {self.name!r}")
-        stopping = [self._agents[i] for i in ids if self._agents[i].state is AgentState.ALIVE]
+        selected = [self._agents[i] for i in ids]
+        under_way = {
+            agent.stop
+            for agent in selected
+            if agent.state is AgentState.STOPPING and agent.stop is not None
+        }
+        stopping = [agent for agent in selected if agent.state is AgentState.ALIVE]
         for agent in stopping:
             agent.state = AgentState.STOPPING
             while agent.queue:
                 self._fail(agent.queue.popleft(), "agent stopped")
+        stop = None
+        if stopping:
+            stop = asyncio.ensure_future(self._stop(stopping, timeout))
+            for agent in stopping:
+                agent.stop = stop
+
+        # The stops run as tasks, and asyncio.wait never cancels what it waits on: a caller
+        # cancelled here leaves them running to the end, so no agent stays STOPPING. An agent
+        # another stop is ending is waited for until the timeout.
+        errors: dict[str, BaseException] = {}
+        if under_way:
+            await asyncio.wait(under_way, timeout=timeout)
+            for agent in selected:
+                if agent.stop in under_way and not agent.stop.done():
+                    errors[agent.spec.agent_id] = TimeoutError(
+                        f"agent {agent.spec.agent_id!r} is still being stopped by an earlier stop"
+                    )
+        if stop is not None:
+            await asyncio.wait([stop])
+            stop.result()
+        return errors
+
+    async def _stop(self, stopping: list[_Agent], timeout: float | None) -> None:
+        """Let the running turns of ``stopping`` agents end within ``timeout``, then cancel them."""
         running = [agent.running for agent in stopping if agent.running is not None]
         if running:
             _, late = await asyncio.wait(running, timeout=timeout)
@@ -139,7 +170,6 @@ class EchoAgentBackend(AgentBackend):
             await asyncio.gather(*late, return_exceptions=True)
         for agent in stopping:
             agent.state = AgentState.STOPPED
-        return {}
 
     # -- turns
 

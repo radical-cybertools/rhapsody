@@ -736,6 +736,59 @@ async def test_bounded_stop_leaves_every_turn_terminal(agents, hooks):
     assert agents.callbacks.terminal_count() == 4
 
 
+async def cancelled_stop(agents, hooks, timeout):
+    """Start a0 with turn t0 running (held) and t1 queued; cancel a stop of a0 mid-wait."""
+    await start(agents, "a0")
+    gate = hooks.gate("blocked")
+    await agents.submit_tasks([turn("t0", "a0", "blocked"), turn("t1", "a0")])
+    await wait_until(lambda: ("a0", "blocked") in hooks.started_turns)
+    stopping = asyncio.ensure_future(agents.stop_agents(["a0"], timeout=timeout))
+    await asyncio.sleep(0.05)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert agents.callbacks.terminal() == {"t1": "FAILED"}
+    return gate
+
+
+async def test_a_cancelled_stop_still_stops_the_agent(agents, hooks):
+    await cancelled_stop(agents, hooks, timeout=0.3)
+
+    await wait_until(lambda: agents.agent_state("a0") is AgentState.STOPPED)
+    assert agents.callbacks.terminal() == {"t0": "FAILED", "t1": "FAILED"}
+    assert "agent stopped" in str(agents.callbacks.tasks["t0"]["exception"])
+    assert generator_of(agents, "a0").cancel_calls == 1  # the stop tried to close the session
+
+
+async def test_a_stop_of_a_stopping_agent_waits_for_the_stop_under_way(agents, hooks):
+    gate = await cancelled_stop(agents, hooks, timeout=5.0)
+
+    again = asyncio.ensure_future(agents.stop_agents(["a0"], timeout=5.0))
+    await asyncio.sleep(0.1)
+    assert not again.done()
+    assert agents.agent_state("a0") is AgentState.STOPPING
+    gate.set()
+
+    assert await asyncio.wait_for(again, 5.0) == {}
+    assert agents.callbacks.terminal() == {"t0": "DONE", "t1": "FAILED"}
+    assert agents.agent_state("a0") is AgentState.STOPPED
+    assert generator_of(agents, "a0").closed
+
+
+async def test_shutdown_waits_for_a_stop_under_way(agents, hooks):
+    gate = await cancelled_stop(agents, hooks, timeout=5.0)
+
+    shutting_down = asyncio.ensure_future(agents.shutdown())
+    await asyncio.sleep(0.1)
+    assert not shutting_down.done()
+    gate.set()
+
+    await asyncio.wait_for(shutting_down, 5.0)
+    assert agents.callbacks.terminal() == {"t0": "DONE", "t1": "FAILED"}
+    assert agents.agent_state("a0") is AgentState.STOPPED
+    assert generator_of(agents, "a0").closed
+
+
 async def test_stop_of_an_unknown_agent_raises(agents):
     with pytest.raises(ValueError, match="nobody"):
         await agents.stop_agents(["nobody"])
