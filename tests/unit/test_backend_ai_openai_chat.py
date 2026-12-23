@@ -142,6 +142,30 @@ def test_refuses_tokenize_in_chat_template_kwargs():
     refused(body(chat_template_kwargs={"tokenize": True}), match="'tokenize'")
 
 
+@pytest.mark.parametrize("value", [1, True, False, 0, [], "", ["chat_template"]])
+def test_refuses_chat_template_kwargs_that_are_not_an_object(value):
+    """Refused with a 400, as vLLM's request model refuses them; never read as no arguments."""
+    refused(body(chat_template_kwargs=value), match="`chat_template_kwargs` must be an object")
+
+
+def test_takes_chat_template_kwargs_of_none_as_no_arguments():
+    chat_support().prepare(body(chat_template_kwargs=None))
+
+
+@pytest.mark.parametrize(
+    ("tools", "message"),
+    [
+        (1, "`tools` must be a list"),
+        ("lookup", "`tools` must be a list"),
+        ([1], "Invalid tool"),
+        ([{"type": "function", "function": None}], "Invalid function in tool"),
+    ],
+)
+def test_checks_the_tools_before_a_named_tool_choice(tools, message):
+    named = {"type": "function", "function": {"name": "lookup"}}
+    refused(body(tools=tools, tool_choice=named), match=message)
+
+
 @pytest.mark.parametrize(
     ("fields", "message"),
     [

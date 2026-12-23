@@ -314,6 +314,9 @@ class DragonExecutionBackend(BaseBackend):
 
         # Backends that use this backend's Batch; shutdown() stops them first (add_dependent).
         self._dependents: list[BaseBackend] = []
+        # shutdown()'s teardown, shielded from its callers: a cancelled call leaves it running,
+        # and every later call waits for it.
+        self._teardown: Optional[asyncio.Task] = None
 
         self._monitor = BatchMonitor(
             self.batch, self.logger, pending_timeout=self.PENDING_TUID_TIMEOUT
@@ -728,13 +731,28 @@ class DragonExecutionBackend(BaseBackend):
         4. Close the Batch, off the event loop: join it, then destroy it only if it was created
            with ``managed_lifecycle=True``. Only a Batch that fails to join is terminated.
 
-        Calling it again is a no-op.
+        The teardown runs on its own: a caller cancelled while it waits leaves it running, and a
+        later call waits for it to end. Calling it again once it has ended is a no-op, even if it
+        failed: its error is logged, and raised to the callers that waited for it.
         """
-        if self._backend_state == BackendMainStates.SHUTDOWN:
+        if self._teardown is None:
+            if self._backend_state == BackendMainStates.SHUTDOWN:
+                return
+            # Before any await, so no submission is accepted from now on.
+            self._backend_state = BackendMainStates.SHUTDOWN
+            self.logger.debug(f"Backend state set to: {self._backend_state.value}")
+            self._teardown = asyncio.ensure_future(self._shut_down())
+            self._teardown.add_done_callback(self._teardown_ended)
+        elif self._teardown.done():
             return
+        await asyncio.shield(self._teardown)
 
-        self._backend_state = BackendMainStates.SHUTDOWN
-        self.logger.debug(f"Backend state set to: {self._backend_state.value}")
+    def _teardown_ended(self, teardown: asyncio.Task) -> None:
+        error = None if teardown.cancelled() else teardown.exception()
+        if error is not None:
+            self.logger.error(f"Shutdown failed: {type(error).__name__}: {error}")
+
+    async def _shut_down(self) -> None:
         self.logger.info("Shutting down Dragon backend")
 
         for dependent in reversed(self._dependents):

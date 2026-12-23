@@ -85,7 +85,8 @@ class DragonAgentOptions:
             every host of the Dragon Batch runtime; ``None`` means the backend's
             :meth:`DragonAgentBackend.inference_queues`.
         pipeline: Name of the inference pipeline mapping; agents with one name share one model
-            client per process.
+            client per process, so a backend refuses an agent whose name is that of earlier agents
+            with other inference queues.
         memory: Dragon's ``MemoryConfig``, a memory strategy applied within each turn.
         runtime: Dragon's ``RuntimeOptions`` for the agent runtime of the process; ``None`` means
             Dragon's defaults.
@@ -165,6 +166,15 @@ def _clone_batch(batch: Any) -> Any:
     import cloudpickle  # a Dragon dependency; only needed when Dragon is
 
     return cloudpickle.loads(cloudpickle.dumps(batch))
+
+
+def _client_dir_of(clone: Any) -> Path | None:
+    """The cloned handle's own directory, ``runinfo/<run>/client-<id>``; None if task logs are
+    off."""
+    try:
+        return Path(clone.log_dir()).parent
+    except RuntimeError:  # task logs are off: no directory to remove
+        return None
 
 
 def _after_prompt(messages: Any, prompt: str) -> list[dict[str, Any]]:
@@ -328,6 +338,18 @@ class DragonAgentBackend(AgentBackend):
         self._default_queues: dict[str, Any] | None = None
         self._monitor: BatchMonitor | None = None
         self._join_failed = False
+        # pipeline -> the inference queues of its first agent. Dragon keeps one model client per
+        # (pipeline, host) in each process for as long as the process runs any agent, made from
+        # the first agent's queue; the backend cannot know when that ends, so it keeps the map.
+        self._pipelines: dict[str, dict[str, Any]] = {}
+        # Set while _async_init runs, done when it has ended: shutdown() waits for it.
+        self._starting: asyncio.Future | None = None
+        # Set-ups being undone (a monitor stopped, a clone joined), run to their end even if their
+        # caller is cancelled: shutdown() waits for them.
+        self._undoing: set[asyncio.Task] = set()
+        # shutdown()'s teardown, shielded from its callers: a cancelled call leaves it running,
+        # and every later call waits for it.
+        self._teardown: asyncio.Task | None = None
 
         self._agents: dict[str, _Agent] = {}
         # uid -> (task, agent) for every turn accepted and not yet ended (queued or in Dragon).
@@ -349,30 +371,80 @@ class DragonAgentBackend(AgentBackend):
     async def _async_init(self) -> DragonAgentBackend:
         """Clone the Dragon Batch runtime's handle, find its hosts, set up the client and monitor.
 
+        A :meth:`shutdown` of this backend or of its execution backend while this runs makes the
+        set-up undo itself and raise; this backend's shutdown waits for that. If the caller is
+        cancelled while the handle is cloned, the clone, once made, is joined. A second ``await``
+        while one runs waits for it, then acts as if it came after it.
+
+        The backend registers with its execution backend before it clones, so that backend's
+        shutdown waits for the set-up too. A set-up that fails leaves it registered: the execution
+        backend's shutdown then shuts it down, at no cost. A clone made for a set-up whose caller
+        was cancelled is joined by :meth:`shutdown`; a program that ends without calling it, as
+        ``asyncio.run()`` does when it cancels what is left, leaves that clone for the runtime.
+
         Raises:
-            BackendError: If any step fails; the clone is then joined and nothing is registered.
+            BackendError: If any step fails, or either backend was shut down meanwhile; the clone
+                is then joined.
         """
+        while self._starting is not None:  # another await of this backend is setting it up
+            await asyncio.shield(self._starting)
         if self._state != "initialized":
             return self
+        starting = self._starting = asyncio.get_running_loop().create_future()
+        try:
+            await self._set_up()
+        finally:
+            self._starting = None
+            if not starting.done():
+                starting.set_result(None)
+        return self
+
+    async def _owner_state(self) -> str:
+        try:
+            state = self._execution_backend.state()
+            if inspect.isawaitable(state):
+                state = await state
+        except Exception as exc:
+            raise BackendError(
+                self.name, f"cannot read the execution backend's state: {exc}"
+            ) from exc
+        return str(state).lower()
+
+    async def _set_up(self) -> None:
         owner = self._execution_backend
-        owner_state = owner.state()
-        if inspect.isawaitable(owner_state):
-            owner_state = await owner_state
-        if str(owner_state).lower() in ("shutdown", "shutting_down"):
-            raise BackendError(self.name, f"execution backend is {str(owner_state).lower()}")
+        owner_state = await self._owner_state()
+        if owner_state in ("shutdown", "shutting_down"):
+            raise BackendError(self.name, f"execution backend is {owner_state}")
+        self._check_not_shut_down()
+        # Registered before the clone, with no await since the checks: the owner's shutdown then
+        # waits for this backend's, which waits for the set-up, so the clone joins before the
+        # owner closes its Batch.
+        owner.add_dependent(self)
 
         loop = asyncio.get_running_loop()
+        cloning = asyncio.ensure_future(asyncio.to_thread(_clone_batch, owner.batch))
         try:
-            clone = await asyncio.to_thread(_clone_batch, owner.batch)
+            clone = await asyncio.shield(cloning)
+        except asyncio.CancelledError:
+            # The cloning thread cannot be stopped: join the handle it makes, once it has.
+            self._undo(self._join_late_clone(cloning))
+            raise
         except Exception as exc:
             raise BackendError(self.name, f"cannot clone the Batch handle: {exc}") from exc
+        try:
+            owner_state = await self._owner_state()
+        except BaseException:  # cancelled, or no state: the clone still has to be joined
+            self._undo(self._dispose(clone))
+            raise
+        if self._state != "initialized" or owner_state in ("shutdown", "shutting_down"):
+            # This backend or its owner was shut down while the handle was cloned.
+            await asyncio.shield(self._undo(self._dispose(clone)))
+            self._check_not_shut_down()
+            raise BackendError(self.name, f"execution backend is {owner_state}")
 
         monitor: BatchMonitor | None = None
         try:
-            try:
-                self._client_dir = Path(clone.log_dir()).parent  # runinfo/<run>/client-<id>
-            except RuntimeError:  # task logs are off: no directory to remove
-                self._client_dir = None
+            self._client_dir = _client_dir_of(clone)
             topology = clone.topology()
             pool_hosts = (host for pool in topology.pool_hostnames for host in pool)
             hosts = tuple(
@@ -392,11 +464,8 @@ class DragonAgentBackend(AgentBackend):
                 report_cancel_errors=True,
             )
             monitor.start(loop, self._deliver, self._deliver_cancelled)
-            owner.add_dependent(self)
         except Exception as exc:
-            if monitor is not None:
-                await monitor.stop(time.monotonic(), busy=lambda: False)
-            await asyncio.to_thread(self._join_after_failed_init, clone)
+            await asyncio.shield(self._undo(self._dispose(clone, monitor)))
             raise BackendError(self.name, f"{type(exc).__name__}: {exc}") from exc
 
         self._loop = loop
@@ -405,15 +474,52 @@ class DragonAgentBackend(AgentBackend):
         self._monitor = monitor
         self._state = "running"
         logger.info(f"Agent backend {self.name!r} running on {len(hosts)} host(s)")
-        return self
+
+    def _check_not_shut_down(self) -> None:
+        """Raise if :meth:`shutdown` ran while :meth:`_async_init` waited."""
+        if self._state != "initialized":
+            raise BackendError(self.name, "agent backend was shut down while it started")
+
+    def _undo(self, undoing: Any) -> asyncio.Task:
+        """Run ``undoing`` to its end even if its caller is cancelled; :meth:`shutdown` waits."""
+        task = asyncio.ensure_future(undoing)
+        self._undoing.add(task)
+        task.add_done_callback(self._undoing.discard)
+        return task
+
+    async def _join_late_clone(self, cloning: asyncio.Future) -> None:
+        """Join the handle that a cancelled :meth:`_async_init` was cloning, once it is made."""
+        try:
+            clone = await cloning
+        except Exception:  # no handle was made: nothing to join
+            return
+        await self._dispose(clone)
+
+    async def _dispose(self, clone: Any, monitor: BatchMonitor | None = None) -> None:
+        """Undo a set-up that cannot finish: stop its monitor, then join its clone."""
+        if monitor is not None:
+            await monitor.stop(time.monotonic(), busy=lambda: False)
+        await asyncio.to_thread(self._join_after_failed_init, clone)
+
+    async def _settle_set_ups(self) -> None:
+        """Wait until no set-up runs and none is being undone."""
+        while self._starting is not None or self._undoing:
+            waiting = [asyncio.shield(task) for task in self._undoing]
+            if self._starting is not None:
+                waiting.append(asyncio.shield(self._starting))
+            await asyncio.gather(*waiting, return_exceptions=True)
 
     def _join_after_failed_init(self, clone: Any) -> None:
+        try:
+            client_dir = _client_dir_of(clone)
+        except Exception:  # the join matters more than the directory
+            client_dir = None
         try:
             clone.join(timeout=self.join_timeout)
         except Exception as exc:
             logger.warning(f"Agent backend {self.name!r}: cloned Batch handle did not join: {exc}")
-        if self._client_dir is not None:
-            shutil.rmtree(self._client_dir, ignore_errors=True)
+        if client_dir is not None:
+            shutil.rmtree(client_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------ public API
 
@@ -460,8 +566,12 @@ class DragonAgentBackend(AgentBackend):
         - it sets ``reply_format_prompt`` or ``chat_template_kwargs`` and the installed Dragon's
           ``AgentSpec`` has no such field (``NotImplementedError``, D5);
         - its inference queues miss a host of the Dragon Batch runtime (``LookupError``);
+        - its ``DragonAgentOptions.pipeline`` names a pipeline whose first agent on this backend
+          had other inference queues, and the model client reads the queues (``ValueError``):
+          Dragon would give it that agent's model client;
         - Dragon's ``AgentSpec`` refuses a value (``ValueError`` or ``TypeError``), Dragon
           refuses the session, or the session raises while starting;
+        - the backend began to shut down before its session was opened (``RuntimeError``);
         - it has not started within ``start_timeout`` (``TimeoutError``; it is then stopped).
 
         A DEAD or STOPPED agent's id may start again.
@@ -485,7 +595,11 @@ class DragonAgentBackend(AgentBackend):
 
         failures: dict[str, BaseException] = {}
         starting: list[_Agent] = []
+        refused: list[str] = []  # not opened: a shutdown began while this call yielded
         for count, spec in enumerate(specs, 1):
+            if self._state != "running":
+                refused = [later.agent_id for later in specs[count - 1 :]]
+                break
             try:
                 starting.append(self._start_one(spec))
             except Exception as exc:
@@ -514,6 +628,10 @@ class DragonAgentBackend(AgentBackend):
                 f"Agent {agent_id!r} on backend {self.name!r} did not start: "
                 f"{type(error).__name__}: {error}"
             )
+        if refused:
+            reason = f"agent backend {self.name!r} began to shut down before they were opened"
+            logger.warning(f"{len(refused)} agent(s) not started: {reason}")
+            failures.update((agent_id, RuntimeError(reason)) for agent_id in refused)
         return failures
 
     async def stop_agents(
@@ -592,19 +710,46 @@ class DragonAgentBackend(AgentBackend):
         return False
 
     async def shutdown(self) -> None:
-        """Stop every agent, then detach the cloned handle; calling it again is a no-op.
+        """Stop every agent, then detach the cloned handle; a call after it ended returns at once.
 
         Every turn ends DONE or FAILED within ``stop_timeout``. The cloned handle of the Dragon
         Batch runtime is then joined, which only detaches it while the execution backend's handle is
         attached. If the join fails, the handle is kept and the failure logged: the handle is never
         terminated, which would end the Batch runtime for every client.
+
+        The teardown runs on its own: a caller cancelled while it waits leaves it running, and a
+        later call waits for it to end; once it has ended, a call returns at once, even if it
+        failed (its error is logged, and raised to the callers that waited for it). A shutdown
+        while ``await`` sets the backend up waits for the set-up to undo itself.
         """
-        if self._state in ("shutting_down", "shutdown"):
+        if self._teardown is None:
+            # The state changes now, before any await, so nothing starts or is accepted after this.
+            was_running = self._state != "initialized"
+            self._state = "shutting_down"
+            self._teardown = asyncio.ensure_future(self._shut_down(was_running))
+            self._teardown.add_done_callback(self._teardown_ended)
+        elif self._teardown.done():
             return
-        if self._state == "initialized":
-            self._state = "shutdown"
-            return
-        self._state = "shutting_down"
+        await asyncio.shield(self._teardown)
+
+    def _teardown_ended(self, teardown: asyncio.Task) -> None:
+        error = None if teardown.cancelled() else teardown.exception()
+        if error is not None:
+            logger.error(
+                f"Agent backend {self.name!r}: shutdown failed: {type(error).__name__}: {error}"
+            )
+
+    async def _shut_down(self, was_running: bool) -> None:
+        try:
+            if was_running:
+                await self._tear_down()
+        finally:
+            try:
+                await self._settle_set_ups()  # a set-up may still run, or one be undone
+            finally:
+                self._state = "shutdown"  # ended even if a step failed; its callers get the error
+
+    async def _tear_down(self) -> None:
         not_closed = await self._stop(list(self._agents.values()), self.stop_timeout)
         if self._closers:
             await asyncio.gather(*list(self._closers), return_exceptions=True)
@@ -614,7 +759,6 @@ class DragonAgentBackend(AgentBackend):
             time.monotonic(), busy=lambda: False, join_timeout=self.MONITOR_STOP_TIMEOUT_S
         )
         await asyncio.to_thread(self._close_clone)
-        self._state = "shutdown"
         logger.info(
             f"Agent backend {self.name!r} shut down: {len(self._agents)} agent(s), "
             f"{len(not_closed)} session(s) left for the Batch to close"
@@ -705,6 +849,24 @@ class DragonAgentBackend(AgentBackend):
             **kwargs,
         )
 
+    def _check_pipeline(self, agent_id: str, pipeline: str, queues: Mapping[str, Any]) -> None:
+        """Refuse a pipeline whose first agent on this backend had other inference queues.
+
+        Only the fleet client is exempt: it reads no queue (it routes each call by agent), so any
+        queues will do. Any other client, a custom one included, is checked as the default one.
+        """
+        theirs = self._pipelines.get(pipeline)
+        if theirs is None or self._model_client.factory == FLEET_FACTORY:
+            return
+        differ = [host for host in self._hosts if queues[host] is not theirs[host]]
+        if differ:
+            raise ValueError(
+                f"agent {agent_id!r}: pipeline {pipeline!r} has other inference queues for hosts "
+                f"{differ} on backend {self.name!r}; Dragon keeps one model client per pipeline "
+                "and host in each process, made from the first agent's queue, so this agent would "
+                "send its calls there: give it a new DragonAgentOptions.pipeline"
+            )
+
     def _start_one(self, spec: AgentSpec) -> _Agent:
         """Open one agent's session and send its priming; raise if it cannot."""
         agent_id = spec.agent_id
@@ -712,6 +874,8 @@ class DragonAgentBackend(AgentBackend):
         if old is not None and old.state in _LIVE:
             raise ValueError(f"duplicate agent_id {agent_id!r}: that agent is {old.state.value}")
         dragon_spec = self._to_dragon_spec(spec)
+        pipeline, queues = dragon_spec.pipeline, dragon_spec.inference_queues
+        self._check_pipeline(agent_id, pipeline, queues)
 
         agent = _Agent(agent_id)
         self._agents[agent_id] = agent  # replaces a DEAD or STOPPED record
@@ -727,6 +891,7 @@ class DragonAgentBackend(AgentBackend):
             agent.state = AgentState.DEAD
             agent.cause = f"did not start: {type(exc).__name__}: {exc}"
             raise
+        self._pipelines.setdefault(pipeline, dict(queues))
         agent.session = session
         agent.started = self._loop.create_future()
         key = f"{self.name}:prime:{agent_id}:{next(self._keys)}"

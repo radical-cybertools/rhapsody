@@ -79,8 +79,9 @@ written for `DragonAgentBackend`: replace the class (its turns then report no `u
 ```
 
 - The backend clones the execution backend's handle of the Dragon Batch runtime (a new client of
-  that runtime) and registers itself with `add_dependent`, so `hpc.shutdown()` shuts the agents
-  down before it closes its Batch runtime, whatever order the `Session` holds the backends in.
+  that runtime) and registers itself with `add_dependent` before it clones, so `hpc.shutdown()`
+  shuts the agents down before it closes its Batch runtime, whatever order the `Session` holds
+  the backends in, and even while the agent backend is still being set up.
 - Completions of the clone are read by a `BatchMonitor` of its own: the Batch runtime hands a
   completion to the client that submitted it only.
 - Each agent is Dragon's own `dragon.ai.agent.batch.agent_session`, opened as a generator session
@@ -305,7 +306,11 @@ until shutdown, and their id may start again.
   not close, then joins the cloned handle (it only detaches while the
   execution backend's handle is attached) and removes the handle's log directory. If the join
   fails, the handle is kept and the failure logged; it is never terminated, which would end the
-  runtime for every client. Calling it again is a no-op.
+  runtime for every client. The teardown runs to its end even if its caller is cancelled: a call
+  made meanwhile waits for it, and a call after it ended returns at once, even if it failed (its
+  error is logged, and raised to the callers that waited). A shutdown while `await` sets the
+  backend up waits for the set-up to undo itself. A clone made for an `await` that was cancelled is
+  joined by `shutdown()`; a program that ends without calling it leaves that clone to the runtime.
 - **A stop loses the conversation, until U11.** A stopped agent's id may start again, but only
   with a new, empty conversation: Dragon's `AgentSpec` takes no starting history yet (upstream
   request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)

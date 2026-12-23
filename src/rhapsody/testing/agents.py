@@ -178,8 +178,13 @@ def unanswered_calls(messages: list[dict]) -> list[tuple[str, str, dict]]:
 
 
 def _parsed(arguments) -> dict:
-    """A call's arguments as a chat message holds them: a JSON string, or already a dict."""
-    arguments = arguments or {}
+    """A call's arguments as a chat message holds them: a JSON string, or already a dict.
+
+    Only ``None`` and ``""`` mean no arguments; any other value is returned as it is read, so a
+    check that compares it sees what the engine wrote.
+    """
+    if arguments is None or arguments == "":
+        return {}
     return json.loads(arguments) if isinstance(arguments, str) else arguments
 
 
@@ -318,7 +323,7 @@ class AgentBackendConformance:
         )
         assert task["response"] == result.answer == engine.answer("a0", "hello")
         if implements(engine, "usage"):
-            assert tuple(task["usage"]) == USAGE_KEYS
+            assert sorted(task["usage"]) == sorted(USAGE_KEYS)  # these keys, in any order
         else:
             assert task["usage"] is None
         assert result.usage == task["usage"]
@@ -536,7 +541,7 @@ class AgentBackendConformance:
         assert first["state"] == "DONE"
         assert first["response"] is None
         if implements(engine, "usage"):
-            assert tuple(first["usage"]) == USAGE_KEYS
+            assert sorted(first["usage"]) == sorted(USAGE_KEYS)  # these keys, in any order
         else:
             assert first["usage"] is None
         assert (result.suspended, result.ok, result.session_ended) == (True, True, False)
