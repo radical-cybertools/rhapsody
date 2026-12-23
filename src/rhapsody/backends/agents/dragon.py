@@ -149,7 +149,7 @@ def _mcp_server_config(
 class _Agent:
     """One agent's record; touched on the event loop only."""
 
-    __slots__ = ("agent_id", "state", "session", "queue", "in_flight", "cause", "started")
+    __slots__ = ("agent_id", "state", "session", "queue", "in_flight", "cause", "started", "stop")
 
     def __init__(self, agent_id: str) -> None:
         self.agent_id = agent_id
@@ -159,6 +159,7 @@ class _Agent:
         self.in_flight: str | None = None  # monitor key of the priming or the turn in Dragon
         self.cause: str | None = None  # why it is DEAD
         self.started: asyncio.Future | None = None  # resolved with None or the start error
+        self.stop: asyncio.Task | None = None  # the stop that closes it, once STOPPING
 
 
 def _clone_batch(batch: Any) -> Any:
@@ -644,8 +645,9 @@ class DragonAgentBackend(AgentBackend):
         result is ignored. Then each session is closed, within what is left of the timeout. A
         session still running a turn stays open in Dragon until that turn ends (bounded by
         ``AgentSpec.turn_timeout``); joining the cloned handle of the Dragon Batch runtime at
-        shutdown closes it. A DEAD agent stays DEAD; an agent another stop is closing is left to
-        that stop.
+        shutdown closes it. A DEAD agent stays DEAD. An agent another stop is closing is waited
+        for until ``timeout``, and reported with a ``TimeoutError`` if that stop is still running.
+        A caller cancelled while it waits leaves the stop running to the end.
 
         Args:
             agent_ids: The agents to stop; ``None`` stops all.
@@ -1123,7 +1125,18 @@ class DragonAgentBackend(AgentBackend):
     # ------------------------------------------------------------------ stop
 
     async def _stop(self, selected: list[_Agent], timeout: float) -> dict[str, BaseException]:
+        """Stop ``selected``; an agent another stop is closing is waited for, until the deadline.
+
+        The agents this call owns are closed by a task of their own: a caller cancelled while it
+        waits leaves that task running to the end, so no agent stays STOPPING with its session
+        open, and later stops and shutdown wait for it.
+        """
         deadline = time.monotonic() + timeout
+        under_way = {
+            agent.stop
+            for agent in selected
+            if agent.state is AgentState.STOPPING and agent.stop is not None
+        }
         owned = [
             agent for agent in selected if agent.state in (AgentState.STARTING, AgentState.ALIVE)
         ]
@@ -1133,7 +1146,41 @@ class DragonAgentBackend(AgentBackend):
             agent.queue.clear()
             for uid in queued:
                 self._fail_turn(uid, "agent stopped")
+        stop = None
+        if owned:
+            stop = asyncio.ensure_future(self._close(owned, deadline))
+            stop.add_done_callback(self._stop_ended)
+            for agent in owned:
+                agent.stop = stop
 
+        # asyncio.wait never cancels what it waits on: the stops outlive a cancelled caller.
+        errors: dict[str, BaseException] = {}
+        if under_way:
+            await asyncio.wait(under_way, timeout=max(0.0, deadline - time.monotonic()))
+            ids = {agent.agent_id for agent in selected}
+            for other in under_way:
+                if other.done() and not other.cancelled() and other.exception() is None:
+                    errors.update((i, e) for i, e in other.result().items() if i in ids)
+            for agent in selected:
+                if agent.stop in under_way and not agent.stop.done():
+                    errors[agent.agent_id] = TimeoutError(
+                        f"agent {agent.agent_id!r} is still being stopped by an earlier stop"
+                    )
+        if stop is not None:
+            await asyncio.wait([stop])
+            errors.update(stop.result())
+        return errors
+
+    def _stop_ended(self, stop: asyncio.Task) -> None:
+        error = None if stop.cancelled() else stop.exception()
+        if error is not None:
+            logger.error(
+                f"Agent backend {self.name!r}: stop failed: {type(error).__name__}: {error}"
+            )
+
+    async def _close(self, owned: list[_Agent], deadline: float) -> dict[str, BaseException]:
+        """End the turns of ``owned`` agents (STOPPING) by ``deadline``, then close their
+        sessions."""
         waiting = {agent for agent in owned if agent.in_flight is not None}
         if waiting:
             event = asyncio.Event()

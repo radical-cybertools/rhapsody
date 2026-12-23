@@ -166,3 +166,68 @@ def test_the_suite_reads_only_null_and_empty_text_as_no_arguments():
     assert _parsed(None) == {} and _parsed("") == {}
     assert _parsed('{"q": 1}') == {"q": 1} and _parsed({"q": 1}) == {"q": 1}
     assert _parsed([]) == [] and _parsed(0) == 0  # what the engine wrote, for the check to see
+
+
+async def cancelled_stop(backend, ended, timeout):
+    """Start a0 with turn t0 running (held) and t1 queued; cancel a stop of a0 mid-wait."""
+    backend.register_callback(
+        lambda task, state: ended.update({task["uid"]: state}) if state != "RUNNING" else None
+    )
+    assert await backend.start_agents([AgentSpec("a0")]) == {}
+    release = backend.hold("slow")
+    await backend.submit_tasks(
+        [
+            AITask(prompt="slow", uid="t0", backend="agents", agent_id="a0"),
+            AITask(prompt="next", uid="t1", backend="agents", agent_id="a0"),
+        ]
+    )
+    stopping = asyncio.ensure_future(backend.stop_agents(["a0"], timeout=timeout))
+    await asyncio.sleep(0.05)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert ended == {"t1": "FAILED"}
+    return release
+
+
+async def test_a_cancelled_stop_still_stops_the_agent():
+    backend, ended = EchoAgentBackend(), {}
+    await cancelled_stop(backend, ended, timeout=0.2)
+
+    await asyncio.wait_for(_until(lambda: backend.agent_state("a0") is AgentState.STOPPED), 5)
+    assert ended == {"t0": "FAILED", "t1": "FAILED"}
+    await backend.shutdown()
+
+
+async def test_a_stop_of_a_stopping_agent_waits_for_the_stop_under_way():
+    backend, ended = EchoAgentBackend(), {}
+    release = await cancelled_stop(backend, ended, timeout=5.0)
+
+    again = asyncio.ensure_future(backend.stop_agents(["a0"], timeout=5.0))
+    await asyncio.sleep(0.1)
+    assert not again.done()
+    release.set()
+
+    assert await asyncio.wait_for(again, 5) == {}
+    assert ended == {"t0": "DONE", "t1": "FAILED"}
+    assert backend.agent_state("a0") is AgentState.STOPPED
+    await backend.shutdown()
+
+
+async def test_shutdown_waits_for_a_stop_under_way():
+    backend, ended = EchoAgentBackend(), {}
+    release = await cancelled_stop(backend, ended, timeout=5.0)
+
+    shutting_down = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.1)
+    assert not shutting_down.done()
+    release.set()
+
+    await asyncio.wait_for(shutting_down, 5)
+    assert ended == {"t0": "DONE", "t1": "FAILED"}
+    assert backend.agent_state("a0") is AgentState.STOPPED
+
+
+async def _until(condition):
+    while not condition():
+        await asyncio.sleep(0.01)
