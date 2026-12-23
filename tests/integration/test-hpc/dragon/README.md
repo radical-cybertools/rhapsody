@@ -23,8 +23,8 @@ tests/integration/test-hpc/
 
 | Requirement | Details |
 |-------------|---------|
-| Python | 3.11 – 3.13 (Dragon constraint) |
-| DragonHPC | 0.15.0 (the version pinned by the `dragon` extra) |
+| Python | 3.12 (DragonHPC 0.15.1rc1 ships only a CPython 3.12 wheel) |
+| DragonHPC | 0.15.1rc1 or later 0.15.x (the range of the `dragon` extra) |
 | RHAPSODY | installed from source (`pip install -e .`) |
 | mpi4py | required only for MPI tests (`pip install mpi4py`) |
 | Active allocation | Dragon global services must be running (`dragon` launcher) |

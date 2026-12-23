@@ -37,6 +37,11 @@ You can also install specific backend supports individually:
 - **Agent backend tests** (experimental): `pip install "rhapsody-py[testing]"` installs pytest and pytest-asyncio for `rhapsody.testing`, the suite an agent engine built in another package runs. See [Agent backends](../execution/agent-backends.md).
 - **Data Backends (Redis / Dragon)**: no extra install for `RedisDataBackend` (just a `redis-server` binary on `PATH`); `DragonDataBackend` uses the `[dragon]` extra above. See [Data Backends](../data-backends/index.md).
 
+!!! note "Pre-release 0.9.0rc1"
+    The Dragon agent backends come in the pre-release 0.9.0rc1, which needs DragonHPC 0.15.1rc1
+    (Python 3.12, Linux x86_64). pip installs a pre-release only when asked by version:
+    `pip install "rhapsody-py[dragon]==0.9.0rc1"`.
+
 ## Verification
 
 After installation, you can verify that RHAPSODY is working correctly by running:

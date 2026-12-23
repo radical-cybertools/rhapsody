@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
-## [0.9.0] YYYY-MM-DD
+## [0.9.0rc1] 2026-12-23
+
+Pre-release of 0.9.0, for early users of the agent backends. It needs DragonHPC 0.15.1rc1, itself a
+pre-release with one wheel, CPython 3.12 on Linux x86_64: `pip install "rhapsody-py[dragon]==0.9.0rc1"`.
+The agent API is experimental and may change before 0.9.0, which follows Dragon's 0.15.1 release.
+
+Known issue: the `ai` extra installs vLLM 0.31 with CUDA 13 wheels, whose FlashInfer sampler is
+compiled on first use. Where the CUDA toolkit on the node does not match those wheels, the compile
+fails and every generation fails with it; `VLLM_USE_FLASHINFER_SAMPLER=0` uses vLLM's own sampler
+instead.
+
+### Changed
+
+- **Dragon 0.15.1rc1.** The `dragon` and `ai` extras need `dragonhpc>=0.15.1rc1,<0.16`; the `dragon`
+  extra pinned 0.15.0, whose wheels have no `dragon.ai.agent.batch`.
+
 
 ### Added
 

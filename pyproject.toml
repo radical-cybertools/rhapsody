@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rhapsody-py"
-version = "0.9.0"
+version = "0.9.0rc1"
 description = "Runtime system for executing heterogeneous HPC-AI workflows with dynamic task graphs on high-performance computing infrastructures."
 license = { text = "MIT" }
 authors = [
@@ -44,12 +44,14 @@ telemetry = ["opentelemetry-sdk>=1.30.0", "nvidia-ml-py", "psutil>=5.9.0"]
 
 # Backend-specific dependencies
 dask = ["dask[distributed]>=2023.0.0"]
-dragon = ["dragonhpc[requests]==0.15.0", "flask", "gunicorn"]  # Requires Python >= 3.11, supports up to 3.13
+# 0.9.0rc1 needs Dragon 0.15.1 (0.15.0 has no dragon.ai.agent.batch). Its pre-release, 0.15.1rc1,
+# ships one wheel: CPython 3.12 on Linux x86_64. A range that names an rc lets pip pick it without --pre.
+dragon = ["dragonhpc[requests]>=0.15.1rc1,<0.16", "flask", "gunicorn"]
 orbit = ["radical.orbit"]  # Requires Python >= 3.10
 
 ai = [
     "aiohttp>=3.8.0",
-    "dragonhpc[ai]"
+    "dragonhpc[ai]>=0.15.1rc1,<0.16"
 ] # For the ai backend
 
 # Test suites that other packages run against their own backends (rhapsody.testing).
