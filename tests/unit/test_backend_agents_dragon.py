@@ -700,7 +700,7 @@ async def test_default_client_requires_an_inference_backend_with_an_input_queue(
     with pytest.raises(BackendError, match=r"use_async_streaming=True.*batch_type='dynamic'"):
         await backend
 
-    assert owner._dependents == []
+    assert owner._dependents == [backend]  # registered before the clone: its shutdown is free
     assert owner.batch.runtime.join_order != []  # the clone was joined
     assert owner.batch.runtime.attached == 1
 
@@ -1311,7 +1311,7 @@ async def test_a_shutdown_while_the_handle_is_cloned_waits_and_leaves_nothing_ru
     with pytest.raises(BackendError, match="shut down while it started"):
         await asyncio.wait_for(starting, 5)
     assert backend.state() == "shutdown"
-    assert backend._monitor is None and backend not in owner._dependents
+    assert backend._monitor is None
     [clone] = slow_clone.clones
     assert clone.closed
     with pytest.raises(RuntimeError, match="needs a running backend"):
@@ -1329,7 +1329,7 @@ async def test_a_cancelled_set_up_joins_the_handle_it_was_cloning(owner, hooks, 
     slow_clone.release.set()
 
     await wait_until(lambda: slow_clone.clones and slow_clone.clones[0].closed)
-    assert backend._monitor is None and backend not in owner._dependents
+    assert backend._monitor is None
 
 
 async def test_a_shutdown_after_a_cancelled_set_up_waits_for_its_clone_to_join(
@@ -1373,7 +1373,7 @@ async def test_a_cancelled_shutdown_still_ends_and_a_later_call_waits_for_it(age
     assert agents._batch.closed
 
 
-async def test_specs_after_a_yield_are_refused_once_a_shutdown_began(make_agents):
+async def test_specs_after_a_yield_are_refused_once_a_shutdown_began(make_agents, caplog):
     agents = await make_agents(start_timeout=None)
     agents._START_CHUNK = 2
     for k in range(2, 5):  # had their sessions opened, their primings would never be seen
@@ -1381,13 +1381,227 @@ async def test_specs_after_a_yield_are_refused_once_a_shutdown_began(make_agents
     starting = asyncio.ensure_future(start(agents, *(f"a{k}" for k in range(5))))
     shutting = asyncio.ensure_future(agents.shutdown())  # runs at start_agents' first yield
 
-    failures = await asyncio.wait_for(starting, 10)
-    await asyncio.wait_for(shutting, 10)
+    with caplog.at_level(logging.WARNING):
+        failures = await asyncio.wait_for(starting, 10)
+        await asyncio.wait_for(shutting, 10)
 
+    refusals = [r.getMessage() for r in caplog.records if "began to shut down" in r.getMessage()]
+    assert refusals == [
+        f"3 agent(s) not started: agent backend {agents.name!r} began to shut down before they "
+        "were opened"
+    ]
     assert sorted(failures) == ["a2", "a3", "a4"]
     for error in failures.values():
-        assert isinstance(error, RuntimeError) and "shutting down" in str(error)
+        assert isinstance(error, RuntimeError) and "began to shut down" in str(error)
     assert [g.options["name"] for g in agents._batch.generators] == ["agent:a0", "agent:a1"]
+
+
+async def test_a_set_up_cancelled_after_a_shutdown_began_is_undone_before_the_shutdown_ends(
+    owner, hooks, slow_clone
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+
+    starting.cancel()  # as wait_for(backend, t) does when t runs out
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # the clone is still being made
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    [clone] = slow_clone.clones
+    assert clone.closed and backend.state() == "shutdown"
+
+
+async def test_a_running_backend_s_shutdown_waits_for_the_clone_of_a_cancelled_set_up(
+    owner, hooks, slow_clone, monkeypatch
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    monkeypatch.setattr(dragon_module, "_clone_batch", slow_clone._clone)  # the next one is quick
+    await backend
+    assert backend.state() == "running"
+
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await wait_until(lambda: backend._batch.closed)  # its own clone is joined
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # the first set-up's clone is still being made
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    [late] = slow_clone.clones
+    assert late.closed and backend.state() == "shutdown"
+
+
+async def test_a_failed_teardown_raises_to_its_callers_and_later_calls_return(
+    agents, caplog, monkeypatch
+):
+    stop = agents._monitor.stop
+
+    async def fails(*args, **kwargs):
+        raise RuntimeError("monitor did not stop")
+
+    monkeypatch.setattr(agents._monitor, "stop", fails)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RuntimeError, match="monitor did not stop"):
+            await agents.shutdown()
+        await asyncio.wait_for(agents.shutdown(), 5)  # it has ended: a no-op, not the error again
+
+    assert agents.state() == "shutdown"
+    assert "shutdown failed: RuntimeError: monitor did not stop" in caplog.text
+    await stop(time.monotonic(), busy=lambda: False)  # what the failed teardown left running
+
+
+async def test_an_owner_shut_down_while_the_handle_is_cloned_waits_for_the_clone_to_join(
+    owner, hooks, slow_clone
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+
+    owning = asyncio.ensure_future(owner.shutdown())
+    await asyncio.sleep(0.05)
+    assert not owning.done()  # it waits for the set-up, which waits for the clone
+    slow_clone.release.set()
+    await asyncio.wait_for(owning, 10)
+
+    with pytest.raises(BackendError, match="shut down while it started"):
+        await asyncio.wait_for(starting, 5)
+    [clone] = slow_clone.clones
+    assert owner.batch.runtime.join_order == [clone.client_id, owner.batch.client_id]
+    assert backend._monitor is None and backend.state() == "shutdown"
+
+
+async def test_an_owner_whose_state_cannot_be_read_after_the_clone_fails_the_set_up(
+    owner, hooks, monkeypatch
+):
+    read, reads = owner.state, []
+
+    async def state():
+        reads.append(1)
+        if len(reads) > 1:
+            raise RuntimeError("no state")
+        return await read()
+
+    monkeypatch.setattr(owner, "state", state)
+
+    with pytest.raises(BackendError, match="cannot read the execution backend's state: no state"):
+        await DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    [_, clone] = owner.batch.runtime.batches
+    await wait_until(lambda: clone.closed)  # joined in the background: its caller saw the error
+
+
+async def test_a_second_await_sets_the_backend_up_when_the_first_is_cancelled(
+    owner, hooks, slow_clone
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    first = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    second = asyncio.ensure_future(awaited(backend))
+    await asyncio.sleep(0.05)  # it waits for the first
+
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    slow_clone.release.set()
+
+    assert await asyncio.wait_for(second, 10) is backend
+    assert backend.state() == "running"
+    await wait_until(lambda: [c.closed for c in slow_clone.clones].count(True) == 1)
+    assert len(slow_clone.clones) == 2 and not backend._batch.closed
+    await backend.shutdown()
+    assert all(clone.closed for clone in slow_clone.clones)
+
+
+async def test_a_cancelled_teardown_leaves_the_set_up_to_undo_itself(owner, hooks, slow_clone):
+    """As at the end of ``asyncio.run()``, which cancels every task still running."""
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+
+    backend._teardown.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutting
+    slow_clone.release.set()
+
+    with pytest.raises(BackendError, match="shut down while it started"):
+        await asyncio.wait_for(starting, 10)
+    [clone] = slow_clone.clones
+    assert clone.closed and backend.state() == "shutdown"
+
+
+async def test_a_handle_that_cannot_tell_its_log_directory_is_still_joined(
+    owner, hooks, monkeypatch
+):
+    clone_batch, made = dragon_module._clone_batch, []
+
+    def clone_without_a_log_directory(batch):
+        clone = clone_batch(batch)
+
+        def log_dir():
+            raise OSError("no runinfo")
+
+        clone.log_dir = log_dir
+        made.append(clone)
+        return clone
+
+    monkeypatch.setattr(dragon_module, "_clone_batch", clone_without_a_log_directory)
+
+    with pytest.raises(BackendError, match="no runinfo"):
+        await DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    [clone] = made
+    assert clone.closed
+
+
+async def test_a_set_up_cancelled_while_it_undoes_itself_still_joins_its_handle(
+    owner, hooks, monkeypatch
+):
+    clone_batch, made = dragon_module._clone_batch, []
+    joining, release = threading.Event(), threading.Event()
+
+    def clone_without_a_topology(batch):
+        clone = clone_batch(batch)
+        join = clone.join
+
+        def topology():
+            raise RuntimeError("no topology")
+
+        def slow_join(timeout=None):
+            joining.set()
+            assert release.wait(10), "the test never released the join"
+            join(timeout)
+
+        clone.topology, clone.join = topology, slow_join
+        made.append(clone)
+        return clone
+
+    monkeypatch.setattr(dragon_module, "_clone_batch", clone_without_a_topology)
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(joining.wait, 5)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+    try:
+        assert not shutting.done()  # the handle is still being joined
+    finally:
+        release.set()
+    await asyncio.wait_for(shutting, 10)
+    [clone] = made
+    assert clone.closed
 
 
 # --------------------------------------------------------------------------- the shared contract

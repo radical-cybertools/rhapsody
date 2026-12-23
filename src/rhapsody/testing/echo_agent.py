@@ -293,9 +293,12 @@ def _pending_calls(history: list[dict]) -> list[ToolCall]:
 def _arguments(call: dict) -> dict:
     """The call's arguments as a dict; never ``{}`` in place of arguments it cannot read (D3).
 
-    Only a call with no ``arguments`` at all has none; any value given is read as it is.
+    No ``arguments``, ``None`` or ``""`` means none; any other value must be an object, or a JSON
+    object as text. (The chat route, as vLLM, is laxer: it reads any falsy value as none.)
     """
-    arguments = call["function"].get("arguments", {})
+    arguments = call["function"].get("arguments")
+    if arguments is None or arguments == "":
+        arguments = {}
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)

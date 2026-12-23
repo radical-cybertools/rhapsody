@@ -58,8 +58,9 @@ A complete script, with compute tasks, agents and a plain `AITask` in one `Sessi
 ```
 
 - The backend clones the execution backend's handle of the Dragon Batch runtime (a new client of
-  that runtime) and registers itself with `add_dependent`, so `hpc.shutdown()` shuts the agents
-  down before it closes its Batch runtime, whatever order the `Session` holds the backends in.
+  that runtime) and registers itself with `add_dependent` before it clones, so `hpc.shutdown()`
+  shuts the agents down before it closes its Batch runtime, whatever order the `Session` holds
+  the backends in, and even while the agent backend is still being set up.
 - Completions of the clone are read by a `BatchMonitor` of its own: the Batch runtime hands a
   completion to the client that submitted it only.
 - Each session runs with its output sent to `os.devnull` and, by default, as an `io_bound`
@@ -192,6 +193,14 @@ give it another map, set `DragonAgentOptions(inference_queues=...)`.
   to its end there. See [Inference Modes](../ai/index.md#inference-modes).
 - With another client (for example the fleet client), every host gets a placeholder the client
   does not read. The fleet client's `options["hosts"]` defaults to the Batch runtime's hosts.
+- Dragon keeps one model client per `(pipeline, host)` in each process for as long as the process
+  runs any agent, made from the first agent that asks for it. Agents whose maps differ need
+  different `DragonAgentOptions.pipeline` names (default `"default"`): otherwise later agents would
+  use the first agent's client, and its queue. So a backend keeps each pipeline's first map, and
+  `start_agents` reports an agent as not started (`ValueError`) when its pipeline's map holds
+  another queue object for a host; use a new pipeline name for a new map. The fleet client reads
+  no queue, so it is not checked. The check covers one backend: two backends on one Batch runtime
+  are not checked against each other.
 
 `start_agents` reports an agent whose map misses a host as not started (`LookupError`), instead
 of letting each of its turns fail later.
@@ -265,7 +274,11 @@ until shutdown, and their id may start again.
 - `shutdown()` stops every agent, then joins the cloned handle (it only detaches while the
   execution backend's handle is attached) and removes the handle's log directory. If the join
   fails, the handle is kept and the failure logged; it is never terminated, which would end the
-  runtime for every client. Calling it again is a no-op.
+  runtime for every client. The teardown runs to its end even if its caller is cancelled: a call
+  made meanwhile waits for it, and a call after it ended returns at once, even if it failed (its
+  error is logged, and raised to the callers that waited). A shutdown while `await` sets the
+  backend up waits for the set-up to undo itself. A clone made for an `await` that was cancelled is
+  joined by `shutdown()`; a program that ends without calling it leaves that clone to the runtime.
 - **A stop loses the conversation, until U11.** A stopped agent's id may start again, but only
   with a new, empty conversation: Dragon's `AgentSpec` takes no starting history yet (upstream
   request U11), so the backend refuses `initial_messages`. An agent whose session ended (DEAD)

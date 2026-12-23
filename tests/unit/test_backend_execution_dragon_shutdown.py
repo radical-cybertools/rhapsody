@@ -312,6 +312,21 @@ async def test_a_cancelled_shutdown_still_ends_and_a_later_call_waits_for_it(bac
     assert not thread.is_alive()
 
 
+async def test_a_failed_teardown_raises_to_its_callers_and_later_calls_return(
+    backend, caplog, monkeypatch
+):
+    async def fails(*args, **kwargs):
+        raise RuntimeError("monitor did not stop")
+
+    monkeypatch.setattr(backend._monitor, "stop", fails)
+    with caplog.at_level(logging.ERROR):
+        with pytest.raises(RuntimeError, match="monitor did not stop"):
+            await backend.shutdown()
+        await asyncio.wait_for(backend.shutdown(), 5)  # it has ended: a no-op, not the error again
+
+    assert "Shutdown failed: RuntimeError: monitor did not stop" in caplog.text
+
+
 async def test_shutdown_reports_every_task_once_past_1k(backend, batch):
     delivered = record(backend)
     finishing = [FakeDoneBatchTask(f"tuid-done-{i}", value=i) for i in range(600)]

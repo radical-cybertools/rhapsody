@@ -8,6 +8,7 @@ from rhapsody.api import AITask
 from rhapsody.backends.agents.config import AgentSpec
 from rhapsody.backends.agents.contract import AgentState
 from rhapsody.testing.agents import AgentBackendConformance
+from rhapsody.testing.agents import _parsed
 from rhapsody.testing.echo_agent import EchoAgentBackend
 from rhapsody.testing.echo_agent import EchoEngine
 
@@ -61,8 +62,8 @@ class TestEchoAgentBackendWithoutTheSuspendHandleConformance(AgentBackendConform
 
 @pytest.mark.parametrize(
     "arguments",
-    ["{not json", "[13]", "", [], 0, False, None],
-    ids=["not-json", "not-an-object", "empty-text", "a-list", "zero", "false", "none"],
+    ["{not json", "[13]", [], 0, False, "  "],
+    ids=["not-json", "not-an-object", "a-list", "zero", "false", "blank"],
 )
 async def test_a_pending_call_whose_arguments_are_not_an_object_is_refused_at_start(arguments):
     """The engine cannot hand such a call to the owner as a ToolCall (D3), so it reports the agent
@@ -90,9 +91,11 @@ def test_an_engine_that_never_suspends_has_no_suspend():
         EchoAgentBackend(suspends=False).suspend("needs a tool")
 
 
-async def test_a_pending_call_with_no_arguments_at_all_has_none():
+@pytest.mark.parametrize("given", [{}, {"arguments": None}, {"arguments": ""}])
+async def test_a_pending_call_with_no_arguments_has_none(given):
+    """No ``arguments``, null or empty text: as the chat route reads them."""
     backend = EchoAgentBackend()
-    call = {"id": "c1", "type": "function", "function": {"name": "f"}}
+    call = {"id": "c1", "type": "function", "function": {"name": "f", **given}}
     history = [
         {"role": "user", "content": "go"},
         {"role": "assistant", "content": None, "tool_calls": [call]},
@@ -157,3 +160,9 @@ class TestEchoAgentBackendWithUsageInAnotherOrderConformance(AgentBackendConform
         backend = EchoWithUsageInAnotherOrder()
         yield EchoEngine(backend)
         await backend.shutdown()
+
+
+def test_the_suite_reads_only_null_and_empty_text_as_no_arguments():
+    assert _parsed(None) == {} and _parsed("") == {}
+    assert _parsed('{"q": 1}') == {"q": 1} and _parsed({"q": 1}) == {"q": 1}
+    assert _parsed([]) == [] and _parsed(0) == 0  # what the engine wrote, for the check to see

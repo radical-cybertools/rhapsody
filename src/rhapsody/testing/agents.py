@@ -178,8 +178,13 @@ def unanswered_calls(messages: list[dict]) -> list[tuple[str, str, dict]]:
 
 
 def _parsed(arguments) -> dict:
-    """A call's arguments as a chat message holds them: a JSON string, or already a dict."""
-    arguments = arguments or {}
+    """A call's arguments as a chat message holds them: a JSON string, or already a dict.
+
+    Only ``None`` and ``""`` mean no arguments; any other value is returned as it is read, so a
+    check that compares it sees what the engine wrote.
+    """
+    if arguments is None or arguments == "":
+        return {}
     return json.loads(arguments) if isinstance(arguments, str) else arguments
 
 

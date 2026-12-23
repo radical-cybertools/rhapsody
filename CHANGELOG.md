@@ -85,6 +85,18 @@
     `pending_timeout`. `DragonExecutionBackend` behaves as before.
   - `TurnRecord.session_ended` (experimental client): True once Dragon's own agent session has
     ended, so the agent backend marks the agent DEAD.
+  - `start_agents` refuses an agent whose `DragonAgentOptions.pipeline` had other inference queues
+    on the backend (`ValueError`), as `DragonBatchAgentBackend` does: Dragon keeps one model client
+    per pipeline and host, made from the first agent's queue. The fleet client, which reads no
+    queue, takes any. Agents that each give their own queue map need their own pipeline names.
+  - Both agent backends end a set-up that a shutdown of theirs or of their execution backend
+    overtakes, and join its cloned handle, even when the `await` was cancelled; `shutdown()` runs
+    its teardown to the end even when its caller is cancelled, waits for those joins, and returns
+    at once when called again after it ended (a failed teardown is logged at ERROR, and raised
+    to the callers that waited). Agents not yet opened when a shutdown begins are reported as not
+    started (`RuntimeError`). Both register with the execution backend before they clone its
+    handle, so its shutdown waits for a set-up in progress; a set-up that fails stays registered,
+    and the execution backend's shutdown shuts it down at no cost.
 - **`DragonVllmInferenceBackend` supports Dragon's dynamic batching.**
   - With `BatchingConfig(batch_type="dynamic")`, which used to raise `NotImplementedError`, the pipeline batches requests itself. The backend sends each prompt as one request through Dragon's `DragonQueueLLMProxy`, so answers keep their prompts' order and `task["usage"]` gets the token counts.
   - New `max_inflight_requests` (default 1024) bounds the prompts in flight.
@@ -219,6 +231,16 @@
 
 ### Fixed
 
+- **A cancelled `DragonExecutionBackend.shutdown()` still ends.** Its teardown now runs to the end
+  when its caller is cancelled: tasks still running after the grace period are reported CANCELED,
+  the monitor stops and the Batch handle is joined. A later call waits for it, and returns at once
+  once it has ended, even if it failed (the error is logged, and raised to the callers that
+  waited).
+- **The chat route refuses a malformed request with a 400.** A `chat_template_kwargs` that is not
+  an object, and `tools` of the wrong shape next to a named `tool_choice`, raised an error that
+  the route returned as a 500; a falsy `chat_template_kwargs` other than `null` was read as none.
+- **The agent conformance suite** takes the usage keys in any order, and the echo engine fails a
+  held turn at its `turn_timeout` and refuses a saved tool call whose arguments are not an object.
 - **A vLLM start that was cancelled or failed no longer leaves vLLM running.**
   `DragonVllmInferenceBackend.initialize()` builds Dragon's `Inference` pipeline in a thread, which
   a cancel cannot stop, and `shutdown()` did nothing unless the start had finished. So a start

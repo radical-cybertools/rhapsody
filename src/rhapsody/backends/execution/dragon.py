@@ -732,7 +732,8 @@ class DragonExecutionBackend(BaseBackend):
            with ``managed_lifecycle=True``. Only a Batch that fails to join is terminated.
 
         The teardown runs on its own: a caller cancelled while it waits leaves it running, and a
-        later call waits for it to end. Calling it again once it has ended is a no-op.
+        later call waits for it to end. Calling it again once it has ended is a no-op, even if it
+        failed: its error is logged, and raised to the callers that waited for it.
         """
         if self._teardown is None:
             if self._backend_state == BackendMainStates.SHUTDOWN:
@@ -741,7 +742,15 @@ class DragonExecutionBackend(BaseBackend):
             self._backend_state = BackendMainStates.SHUTDOWN
             self.logger.debug(f"Backend state set to: {self._backend_state.value}")
             self._teardown = asyncio.ensure_future(self._shut_down())
+            self._teardown.add_done_callback(self._teardown_ended)
+        elif self._teardown.done():
+            return
         await asyncio.shield(self._teardown)
+
+    def _teardown_ended(self, teardown: asyncio.Task) -> None:
+        error = None if teardown.cancelled() else teardown.exception()
+        if error is not None:
+            self.logger.error(f"Shutdown failed: {type(error).__name__}: {error}")
 
     async def _shut_down(self) -> None:
         self.logger.info("Shutting down Dragon backend")
