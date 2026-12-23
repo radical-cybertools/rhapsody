@@ -259,6 +259,12 @@ instead.
   the monitor stops and the Batch handle is joined. A later call waits for it, and returns at once
   once it has ended, even if it failed (the error is logged, and raised to the callers that
   waited).
+- **A cancelled `stop_agents()` still stops its agents.** On `DragonAgentBackend`,
+  `DragonBatchAgentBackend` and the echo engine, a stop cancelled while it waited for running turns
+  left its agents STOPPING for good, with their turns running and their sessions open; later stops
+  and `shutdown()` skipped them. Now the stop runs to the end when its caller is cancelled. A later
+  `stop_agents()` or `shutdown()` waits for a stop still under way, within its own timeout, and
+  reports an agent still being stopped after that with a `TimeoutError`.
 - **The chat route refuses a malformed request with a 400.** A `chat_template_kwargs` that is not
   an object, and `tools` of the wrong shape next to a named `tool_choice`, raised an error that
   the route returned as a 500; a falsy `chat_template_kwargs` other than `null` was read as none.
