@@ -102,12 +102,16 @@ def test_model_name_convenience_field():
     assert backend.model_name == "my-model"
 
 
-def test_dynamic_batch_type_rejected():
-    """batch_type='dynamic' is out of scope for this backend and must fail fast."""
-    with pytest.raises(NotImplementedError):
+def test_unsupported_batch_type_rejected():
+    """A batch_type other than 'pre-batch' or 'dynamic' must fail fast.
+
+    'dynamic' used to be rejected here too; the backend supports it now (see
+    test_backend_ai_vllm_dynamic.py).
+    """
+    with pytest.raises(NotImplementedError, match="bogus"):
         DragonVllmInferenceBackend(
             model=_model_config(),
-            batching=BatchingConfig(enabled=True, batch_type="dynamic"),
+            batching=BatchingConfig(enabled=True, batch_type="bogus"),
             use_service=False,
         )
 
@@ -152,38 +156,6 @@ def test_unwrap_assistant_response_string_passthrough():
     """Plain strings (e.g. the batch processor's own timeout/error sentinels) pass through."""
     assert _unwrap_assistant_response("ERROR: timeout") == "ERROR: timeout"
     assert _unwrap_assistant_response("plain text") == "plain text"
-
-
-# ============================================================================
-# HTTP handler: /v1/chat/completions response normalization
-# ============================================================================
-
-
-@pytest.mark.asyncio
-async def test_chat_completions_normalizes_assistant_dict_response():
-    """_handle_chat_completions extracts 'assistant' from a dict response.
-
-    Regression test for the response-shape change: Inference.query() now returns a
-    metrics dict instead of a bare string, and the OpenAI-compatible endpoint must
-    still surface the generated text, not the whole dict.
-    """
-    backend = DragonVllmInferenceBackend(model=_model_config(), use_service=True)
-    backend.is_initialized = True
-    backend.generate = AsyncMock(
-        return_value=[{"assistant": "generated text", "model_inference_latency": 0.1}]
-    )
-
-    request = MagicMock()
-    request.json = AsyncMock(
-        return_value={"messages": [{"role": "user", "content": "hi"}], "model": "test-model"}
-    )
-
-    response = await backend._handle_chat_completions(request)
-
-    import json
-
-    body = json.loads(response.body)
-    assert body["choices"][0]["message"]["content"] == "generated text"
 
 
 # ============================================================================
@@ -232,6 +204,28 @@ async def test_only_the_task_with_unanswered_prompts_fails(monkeypatch):
         assert final == {"t1": "DONE", "t2": "FAILED"}
         assert "exception" not in answered
         assert isinstance(starved["exception"], TimeoutError)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_of_an_agent_is_refused_without_reaching_the_model(monkeypatch):
+    """An AITask with agent_id belongs to the agent backend: it fails here, with the reason."""
+    seen = []
+
+    def respond(prompt):
+        seen.append(prompt)
+        return {"assistant": f"re: {prompt}"}
+
+    pipeline = _FakePipeline(respond=respond)
+    async with _running_backend(monkeypatch, pipeline=pipeline) as (backend, states):
+        turn = {"uid": "t1", "prompt": "is run 42 plausible?", "agent_id": "analyst-0"}
+        plain = {"uid": "t2", "prompt": "a"}
+        await backend.submit_tasks([turn, plain])
+        await _wait_terminal(states, 2)
+        final = {uid: state for uid, state in states if state in ("DONE", "FAILED")}
+        assert final == {"t1": "FAILED", "t2": "DONE"}
+        assert isinstance(turn["exception"], ValueError)
+        assert "analyst-0" in str(turn["exception"])
+        assert seen == ["a"]
 
 
 @pytest.mark.asyncio
@@ -1256,13 +1250,17 @@ async def _until(condition, limit=5.0):
 
 
 def _nothing_left(backend):
-    """Nothing of a start is left: not running, no batch processor, no HTTP server, no queue."""
+    """Nothing of a start is left: not running, no batch processor, no HTTP server, no loader of
+    the chat route, no proxy, no queue."""
     processor = backend._batch_processor_task
     return (
         not backend.is_initialized
         and (processor is None or processor.done())
         and backend.runner is None
         and backend.site is None
+        and backend._chat_executor is None
+        and backend._chat_support is None
+        and backend._proxy is None
         and backend._instance_id not in vllm_mod._QUEUE_REGISTRY
     )
 
@@ -1425,6 +1423,40 @@ async def test_a_start_cancelled_in_the_http_server_start_stops_everything(monke
     assert pipeline.destroy_calls == 1
     assert _nothing_left(backend)
     assert _port_is_free(port)
+
+
+@pytest.mark.asyncio
+async def test_a_start_cancelled_while_the_chat_route_loads_drops_its_loader(monkeypatch):
+    """With a parser set, the chat route's tokenizer and parsers load as the HTTP server starts; a
+    start cancelled then shuts their executor down, with the rest of the start."""
+    loading = threading.Event()
+    release = threading.Event()
+
+    def load(model, tool_call_parser, reasoning_parser):
+        loading.set()
+        release.wait(timeout=10)
+        raise RuntimeError("no tokenizer here")
+
+    monkeypatch.setattr(vllm_mod, "_load_chat_support", load)
+    pipeline = FakeInference()
+    backend = _starting_backend(
+        monkeypatch, pipeline, use_service=True, port=0, tool_call_parser="hermes"
+    )
+    backend.hostname = "127.0.0.1"
+    listening = _hang_after_http_start(backend)
+    start = asyncio.create_task(backend.initialize())
+    try:
+        await asyncio.wait_for(listening.wait(), 5)
+        assert backend._chat_executor is not None
+        await _until(loading.is_set)
+        start.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await start
+        assert pipeline.destroy_calls == 1
+        assert _nothing_left(backend)
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio

@@ -24,6 +24,13 @@ except ImportError:
     InferenceConfig = None
     ModelConfig = None
 
+# Dragon builds that take sampling parameters per request (slot 8 of a request) check them with
+# this function; PyPI dragonhpc 0.15.0 has neither, so None tells the backend it cannot.
+try:
+    from dragon.ai.inference.protocol import validate_sampling_override
+except ImportError:
+    validate_sampling_override = None
+
 __all__ = [
     "BatchingConfig",
     "DynamicWorkerConfig",
@@ -32,4 +39,5 @@ __all__ = [
     "Inference",
     "InferenceConfig",
     "ModelConfig",
+    "validate_sampling_override",
 ]

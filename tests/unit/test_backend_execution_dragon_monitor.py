@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from rhapsody.backends.execution import _batch_monitor as monitor_module
 from rhapsody.backends.execution import dragon as dragon_module
 from rhapsody.backends.execution.dragon import DragonExecutionBackend
 
@@ -65,13 +66,13 @@ def backend():
     # TaskCancelledError stays patched while the monitor thread runs: it is looked up on raise.
     with (
         patch.object(dragon_module, "Batch", return_value=FakeBatch()),
-        patch.object(dragon_module, "TaskCancelledError", FakeTaskCancelledError),
+        patch.object(monitor_module, "TaskCancelledError", FakeTaskCancelledError),
     ):
         backend = DragonExecutionBackend()
         yield backend
-        backend._shutdown_event.set()
-        if backend._batch_monitor_thread is not None:
-            backend._batch_monitor_thread.join(timeout=5.0)
+        backend._monitor._shutdown_event.set()
+        if backend._monitor._thread is not None:
+            backend._monitor._thread.join(timeout=5.0)
 
 
 def _track(backend, uid, batch_task):
@@ -83,7 +84,7 @@ def _track(backend, uid, batch_task):
         "batch_task": batch_task,
         "is_native_function": True,
     }
-    backend._monitored_batches[batch_task.uid] = (batch_task, uid)
+    backend._monitor.register(batch_task, uid, read_logs=True)
     return task_desc
 
 
@@ -143,8 +144,8 @@ async def test_dragon_side_cancel_after_user_cancel_is_not_reported_twice(backen
 
     # Let get() raise, then stop the monitor so its last sweep has been handed to the loop.
     batch_task.release.set()
-    backend._shutdown_event.set()
-    await asyncio.to_thread(backend._batch_monitor_thread.join, 5.0)
+    backend._monitor._shutdown_event.set()
+    await asyncio.to_thread(backend._monitor._thread.join, 5.0)
     await asyncio.sleep(0.05)
 
     assert [(task, state) for task, state, _ in delivered] == [(task_desc, "CANCELED")]
@@ -188,8 +189,8 @@ async def test_sweep_resolved_before_an_error_is_still_delivered(backend):
         backend.batch.completed_tuids.put(batch_task.uid)
     await backend.submit_tasks([])
 
-    backend._shutdown_event.set()
-    await asyncio.to_thread(backend._batch_monitor_thread.join, 5.0)
+    backend._monitor._shutdown_event.set()
+    await asyncio.to_thread(backend._monitor._thread.join, 5.0)
     await asyncio.sleep(0.05)
 
     states = {task["uid"]: state for task, state, _ in delivered}

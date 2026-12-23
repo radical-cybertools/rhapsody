@@ -62,6 +62,22 @@ try:
 except ImportError:
     pass
 
+# Try to import optional agent backends. Dragon's agent package does not import
+# dragon.ai.inference, so these load with the package, as the execution backends do.
+try:
+    from .agents import DragonAgentBackend  # noqa: F401
+
+    __all__.append("DragonAgentBackend")
+except ImportError:
+    pass
+
+try:
+    from .agents import DragonBatchAgentBackend  # noqa: F401
+
+    __all__.append("DragonBatchAgentBackend")
+except ImportError:
+    pass
+
 # Optional AI (inference) backends load on first use, not with this package. Importing one
 # imports dragon.ai.inference, whose llm_engine sets DRAGON_PATCH_MP to "" at import; the
 # processes a program starts afterwards through Dragon's multiprocessing bridge then lack
