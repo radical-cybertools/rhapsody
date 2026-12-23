@@ -469,15 +469,15 @@ def read_request(body: Any, *, tool_call_parser: Optional[str]) -> ChatRequest:
         if name in body and not _unset(body[name], unset_values):
             raise ChatRequestError(f"`{name}` is not supported by this server")
 
-    if body.get("chat_template") is not None or "chat_template" in (
-        body.get("chat_template_kwargs") or {}
-    ):
+    user_kwargs = body.get("chat_template_kwargs")
+    if user_kwargs is None:
+        user_kwargs = {}
+    _check(isinstance(user_kwargs, dict), "`chat_template_kwargs` must be an object")
+    if body.get("chat_template") is not None or "chat_template" in user_kwargs:
         raise ChatRequestError(
             "Chat template is passed with request, but --trust-request-chat-template is not "
             "set. Refused request with untrusted chat template."
         )
-    user_kwargs = body.get("chat_template_kwargs") or {}
-    _check(isinstance(user_kwargs, dict), "`chat_template_kwargs` must be an object")
     if "tokenize" in user_kwargs:
         raise ChatRequestError("Found unexpected chat template kwargs from request: {'tokenize'}")
 
@@ -493,8 +493,8 @@ def read_request(body: Any, *, tool_call_parser: Optional[str]) -> ChatRequest:
             "Cannot set both `continue_final_message` and `add_generation_prompt` to True."
         )
 
+    tools = _tools(body.get("tools"))  # first: _tool_choice() reads the tools' names
     tool_choice = _tool_choice(body)
-    tools = _tools(body.get("tools"))
     if tool_choice == "none" and body.get("tool_choice") == "required":
         tools = None  # "required" with an empty tools list: vLLM drops the list
     if tool_call_parser is None and tool_choice not in (None, "none"):

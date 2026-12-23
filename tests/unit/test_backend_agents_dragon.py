@@ -287,6 +287,64 @@ async def test_fleet_client_gets_the_batch_hosts_and_placeholder_queues(make_age
     assert None not in agents.inference_queues().values()
 
 
+async def test_pipeline_with_other_queues_is_refused_for_the_backend_s_life(agents):
+    """Dragon keeps a pipeline's client for as long as the process runs any agent, so a pipeline
+    keeps its first queues, even after its own agents stopped."""
+    first = {"node-a": object(), "node-b": object()}
+    other = {**first, "node-b": object()}
+    on = lambda name, mapping: DragonAgentOptions(inference_queues=mapping, pipeline=name)  # noqa: E731
+
+    assert await agents.start_agents([AgentSpec("a0", options=on("p", first))]) == {}
+    assert await agents.start_agents([AgentSpec("a1", options=on("p", dict(first)))]) == {}
+    failures = await agents.start_agents([AgentSpec("b0", options=on("p", other))])
+    assert isinstance(failures["b0"], ValueError) and "node-b" in str(failures["b0"])
+    assert agents.agent_state("b0") is None
+    assert await agents.start_agents([AgentSpec("b1", options=on("q", other))]) == {}
+
+    assert await agents.stop_agents(["a0", "a1"]) == {}
+    failures = await agents.start_agents([AgentSpec("b0", options=on("p", other))])
+    assert isinstance(failures["b0"], ValueError)
+    assert await agents.start_agents([AgentSpec("b0", options=on("p", first))]) == {}
+
+
+async def test_the_default_queues_and_the_same_queues_share_a_pipeline(agents, owner):
+    inference_queue = agents.inference_queues()["node-a"]
+    same = {"node-a": inference_queue, "node-b": inference_queue}
+
+    assert await start(agents, "a0") == {}
+    assert await agents.start_agents([AgentSpec("a1", options=queues(same))]) == {}
+
+
+async def test_a_refused_session_does_not_set_its_pipeline_s_queues(agents):
+    first = {"node-a": object(), "node-b": object()}
+    other = {"node-a": object(), "node-b": object()}
+    on = lambda mapping: DragonAgentOptions(inference_queues=mapping, pipeline="p")  # noqa: E731
+    agents._batch.fail_generator = RuntimeError("refused")
+
+    failures = await agents.start_agents([AgentSpec("a0", options=on(first))])
+
+    assert "refused" in str(failures["a0"])
+    agents._batch.fail_generator = None
+    assert await agents.start_agents([AgentSpec("b0", options=on(other))]) == {}
+
+
+async def test_the_fleet_client_reads_no_queue_so_a_pipeline_takes_any(make_agents):
+    config = ModelClientConfig(factory=FLEET_FACTORY, options={"builder": "pkg.mod:build"})
+    agents = await make_agents(inference_backend=None, model_client=config)
+    on = lambda mapping: DragonAgentOptions(inference_queues=mapping, pipeline="p")  # noqa: E731
+
+    assert (
+        await agents.start_agents(
+            [AgentSpec("a0", options=on(exp.placeholder_queues(["node-a", "node-b"])))]
+        )
+        == {}
+    )
+    assert (
+        await agents.start_agents([AgentSpec("a1", options=on({"node-a": "x", "node-b": "y"}))])
+        == {}
+    )
+
+
 # --------------------------------------------------------------------------- turns
 
 
@@ -1203,6 +1261,133 @@ def test_dragon_names_are_none_and_options_still_build_without_dragon():
 
     assert result.returncode == 0, result.stderr
     assert "dragon-none-ok" in result.stdout
+
+
+# --------------------------------------------------------------------------- set-up and shutdown
+
+
+class SlowClone:
+    """``_clone_batch`` that waits for ``release`` before it clones; keeps every clone it made."""
+
+    def __init__(self, clone):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.clones = []
+        self._clone = clone
+
+    def __call__(self, batch):
+        self.entered.set()
+        assert self.release.wait(10), "the test never released the clone"
+        clone = self._clone(batch)
+        self.clones.append(clone)
+        return clone
+
+
+@pytest.fixture
+def slow_clone(monkeypatch):
+    slow = SlowClone(dragon_module._clone_batch)
+    monkeypatch.setattr(dragon_module, "_clone_batch", slow)
+    yield slow
+    slow.release.set()
+
+
+async def awaited(backend):
+    return await backend
+
+
+async def test_a_shutdown_while_the_handle_is_cloned_waits_and_leaves_nothing_running(
+    owner, hooks, slow_clone
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # it waits for the set-up to undo itself
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    with pytest.raises(BackendError, match="shut down while it started"):
+        await asyncio.wait_for(starting, 5)
+    assert backend.state() == "shutdown"
+    assert backend._monitor is None and backend not in owner._dependents
+    [clone] = slow_clone.clones
+    assert clone.closed
+    with pytest.raises(RuntimeError, match="needs a running backend"):
+        await backend.start_agents([AgentSpec("a0")])
+
+
+async def test_a_cancelled_set_up_joins_the_handle_it_was_cloning(owner, hooks, slow_clone):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    slow_clone.release.set()
+
+    await wait_until(lambda: slow_clone.clones and slow_clone.clones[0].closed)
+    assert backend._monitor is None and backend not in owner._dependents
+
+
+async def test_a_shutdown_after_a_cancelled_set_up_waits_for_its_clone_to_join(
+    owner, hooks, slow_clone
+):
+    backend = DragonAgentBackend(execution_backend=owner, inference_backend=FakeInferenceBackend())
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # the clone is still being made
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    [clone] = slow_clone.clones
+    assert clone.closed
+    assert backend.state() == "shutdown"
+
+
+async def test_a_cancelled_shutdown_still_ends_and_a_later_call_waits_for_it(agents, hooks):
+    await start(agents, "a0")
+    gate = hooks.gate("slow")
+    await agents.submit_tasks([turn("t0", "a0", "slow")])
+    await wait_until(lambda: ("a0", "slow") in hooks.started_turns)
+    shutting = asyncio.ensure_future(agents.shutdown())
+    await asyncio.sleep(0.1)  # stopping a0, whose turn is still running
+
+    shutting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutting
+    assert agents.state() == "shutting_down"
+    gate.set()
+    await asyncio.wait_for(agents.shutdown(), 10)
+
+    assert agents.state() == "shutdown"
+    assert agents.callbacks.terminal() == {"t0": "DONE"}
+    assert agents._batch.closed
+
+
+async def test_specs_after_a_yield_are_refused_once_a_shutdown_began(make_agents):
+    agents = await make_agents(start_timeout=None)
+    agents._START_CHUNK = 2
+    for k in range(2, 5):  # had their sessions opened, their primings would never be seen
+        agents._batch.runtime.start_gates[f"agent:a{k}"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, *(f"a{k}" for k in range(5))))
+    shutting = asyncio.ensure_future(agents.shutdown())  # runs at start_agents' first yield
+
+    failures = await asyncio.wait_for(starting, 10)
+    await asyncio.wait_for(shutting, 10)
+
+    assert sorted(failures) == ["a2", "a3", "a4"]
+    for error in failures.values():
+        assert isinstance(error, RuntimeError) and "shutting down" in str(error)
+    assert [g.options["name"] for g in agents._batch.generators] == ["agent:a0", "agent:a1"]
 
 
 # --------------------------------------------------------------------------- the shared contract

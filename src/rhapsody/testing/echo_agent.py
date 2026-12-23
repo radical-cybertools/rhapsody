@@ -13,7 +13,8 @@ It passes :class:`rhapsody.testing.agents.AgentBackendConformance`. :class:`Echo
 Each turn answers ``"<agent_id> re: <prompt>"``. The agent keeps its conversation, starting from
 ``AgentSpec.initial_messages`` (:meth:`history`). It honours every engine-neutral field except
 tools: a spec with ``tools`` or ``mcp_servers`` is refused for that agent (D5). A held prompt
-(:meth:`hold`) makes its turn wait, so tests can catch a turn in flight.
+(:meth:`hold`) makes its turn wait, so tests can catch a turn in flight; ``turn_timeout`` bounds
+that wait, and a turn that reaches it fails, as on any engine.
 
 A suspending prompt (:meth:`suspend`) makes its turn stop on two tool calls for the owner to run
 (D3); the agent's next turn hands back their results and is answered
@@ -165,7 +166,12 @@ class EchoAgentBackend(AgentBackend):
         self.started.add((agent_id, prompt))
         try:
             if prompt in self.gates:
-                await self.gates[prompt].wait()
+                limit = agent.spec.turn_timeout
+                try:
+                    await asyncio.wait_for(self.gates[prompt].wait(), limit)
+                except asyncio.TimeoutError:
+                    self._time_out(agent, task, limit)
+                    return
             refusal = _refusal(agent, results)
             if refusal is not None:
                 self._fail(task, refusal)  # the agent keeps waiting, or not, as it did
@@ -212,6 +218,19 @@ class EchoAgentBackend(AgentBackend):
             agent.in_flight -= 1
             agent.running = None
             self._run_next(agent)
+
+    def _time_out(self, agent: _Agent, task: dict, limit: float) -> None:
+        """End a turn that reached ``turn_timeout``: FAILED, with the result of the turn it ran; the
+        agent stays, waiting on the calls it waited on."""
+        error = f"TimeoutError: turn exceeded {limit} s"
+        usage = {"prompt_tokens": 0, "output_tokens": 0, "cached_prompt_tokens": 0}
+        usage.update(model_calls=0, partial=False)
+        task["return_value"] = TurnResult(
+            agent.spec.agent_id, agent.turns, None, error, [], elapsed=limit, usage=usage
+        )
+        task["response"], task["usage"] = None, usage
+        agent.turns += 1
+        self._fail(task, error)
 
     def _fail(self, task: dict, message: str) -> None:
         task["exception"] = TaskExecutionError(task["uid"], message)
@@ -272,8 +291,11 @@ def _pending_calls(history: list[dict]) -> list[ToolCall]:
 
 
 def _arguments(call: dict) -> dict:
-    """The call's arguments as a dict; never ``{}`` in place of arguments it cannot read (D3)."""
-    arguments = call["function"].get("arguments") or {}
+    """The call's arguments as a dict; never ``{}`` in place of arguments it cannot read (D3).
+
+    Only a call with no ``arguments`` at all has none; any value given is read as it is.
+    """
+    arguments = call["function"].get("arguments", {})
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments)

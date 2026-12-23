@@ -293,6 +293,25 @@ async def test_shutdown_twice_is_a_no_op(backend, batch):
     assert batch.calls == ["join"]
 
 
+async def test_a_cancelled_shutdown_still_ends_and_a_later_call_waits_for_it(backend, batch):
+    delivered = record(backend)
+    track(backend, "task.stuck", FakeDoneBatchTask("tuid-stuck"))
+    await start_monitor(backend)
+    thread = backend._monitor._thread
+    shutting = asyncio.create_task(backend.shutdown())
+    await asyncio.sleep(GRACE_S / 3)  # within the grace period, the task still unfinished
+
+    shutting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutting
+    await asyncio.wait_for(backend.shutdown(), 30)
+    await asyncio.to_thread(thread.join, 2.0)
+
+    assert delivered == [("task.stuck", "CANCELED")]
+    assert batch.calls == ["join"]
+    assert not thread.is_alive()
+
+
 async def test_shutdown_reports_every_task_once_past_1k(backend, batch):
     delivered = record(backend)
     finishing = [FakeDoneBatchTask(f"tuid-done-{i}", value=i) for i in range(600)]

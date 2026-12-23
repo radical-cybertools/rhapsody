@@ -318,7 +318,7 @@ class AgentBackendConformance:
         )
         assert task["response"] == result.answer == engine.answer("a0", "hello")
         if implements(engine, "usage"):
-            assert tuple(task["usage"]) == USAGE_KEYS
+            assert sorted(task["usage"]) == sorted(USAGE_KEYS)  # these keys, in any order
         else:
             assert task["usage"] is None
         assert result.usage == task["usage"]
@@ -536,7 +536,7 @@ class AgentBackendConformance:
         assert first["state"] == "DONE"
         assert first["response"] is None
         if implements(engine, "usage"):
-            assert tuple(first["usage"]) == USAGE_KEYS
+            assert sorted(first["usage"]) == sorted(USAGE_KEYS)  # these keys, in any order
         else:
             assert first["usage"] is None
         assert (result.suspended, result.ok, result.session_ended) == (True, True, False)

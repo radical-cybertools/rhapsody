@@ -1400,6 +1400,139 @@ def test_backend_is_unavailable_and_options_still_build_without_dragon():
     assert "dragon-none-ok" in result.stdout
 
 
+# --------------------------------------------------------------------------- set-up and shutdown
+
+
+class SlowClone:
+    """``_clone_batch`` that waits for ``release`` before it clones; keeps every clone it made."""
+
+    def __init__(self, clone):
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.clones = []
+        self._clone = clone
+
+    def __call__(self, batch):
+        self.entered.set()
+        assert self.release.wait(10), "the test never released the clone"
+        clone = self._clone(batch)
+        self.clones.append(clone)
+        return clone
+
+
+@pytest.fixture
+def slow_clone(monkeypatch):
+    slow = SlowClone(dragon_module._clone_batch)
+    monkeypatch.setattr(dragon_module, "_clone_batch", slow)
+    yield slow
+    slow.release.set()
+
+
+async def awaited(backend):
+    return await backend
+
+
+async def test_a_shutdown_while_the_handle_is_cloned_waits_and_leaves_nothing_running(
+    owner, hooks, slow_clone
+):
+    backend = DragonBatchAgentBackend(
+        execution_backend=owner, inference_backend=FakeInferenceBackend()
+    )
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # it waits for the set-up to undo itself
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    with pytest.raises(BackendError, match="shut down while it started"):
+        await asyncio.wait_for(starting, 5)
+    assert backend.state() == "shutdown"
+    assert backend._monitor is None and backend not in owner._dependents
+    [clone] = slow_clone.clones
+    assert clone.closed
+    with pytest.raises(RuntimeError, match="needs a running backend"):
+        await backend.start_agents([AgentSpec("a0")])
+
+
+async def test_a_cancelled_set_up_joins_the_handle_it_was_cloning(owner, hooks, slow_clone):
+    backend = DragonBatchAgentBackend(
+        execution_backend=owner, inference_backend=FakeInferenceBackend()
+    )
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    slow_clone.release.set()
+
+    await wait_until(lambda: slow_clone.clones and slow_clone.clones[0].closed)
+    assert backend._monitor is None and backend not in owner._dependents
+
+
+async def test_a_shutdown_after_a_cancelled_set_up_waits_for_its_clone_to_join(
+    owner, hooks, slow_clone
+):
+    backend = DragonBatchAgentBackend(
+        execution_backend=owner, inference_backend=FakeInferenceBackend()
+    )
+    starting = asyncio.ensure_future(awaited(backend))
+    assert await asyncio.to_thread(slow_clone.entered.wait, 5)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    shutting = asyncio.ensure_future(backend.shutdown())
+    await asyncio.sleep(0.05)
+    assert not shutting.done()  # the clone is still being made
+    slow_clone.release.set()
+    await asyncio.wait_for(shutting, 10)
+
+    [clone] = slow_clone.clones
+    assert clone.closed
+    assert backend.state() == "shutdown"
+
+
+async def test_a_cancelled_shutdown_still_ends_and_a_later_call_waits_for_it(agents, hooks):
+    await start(agents, "a0")
+    gate = hooks.gate("slow")
+    await agents.submit_tasks([turn("t0", "a0", "slow")])
+    await wait_until(lambda: ("a0", "slow") in hooks.started_turns)
+    shutting = asyncio.ensure_future(agents.shutdown())
+    await asyncio.sleep(0.1)  # stopping a0, whose turn is still running
+
+    shutting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await shutting
+    assert agents.state() == "shutting_down"
+    gate.set()
+    await asyncio.wait_for(agents.shutdown(), 10)
+
+    assert agents.state() == "shutdown"
+    assert agents.callbacks.terminal() == {"t0": "DONE"}
+    assert agents._batch.closed
+
+
+async def test_specs_after_a_yield_are_refused_once_a_shutdown_began(make_agents):
+    agents = await make_agents(start_timeout=None)
+    agents._START_CHUNK = 2
+    for k in range(2, 5):  # had their sessions opened, their primings would never be seen
+        agents._batch.runtime.start_gates[f"agent:a{k}"] = threading.Event()
+    starting = asyncio.ensure_future(start(agents, *(f"a{k}" for k in range(5))))
+    shutting = asyncio.ensure_future(agents.shutdown())  # runs at start_agents' first yield
+
+    failures = await asyncio.wait_for(starting, 10)
+    await asyncio.wait_for(shutting, 10)
+
+    assert sorted(failures) == ["a2", "a3", "a4"]
+    for error in failures.values():
+        assert isinstance(error, RuntimeError) and "shutting down" in str(error)
+    assert [g.options["name"] for g in agents._batch.generators] == ["agent:a0", "agent:a1"]
+
+
 # --------------------------------------------------------------------------- the shared contract
 
 
