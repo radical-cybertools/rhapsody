@@ -468,6 +468,8 @@ class DragonNativeExecutionBackend(BaseBackend):
         name: Backend name.
     """
 
+    default_name = "dragon_native"
+
     @classmethod
     def is_available(cls) -> bool:
         """Return True if Dragon's native API (dragon.native) is importable."""
@@ -482,7 +484,7 @@ class DragonNativeExecutionBackend(BaseBackend):
         kill_grace: float = 2.0,
         worker_start_timeout: float = 300.0,
         pmi: str | PMIBackend | None = None,
-        name: str | None = "dragon_native",
+        name: str | None = None,
         hosts: Sequence[str] | Literal["local"] | None = None,
     ):
         if Process is None:

@@ -24,7 +24,9 @@ class NoopExecutionBackend(BaseBackend):
     Useful for measuring Orbit/broker/client overhead without any actual task execution cost.
     """
 
-    def __init__(self, name: str = "noop"):
+    default_name = "noop"
+
+    def __init__(self, name: str | None = None):
         super().__init__(name=name)
         self.logger = _get_logger()
         self.tasks: dict[str, dict] = {}
@@ -137,7 +139,7 @@ class NoopExecutionBackend(BaseBackend):
         await self.shutdown()
 
     @classmethod
-    async def create(cls, name: str = "noop") -> "NoopExecutionBackend":
+    async def create(cls, name: str | None = None) -> "NoopExecutionBackend":
         """Alternative factory that returns an initialized backend."""
         backend = cls(name=name)
         return await backend

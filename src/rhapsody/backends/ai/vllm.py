@@ -351,6 +351,8 @@ class DragonVllmInferenceBackend(BaseBackend):
     (``rhapsody.telemetry.instrumentation.inference``) turns it into spans and metrics.
     """
 
+    default_name = "vllm"
+
     telemetry_domain = "inference"
 
     def __init__(
@@ -364,7 +366,7 @@ class DragonVllmInferenceBackend(BaseBackend):
         use_service: bool = True,
         max_batch_size: int = 1024,
         max_batch_wait_ms: int = 500,
-        name: Optional[str] = "vllm",
+        name: Optional[str] = None,
     ):
         if dragon is None:
             raise ImportError("Dragon is required for DragonVllmInferenceBackend.")

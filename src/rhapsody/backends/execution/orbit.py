@@ -114,6 +114,8 @@ class OrbitExecutionBackend(BaseBackend):
                        ``await backend`` initialization.
     """
 
+    default_name = "orbit"
+
     _DEFAULT_BATCH_WINDOW = 0.25
     _PLUGIN_NAME = "rhapsody"
     _TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELED", "COMPLETED"})
@@ -128,7 +130,7 @@ class OrbitExecutionBackend(BaseBackend):
         broker_url: str | None = None,
         endpoint_name: str | None = None,
         backends: list[str] | None = None,
-        name: str = "orbit",
+        name: str | None = None,
         participant_name: str | None = None,
         plugin_name: str = _PLUGIN_NAME,
         pool: str | None = None,
