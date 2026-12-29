@@ -62,9 +62,19 @@ class BaseBackend(ABC):
     # (a plain string, looked up in rhapsody.telemetry.instrumentation.registry), or None.
     telemetry_domain: str | None = None
 
+    # The name a backend of this class has when the caller gives none; None: its class name.
+    default_name: str | None = None
+
     def __init__(self, name: str | None = None):
-        """Initialize the backend."""
-        self._name = name
+        """Initialize the backend.
+
+        Args:
+            name: Name of the backend. When None or empty, ``default_name`` is used and
+                ``name_is_explicit`` is False.
+        """
+        # Lets a consumer of several backends require that each one was named
+        self.name_is_explicit: bool = bool(name)
+        self._name = name or self.default_name
         # Default output directory for capture_stdio tasks; overridden by Session.add_backend
         self._work_dir: str = os.getcwd()
         self.is_attached: bool = False

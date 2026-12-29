@@ -43,10 +43,12 @@ class ConcurrentExecutionBackend(BaseBackend):
         kill_wait: Seconds to wait for a command to finish after SIGKILL.
     """
 
+    default_name = "concurrent"
+
     term_grace: float = 5.0
     kill_wait: float = 1.0
 
-    def __init__(self, executor: Executor = None, name: str = "concurrent"):
+    def __init__(self, executor: Executor = None, name: str | None = None):
         super().__init__(name=name)
 
         self.logger = _get_logger()

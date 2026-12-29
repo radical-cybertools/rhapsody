@@ -257,6 +257,8 @@ class DragonExecutionBackend(BaseBackend):
         aborts.
     """
 
+    default_name = "dragon"
+
     # Hygiene backstop: max wall-clock seconds a tuid can stay pending before it's dropped.
     PENDING_TUID_TIMEOUT = 30.0
 
@@ -268,7 +270,7 @@ class DragonExecutionBackend(BaseBackend):
     def __init__(
         self,
         batch_kwargs: Optional[dict] = None,
-        name: Optional[str] = "dragon",
+        name: Optional[str] = None,
         size_pool_to_affinity: bool = True,
         pmi: Optional[Union[str, "PMIBackend"]] = None,
     ):

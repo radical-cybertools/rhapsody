@@ -4,6 +4,11 @@
 
 ### Added
 
+- **Backends record whether they were named** — `name_is_explicit` is True when the
+  caller passed a non-empty `name`, and `default_name` holds each class's default. The
+  signature default of `name` is now `None`. An omitted `name` gives the same
+  `backend.name` as before. An explicit `name=None` or `name=""` now gives that default
+  instead of the class name. AsyncFlow reads the flag when it is given several backends.
 - **`Session(retained_tasks=100_000)`**: how many ended tasks the Session keeps for repeats, oldest
   dropped first; `None` keeps all and `0` none. It replaces `Session._tasks`, which kept every task
   object for the Session's life and was never read. A repeat of a dropped uid runs again.

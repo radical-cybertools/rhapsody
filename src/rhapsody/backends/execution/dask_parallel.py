@@ -133,6 +133,8 @@ class DaskExecutionBackend(BaseBackend):
             await backend.submit_tasks(tasks)
     """
 
+    default_name = "dask"
+
     @classmethod
     def is_available(cls) -> bool:
         """Return True if Dask (dask.distributed) is importable."""
@@ -141,7 +143,7 @@ class DaskExecutionBackend(BaseBackend):
     def __init__(
         self,
         resources: dict | None = None,
-        name: str = "dask",
+        name: str | None = None,
         cluster: Any | None = None,
         client: Any | None = None,
     ):
@@ -697,7 +699,7 @@ class DaskExecutionBackend(BaseBackend):
     async def create(
         cls,
         resources: dict | None = None,
-        name: str = "dask",
+        name: str | None = None,
         cluster: Any | None = None,
         client: Any | None = None,
     ) -> DaskExecutionBackend:
